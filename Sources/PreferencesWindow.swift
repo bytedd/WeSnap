@@ -247,12 +247,12 @@ final class ShortcutRecorderView: NSView {
 final class PreferencesWindow: NSWindow, NSWindowDelegate {
     private static var sharedWindow: PreferencesWindow?
 
-    private let weChatGreen = NSColor(calibratedRed: 0.03, green: 0.76, blue: 0.38, alpha: 1.0)
-    private let pageBg = NSColor(calibratedWhite: 0.965, alpha: 1.0)
-    private let cardBg = NSColor(calibratedWhite: 1.0, alpha: 1.0)
-    private let cardBorder = NSColor(calibratedWhite: 0.0, alpha: 0.08)
-    private let textPrimary = NSColor(calibratedWhite: 0.14, alpha: 1.0)
-    private let textSecondary = NSColor(calibratedWhite: 0.48, alpha: 1.0)
+    private let weChatGreen = WeSnapTheme.green
+    private let pageBg = WeSnapTheme.pageBg
+    private let cardBg = WeSnapTheme.groupedCardBg
+    private let cardBorder = WeSnapTheme.groupedCardBorder
+    private let textPrimary = WeSnapTheme.textPrimary
+    private let textSecondary = WeSnapTheme.textSecondary
 
     private let launchSwitch = NSSwitch()
     private let showMainSwitch = NSSwitch()
@@ -314,6 +314,23 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         setupUI()
         refreshStates()
         sizeToFitContent(width: width, visibleFrame: visibleFrame)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidBecomeActive),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func appDidBecomeActive() {
+        if isVisible {
+            refreshStates()
+        }
     }
 
     private func sizeToFitContent(width: CGFloat, visibleFrame: NSRect) {

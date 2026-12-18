@@ -419,6 +419,159 @@ TestRunner.run("Policy Audit: Strict shortcut whitelist (ONLY Cmd+Q & user captu
     ocrPanel.close()
 }
 
+// MARK: - 6. Production Memory Hygiene (ARC Zero-Leak), Tooltip & 4K Stress Audits
+
+TestRunner.run("Memory Hygiene: ARC deallocation (0 retain cycles on PinnedWindow / OCRResultPanel / Tooltip)") {
+    weak var weakPin: PinnedWindow?
+    weak var weakOCR: OCRResultPanel?
+    weak var weakTooltip: ToolbarHoverTooltipController?
+
+    autoreleasepool {
+        let img = makeCanvas(width: 120, height: 120, fill: .white)
+        let pin = PinnedWindow(cgImage: img, scaleFactor: 2.0, screenRect: NSRect(x: 0, y: 0, width: 120, height: 120))
+        weakPin = pin
+        pin.close()
+
+        let ocr = OCRResultPanel(previewImage: img, scaleFactor: 2.0)
+        weakOCR = ocr
+        ocr.close()
+
+        let tip = ToolbarHoverTooltipController()
+        weakTooltip = tip
+        let btn = NSButton(frame: NSRect(x: 0, y: 0, width: 38, height: 38))
+        tip.buttonDidEnter(btn, title: "提取文字", detail: "离线识别选区内的中英文文字", delay: 0.05)
+        tip.buttonDidExit(btn)
+        tip.cancelAndHide()
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+
+    TestRunner.expect(weakPin == nil, "PinnedWindow must deallocate cleanly after close() (no retain cycle)")
+    TestRunner.expect(weakOCR == nil, "OCRResultPanel must deallocate cleanly after close() (no retain cycle)")
+    TestRunner.expect(weakTooltip == nil, "ToolbarHoverTooltipController must deallocate cleanly after cancelAndHide()")
+    TestRunner.expect(ToolbarHoverTooltipController.defaultDelay == 1.0, "Hover tooltip dwell delay must be 1.0s")
+}
+
+TestRunner.run("Live-Text OCR: Hover hit-test, single-line, multi-line & reverse drag selection") {
+    func makeLine(_ text: String, x: CGFloat, y: CGFloat, charW: CGFloat = 0.04, h: CGFloat = 0.05) -> OCRRecognizedLine {
+        var chars: [OCRCharBox] = []
+        for (i, ch) in text.enumerated() {
+            chars.append(OCRCharBox(character: ch, boundingBox: CGRect(x: x + CGFloat(i) * charW, y: y, width: charW, height: h)))
+        }
+        return OCRRecognizedLine(
+            text: text,
+            boundingBox: CGRect(x: x, y: y, width: charW * CGFloat(text.count), height: h),
+            charBoxes: chars
+        )
+    }
+
+    let lines = [
+        makeLine("Hello World", x: 0.10, y: 0.70),
+        makeLine("你好WeSnap", x: 0.10, y: 0.50)
+    ]
+
+    // Hover hit-test over text vs empty area
+    TestRunner.expect(OCRTextSelectionHelper.hitTestLine(at: CGPoint(x: 0.15, y: 0.72), in: lines) == 0, "Hovering over line 0 must hit line 0")
+    TestRunner.expect(OCRTextSelectionHelper.hitTestLine(at: CGPoint(x: 0.15, y: 0.52), in: lines) == 1, "Hovering over line 1 must hit line 1")
+    TestRunner.expect(OCRTextSelectionHelper.hitTestLine(at: CGPoint(x: 0.90, y: 0.10), in: lines) == nil, "Hovering over empty area must return nil")
+
+    // Single-line forward drag: "Hello" (chars 0..4 -> x from 0.12 to 0.28)
+    let single = OCRTextSelectionHelper.selection(in: lines, from: CGPoint(x: 0.12, y: 0.72), to: CGPoint(x: 0.28, y: 0.72))
+    TestRunner.expect(single.text == "Hello", "Single-line selection should be 'Hello' (got '\(single.text)')")
+    TestRunner.expect(single.rects.count == 1, "Single-line selection should produce 1 highlight rect")
+
+    // Multi-line forward drag: "World\n你好"
+    let multi = OCRTextSelectionHelper.selection(in: lines, from: CGPoint(x: 0.36, y: 0.72), to: CGPoint(x: 0.16, y: 0.52))
+    TestRunner.expect(multi.text == "World\n你好", "Multi-line selection should be 'World\\n你好' (got '\(multi.text)')")
+    TestRunner.expect(multi.rects.count == 2, "Multi-line selection should produce 2 highlight rects")
+
+    // Reverse drag (bottom-right to top-left) must produce identical reading-order text
+    let rev = OCRTextSelectionHelper.selection(in: lines, from: CGPoint(x: 0.16, y: 0.52), to: CGPoint(x: 0.36, y: 0.72))
+    TestRunner.expect(rev.text == multi.text, "Reverse drag selection must match forward reading order (got '\(rev.text)')")
+
+    // Regression test: degenerate Vision char boundingBox (e.g. maxY = 1.0 on space/punctuation) must NEVER escape lineBox vertically
+    let lineBox = CGRect(x: 0.10, y: 0.25, width: 0.40, height: 0.03)
+    let corruptBox = CGRect(x: 0.20, y: 0.25, width: 0.02, height: 0.75) // shoots up to y = 1.0!
+    let sanitized = OCRTextSelectionHelper.sanitizedCharBox(corruptBox, fallbackX: 0.20, fallbackW: 0.02, lineBox: lineBox)
+    TestRunner.expect(abs(sanitized.minY - lineBox.minY) < 0.0001 && abs(sanitized.height - lineBox.height) < 0.0001, "Sanitized char box must stay strictly within lineBox vertical bounds")
+
+    let corruptedLine = OCRRecognizedLine(
+        text: "A B",
+        boundingBox: lineBox,
+        charBoxes: [
+            OCRCharBox(character: "A", boundingBox: CGRect(x: 0.10, y: 0.25, width: 0.10, height: 0.03)),
+            OCRCharBox(character: " ", boundingBox: corruptBox),
+            OCRCharBox(character: "B", boundingBox: CGRect(x: 0.30, y: 0.25, width: 0.10, height: 0.03))
+        ]
+    )
+    let clampedSel = OCRTextSelectionHelper.selection(in: [corruptedLine], from: CGPoint(x: 0.12, y: 0.26), to: CGPoint(x: 0.35, y: 0.26))
+    TestRunner.expect(clampedSel.rects.count == 1 && abs(clampedSel.rects[0].maxY - lineBox.maxY) < 0.0001, "Highlight rect must never shoot vertically above lineBox")
+}
+
+TestRunner.run("Stress Test: 4K Retina 1000-point brush/mosaic render & compact cache memory budget") {
+    let img4K = makeCanvas(width: 3840, height: 2160, fill: .white) { ctx in
+        ctx.setFillColor(NSColor.systemBlue.cgColor)
+        ctx.fill(CGRect(x: 500, y: 500, width: 1000, height: 800))
+    }
+
+    var cache: [Int: CGImage] = [:]
+    var cacheBytes = 0
+    for sz in AnnotationStyle.mosaicSizes {
+        if let pix = AnnotationRenderer.makePixelatedImage(from: img4K, blockSize: sz, scaleFactor: 2.0) {
+            cache[Int(sz.rounded())] = pix
+            cacheBytes += pix.bytesPerRow * pix.height
+        }
+    }
+    // All 3 mosaic sizes combined on 4K must stay well under 512 KB (was 94.92 MB before refactor!)
+    TestRunner.expect(cacheBytes < 512 * 1024, "3x 4K mosaic cache must stay < 512 KB (got \(cacheBytes / 1024) KB)")
+
+    let heavyPts = (0..<1000).map { i in CGPoint(x: 200 + CGFloat(i) * 0.8, y: 200 + sin(CGFloat(i) * 0.1) * 120) }
+    let items: [AnnotationItem] = [
+        .brush(points: heavyPts, color: .red, lineWidth: 4),
+        .mosaic(points: Array(heavyPts.prefix(300)), brushWidth: 24, blockSize: 16)
+    ]
+
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let out = AnnotationRenderer.renderCroppedImage(
+        baseImage: img4K,
+        viewSize: CGSize(width: 1920, height: 1080),
+        scaleFactor: 2.0,
+        selectionRect: CGRect(x: 150, y: 100, width: 900, height: 600),
+        annotations: items,
+        pixelatedCache: cache,
+        includeAnnotations: true
+    )
+    let renderMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+    TestRunner.expect(out != nil && out!.width == 1800 && out!.height == 1200, "4K stress crop must output exact 1800x1200 Retina image")
+    TestRunner.expect(renderMs < 250.0, "4K 1000-point stress render must finish quickly (got \(String(format: "%.1f", renderMs)) ms)")
+
+    // Verify O(1) zero-copy clean crop fast path on 4K Retina image (< 5 ms)
+    let tClean0 = CFAbsoluteTimeGetCurrent()
+    let cleanOut = AnnotationRenderer.renderCroppedImage(
+        baseImage: img4K,
+        viewSize: CGSize(width: 1920, height: 1080),
+        scaleFactor: 2.0,
+        selectionRect: CGRect(x: 150, y: 100, width: 900, height: 600),
+        annotations: [],
+        pixelatedCache: [:],
+        includeAnnotations: false
+    )
+    let cleanMs = (CFAbsoluteTimeGetCurrent() - tClean0) * 1000.0
+    TestRunner.expect(cleanOut != nil && cleanOut!.width == 1800 && cleanOut!.height == 1200, "4K zero-copy clean crop must output exact 1800x1200")
+    TestRunner.expect(cleanMs < 5.0, "4K zero-copy clean crop fast path must finish in < 5 ms (got \(String(format: "%.2f", cleanMs)) ms)")
+
+    // Verify OCRSidePanelView instant precomputed-line reuse (0 redundant Vision calls)
+    let sidePanel = OCRSidePanelView(frame: NSRect(x: 0, y: 0, width: 320, height: 320))
+    let tReuse0 = CFAbsoluteTimeGetCurrent()
+    let sampleLine = OCRRecognizedLine(
+        text: "WeSnap Instant OCR",
+        boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.05),
+        charBoxes: []
+    )
+    sidePanel.displayPrecomputedLines([sampleLine])
+    let reuseMs = (CFAbsoluteTimeGetCurrent() - tReuse0) * 1000.0
+    TestRunner.expect(reuseMs < 15.0, "OCRSidePanelView precomputed reuse must be instantaneous (got \(String(format: "%.2f", reuseMs)) ms)")
+}
+
 // MARK: - Summary
 
 print("------------------------------------------------------------")

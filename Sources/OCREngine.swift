@@ -8,6 +8,143 @@ struct OCRTextBox {
     let boundingBox: CGRect
 }
 
+struct OCRCharBox {
+    let character: Character
+    /// Normalized Vision bounding box (origin bottom-left, values in 0...1)
+    let boundingBox: CGRect
+}
+
+struct OCRRecognizedLine {
+    let text: String
+    /// Normalized Vision bounding box (origin bottom-left, values in 0...1)
+    let boundingBox: CGRect
+    let charBoxes: [OCRCharBox]
+}
+
+/// Pure geometry helper for Apple Live-Text-style direct hover & drag-selection on screenshot images.
+enum OCRTextSelectionHelper {
+    /// Sanitizes a Vision per-character bounding box against its parent `lineBox`.
+    /// Apple's `VNRecognizedText.boundingBox(for:)` occasionally returns degenerate/out-of-line rects
+    /// (e.g. `maxY = 1.0` or zero-width on spaces/punctuation in mixed CJK+ASCII lines).
+    /// Clamping Y/height to `lineBox` guarantees crisp uniform highlights that never escape the line.
+    static func sanitizedCharBox(_ rawBox: CGRect?, fallbackX: CGFloat, fallbackW: CGFloat, lineBox: CGRect) -> CGRect {
+        let safeFallback = CGRect(
+            x: max(lineBox.minX, min(lineBox.maxX, fallbackX)),
+            y: lineBox.minY,
+            width: max(0.001, min(lineBox.width, fallbackW)),
+            height: lineBox.height
+        )
+        guard let raw = rawBox,
+              !raw.isNull, !raw.isEmpty, !raw.isInfinite,
+              raw.origin.x.isFinite, raw.origin.y.isFinite,
+              raw.size.width.isFinite, raw.size.height.isFinite,
+              raw.width > 0.0002, raw.width <= lineBox.width + 0.02,
+              raw.minX >= lineBox.minX - 0.02, raw.maxX <= lineBox.maxX + 0.02,
+              raw.minY >= lineBox.minY - lineBox.height * 1.5,
+              raw.maxY <= lineBox.maxY + lineBox.height * 1.5 else {
+            return safeFallback
+        }
+        let clampedMinX = max(lineBox.minX, min(lineBox.maxX, raw.minX))
+        let clampedMaxX = max(clampedMinX + 0.001, min(lineBox.maxX, raw.maxX))
+        return CGRect(x: clampedMinX, y: lineBox.minY, width: clampedMaxX - clampedMinX, height: lineBox.height)
+    }
+
+    /// Returns the index of the first recognized line hit by `normPt` (Vision bottom-left 0...1 coords).
+    static func hitTestLine(at normPt: CGPoint, in lines: [OCRRecognizedLine], padX: CGFloat = 0.012, padY: CGFloat = 0.012) -> Int? {
+        for (idx, line) in lines.enumerated() {
+            let expanded = line.boundingBox.insetBy(dx: -padX, dy: -padY)
+            if expanded.contains(normPt) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    /// Finds the nearest `(lineIndex, charIndex)` to a normalized point in Vision bottom-left coordinates.
+    static func nearestCharPosition(to normPt: CGPoint, in lines: [OCRRecognizedLine]) -> (line: Int, char: Int)? {
+        guard !lines.isEmpty else { return nil }
+        var bestLine = 0
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for (li, line) in lines.enumerated() {
+            let r = line.boundingBox
+            let dx = max(0, max(r.minX - normPt.x, normPt.x - r.maxX))
+            let dy = max(0, max(r.minY - normPt.y, normPt.y - r.maxY))
+            let dist = hypot(dx, dy * 3.0)
+            if dist < bestDist {
+                bestDist = dist
+                bestLine = li
+            }
+        }
+        let chars = lines[bestLine].charBoxes
+        guard !chars.isEmpty else { return (bestLine, 0) }
+
+        var bestChar = 0
+        var bestXDist = CGFloat.greatestFiniteMagnitude
+        for (ci, cb) in chars.enumerated() {
+            let d = abs(normPt.x - cb.boundingBox.midX)
+            if d < bestXDist {
+                bestXDist = d
+                bestChar = ci
+            }
+        }
+        return (bestLine, bestChar)
+    }
+
+    /// Computes selected text and per-line normalized highlight rects between `startNorm` and `endNorm`.
+    static func selection(in lines: [OCRRecognizedLine], from startNorm: CGPoint, to endNorm: CGPoint) -> (text: String, rects: [CGRect]) {
+        guard !lines.isEmpty,
+              let p1 = nearestCharPosition(to: startNorm, in: lines),
+              let p2 = nearestCharPosition(to: endNorm, in: lines) else {
+            return ("", [])
+        }
+
+        let startPos: (line: Int, char: Int)
+        let endPos: (line: Int, char: Int)
+        if p1.line < p2.line || (p1.line == p2.line && p1.char <= p2.char) {
+            startPos = p1
+            endPos = p2
+        } else {
+            startPos = p2
+            endPos = p1
+        }
+
+        var selectedLines: [String] = []
+        var highlightRects: [CGRect] = []
+
+        for li in startPos.line...endPos.line {
+            let line = lines[li]
+            let lineBox = line.boundingBox
+            let chars = line.charBoxes
+            guard !chars.isEmpty else { continue }
+            let lo = (li == startPos.line) ? max(0, min(chars.count - 1, startPos.char)) : 0
+            let hi = (li == endPos.line) ? max(0, min(chars.count - 1, endPos.char)) : (chars.count - 1)
+            guard lo <= hi else { continue }
+
+            var lineStr = ""
+            var minX = CGFloat.greatestFiniteMagnitude
+            var maxX = -CGFloat.greatestFiniteMagnitude
+            for ci in lo...hi {
+                lineStr.append(chars[ci].character)
+                let cb = chars[ci].boundingBox
+                if cb.minX.isFinite && cb.maxX.isFinite {
+                    minX = min(minX, cb.minX)
+                    maxX = max(maxX, cb.maxX)
+                }
+            }
+            if !lineStr.isEmpty {
+                selectedLines.append(lineStr)
+            }
+            if minX <= maxX {
+                let clampedMinX = max(lineBox.minX, min(lineBox.maxX, minX))
+                let clampedMaxX = max(clampedMinX + 0.001, min(lineBox.maxX, maxX))
+                highlightRects.append(CGRect(x: clampedMinX, y: lineBox.minY, width: clampedMaxX - clampedMinX, height: lineBox.height))
+            }
+        }
+
+        return (selectedLines.joined(separator: "\n"), highlightRects)
+    }
+}
+
 final class OCREngine {
     static let shared = OCREngine()
     private let ocrQueue = DispatchQueue(label: "com.wesnap.ocr", qos: .userInitiated)
@@ -139,6 +276,84 @@ final class OCREngine {
                 try handler.perform([request])
             } catch {
                 // Automatic CPU fallback using macOS 14+ MLComputeDevice API
+                if let cpuDevice = MLComputeDevice.allComputeDevices.first(where: {
+                    if case .cpu = $0 { return true }
+                    return false
+                }) {
+                    request.setComputeDevice(cpuDevice, for: .main)
+                }
+                do {
+                    try handler.perform([request])
+                } catch {
+                    DispatchQueue.main.async { completion(.failure(error)) }
+                }
+            }
+        }
+    }
+
+    /// Runs offline Vision OCR and extracts per-character normalized bounding boxes
+    /// sorted in natural reading order (top-to-bottom, left-to-right) for direct Live-Text drag selection.
+    func recognizeTextLayout(in cgImage: CGImage, completion: @escaping (Result<[OCRRecognizedLine], Error>) -> Void) {
+        guard cgImage.width >= 3, cgImage.height >= 3 else {
+            DispatchQueue.main.async { completion(.success([])) }
+            return
+        }
+        ocrQueue.async {
+            let request = VNRecognizeTextRequest { req, error in
+                if let error = error {
+                    DispatchQueue.main.async { completion(.failure(error)) }
+                    return
+                }
+                let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
+                var lines: [OCRRecognizedLine] = []
+                for obs in observations {
+                    guard let candidate = obs.topCandidates(1).first else { continue }
+                    let str = candidate.string
+                    guard !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    let lineBox = obs.boundingBox
+                    var charBoxes: [OCRCharBox] = []
+                    let totalCount = max(1, str.count)
+                    let fallbackW = lineBox.width / CGFloat(totalCount)
+                    var idx = str.startIndex
+                    var pos = 0
+                    while idx < str.endIndex {
+                        let next = str.index(after: idx)
+                        let ch = str[idx]
+                        let rawBox = (try? candidate.boundingBox(for: idx..<next))?.boundingBox
+                        let fallbackX = lineBox.minX + CGFloat(pos) * fallbackW
+                        let box = OCRTextSelectionHelper.sanitizedCharBox(
+                            rawBox,
+                            fallbackX: fallbackX,
+                            fallbackW: fallbackW,
+                            lineBox: lineBox
+                        )
+                        charBoxes.append(OCRCharBox(character: ch, boundingBox: box))
+                        idx = next
+                        pos += 1
+                    }
+                    lines.append(OCRRecognizedLine(text: str, boundingBox: lineBox, charBoxes: charBoxes))
+                }
+                // Sort top-to-bottom (higher midY first), grouping visually same-line items left-to-right
+                lines.sort { a, b in
+                    let avgH = max(0.008, (a.boundingBox.height + b.boundingBox.height) * 0.5)
+                    if abs(a.boundingBox.midY - b.boundingBox.midY) <= avgH * 0.55 {
+                        return a.boundingBox.minX < b.boundingBox.minX
+                    }
+                    return a.boundingBox.midY > b.boundingBox.midY
+                }
+                DispatchQueue.main.async {
+                    completion(.success(lines))
+                }
+            }
+
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            do {
+                try handler.perform([request])
+            } catch {
                 if let cpuDevice = MLComputeDevice.allComputeDevices.first(where: {
                     if case .cpu = $0 { return true }
                     return false
@@ -342,6 +557,20 @@ final class OCRSidePanelView: NSView {
             mergeBtn.trailingAnchor.constraint(equalTo: copyBtn.leadingAnchor, constant: -6),
             mergeBtn.centerYAnchor.constraint(equalTo: footer.centerYAnchor)
         ])
+    }
+
+    /// Immediately displays precomputed Live-Text OCR lines without running a redundant Vision pass.
+    func displayPrecomputedLines(_ lines: [OCRRecognizedLine]) {
+        activeRequestID = UUID()
+        let boxes = lines.map { OCRTextBox(text: $0.text, boundingBox: $0.boundingBox) }
+        let formatted = OCREngine.formatLayoutPreserving(boxes)
+        if formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            statusLabel.stringValue = "未检测到文字"
+            textView.string = ""
+        } else {
+            statusLabel.stringValue = "共 \(formatted.count) 字 · 保留原排版"
+            textView.string = formatted
+        }
     }
 
     func runOCR(on cgImage: CGImage) {

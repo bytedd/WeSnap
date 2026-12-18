@@ -11,6 +11,7 @@ cp "${PROJECT_DIR}/Tests/WeSnapTests.swift" "${TMP_DIR}/main.swift"
 echo "==> 编译全模块自动化测试套件（含 UI 布局与快捷键策略校验）..."
 swiftc \
   -swift-version 5 \
+  -warnings-as-errors \
   -target "$(uname -m)-apple-macosx14.0" \
   -framework Cocoa \
   -framework Carbon \

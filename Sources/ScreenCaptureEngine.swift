@@ -195,6 +195,7 @@ final class ToastHUD {
             panel.backgroundColor = .clear
             panel.isOpaque = false
             panel.hasShadow = true
+            panel.isReleasedWhenClosed = false
             panel.ignoresMouseEvents = true
             panel.appearance = WeSnapTheme.lightAppearance
             panel.collectionBehavior = [.canJoinAllSpaces, .transient]

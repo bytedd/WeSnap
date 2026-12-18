@@ -5,6 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var shortcutInfoItem: NSMenuItem?
     private var overlayWindow: CaptureOverlayWindow?
+    private var isCapturing = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -140,14 +141,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func startScreenshot() {
-        if overlayWindow != nil {
+        guard overlayWindow == nil, !isCapturing else {
             return
         }
+        isCapturing = true
 
         Task {
             do {
                 let captured = try await ScreenCaptureEngine.shared.captureActiveDisplay()
                 await MainActor.run {
+                    self.isCapturing = false
+                    guard self.overlayWindow == nil else { return }
                     let win = CaptureOverlayWindow(captured: captured)
                     win.onDismiss = { [weak self] in
                         self?.overlayWindow = nil
@@ -157,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } catch {
                 await MainActor.run {
+                    self.isCapturing = false
                     self.showPermissionAlert(message: error.localizedDescription)
                 }
             }

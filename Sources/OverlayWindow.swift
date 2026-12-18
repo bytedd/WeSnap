@@ -39,11 +39,15 @@ final class CaptureOverlayWindow: NSPanel {
     }
 
     func dismissOverlay() {
+        let finishCallback = onDismiss
+        onDismiss = nil
+        captureView.onFinish = nil
         captureView.releaseHeavyResources()
+        NSCursor.arrow.set()
         orderOut(nil)
         contentView = nil
         close()
-        onDismiss?()
+        finishCallback?()
     }
 }
 
@@ -53,6 +57,7 @@ private enum DragMode {
     case movingSelection(startPoint: CGPoint, originalRect: CGRect)
     case resizingSelection(handle: ResizeHandle, originalRect: CGRect)
     case drawingAnnotation(startPoint: CGPoint)
+    case selectingText(anchorNorm: CGPoint)
 }
 
 private enum ResizeHandle: CaseIterable {
@@ -84,6 +89,35 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private let weChatGreen = WeSnapTheme.green
     private let handleSize: CGFloat = 8
 
+    // Live-Text direct hover & drag-selection state
+    private var liveTextLines: [OCRRecognizedLine] = []
+    private var liveTextCompleted = false
+    private var liveTextRequestID = UUID()
+    private var liveTextSelectedText: String = ""
+    private var liveTextHighlightRects: [CGRect] = []
+    private var copyTextPillButton: NSButton?
+
+    // Pre-allocated drawing attributes to avoid per-frame allocations during 120Hz mouse tracking
+    private static let dimOverlayCGColor = NSColor(calibratedWhite: 0.0, alpha: 0.45).cgColor
+    private static let badgeFillColor = NSColor(calibratedWhite: 0.985, alpha: 0.96)
+    private static let badgeBorderColor = NSColor(calibratedWhite: 0.0, alpha: 0.12)
+    private static let magnifierBorderCGColor = NSColor(calibratedWhite: 0.0, alpha: 0.16).cgColor
+    private static let liveTextHighlightFillCGColor = NSColor(calibratedRed: 0.03, green: 0.76, blue: 0.38, alpha: 0.30).cgColor
+    private static let liveTextHighlightStrokeCGColor = NSColor(calibratedRed: 0.03, green: 0.76, blue: 0.38, alpha: 0.55).cgColor
+    private static let dimensionBadgeAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+        .foregroundColor: WeSnapTheme.textPrimary
+    ]
+    private static let magnifierHexAttrs: [NSAttributedString.Key: Any] = {
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        return [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: WeSnapTheme.textPrimary,
+            .paragraphStyle: para
+        ]
+    }()
+
     init(captured: CapturedScreen) {
         self.captured = captured
         self.pixelSampler = FastPixelSampler(image: captured.cgImage)
@@ -95,6 +129,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func releaseHeavyResources() {
+        toolbar.hideTooltip()
+        resetLiveTextLayout()
         activeTextView?.removeFromSuperview()
         activeTextView = nil
         activeTextOrigin = nil
@@ -144,7 +180,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         // 2. Dim outside selection (or hovered window)
         let activeRect = selectionRect ?? hoveredWindowRect
         ctx.saveGState()
-        ctx.setFillColor(NSColor(calibratedWhite: 0.0, alpha: 0.45).cgColor)
+        ctx.setFillColor(Self.dimOverlayCGColor)
         if let rect = activeRect?.standardized, rect.width > 1, rect.height > 1 {
             let path = CGMutablePath()
             path.addRect(bounds)
@@ -156,10 +192,23 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
         ctx.restoreGState()
 
-        // 3. Draw committed & draft annotations clipped inside selection
+        // 3. Draw Live-Text highlights & annotations clipped inside selection
         if let rect = selectionRect?.standardized {
             ctx.saveGState()
             ctx.clip(to: rect)
+            if !liveTextHighlightRects.isEmpty {
+                ctx.setFillColor(Self.liveTextHighlightFillCGColor)
+                ctx.setStrokeColor(Self.liveTextHighlightStrokeCGColor)
+                ctx.setLineWidth(1.0)
+                for hRect in liveTextHighlightRects {
+                    let padded = hRect.insetBy(dx: -1.5, dy: -1.5)
+                    let p = CGPath(roundedRect: padded, cornerWidth: 3, cornerHeight: 3, transform: nil)
+                    ctx.addPath(p)
+                    ctx.fillPath()
+                    ctx.addPath(p)
+                    ctx.strokePath()
+                }
+            }
             for item in annotations {
                 AnnotationRenderer.draw(item: item, in: ctx, viewBounds: bounds, pixelatedCache: pixelatedCache)
             }
@@ -212,11 +261,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         let w = Int((rect.width * captured.scaleFactor).rounded())
         let h = Int((rect.height * captured.scaleFactor).rounded())
         let text = "\(w) × \(h)" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor(calibratedWhite: 0.16, alpha: 1.0)
-        ]
-        let textSize = text.size(withAttributes: attrs)
+        let textSize = text.size(withAttributes: Self.dimensionBadgeAttrs)
         let badgeW = textSize.width + 16
         let badgeH = textSize.height + 8
         var bx = rect.minX
@@ -228,12 +273,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
         let bgRect = CGRect(x: bx, y: by, width: badgeW, height: badgeH)
         let path = NSBezierPath(roundedRect: bgRect, xRadius: 6, yRadius: 6)
-        NSColor(calibratedWhite: 0.985, alpha: 0.96).setFill()
+        Self.badgeFillColor.setFill()
         path.fill()
-        NSColor(calibratedWhite: 0.0, alpha: 0.12).setStroke()
+        Self.badgeBorderColor.setStroke()
         path.lineWidth = 0.75
         path.stroke()
-        text.draw(at: NSPoint(x: bx + 8, y: by + 4), withAttributes: attrs)
+        text.draw(at: NSPoint(x: bx + 8, y: by + 4), withAttributes: Self.dimensionBadgeAttrs)
     }
 
     private func drawMagnifier(in ctx: CGContext, at pt: CGPoint) {
@@ -284,21 +329,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         ctx.fill(CGRect(x: ox, y: oy + infoH - 0.75, width: loupeW, height: 0.75))
 
         let hex = sampledHexColor(atPixelX: px, pixelYTop: pyTop)
-        let infoStr = hex as NSString
-        let para = NSMutableParagraphStyle()
-        para.alignment = .center
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: WeSnapTheme.textPrimary,
-            .paragraphStyle: para
-        ]
-        infoStr.draw(in: CGRect(x: ox + 4, y: oy + 12, width: loupeW - 8, height: infoH - 16), withAttributes: attrs)
+        (hex as NSString).draw(in: CGRect(x: ox + 4, y: oy + 12, width: loupeW - 8, height: infoH - 16), withAttributes: Self.magnifierHexAttrs)
         ctx.restoreGState()
 
         // Border around magnifier card
         ctx.saveGState()
         ctx.addPath(rounded)
-        ctx.setStrokeColor(NSColor(calibratedWhite: 0.0, alpha: 0.16).cgColor)
+        ctx.setStrokeColor(Self.magnifierBorderCGColor)
         ctx.setLineWidth(1.0)
         ctx.strokePath()
         ctx.restoreGState()
@@ -314,7 +351,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         let pt = convert(event.locationInWindow, from: nil)
         currentMousePoint = pt
 
-        if (!toolbar.isHidden && toolbar.frame.contains(pt)) || (ocrSidePanel?.frame.contains(pt) == true) {
+        if (!toolbar.isHidden && toolbar.frame.contains(pt))
+            || (ocrSidePanel?.frame.contains(pt) == true)
+            || (copyTextPillButton?.frame.contains(pt) == true) {
             NSCursor.arrow.set()
             return
         }
@@ -324,15 +363,21 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             NSCursor.crosshair.set()
             needsDisplay = true
         } else if let rect = selectionRect {
-            if activeTool != .none && rect.contains(pt) {
-                (activeTool == .text ? NSCursor.iBeam : NSCursor.crosshair).set()
-            } else if activeTool == .none, let _ = hitHandle(at: pt, in: rect) {
-                NSCursor.crosshair.set()
-            } else if activeTool == .none && rect.contains(pt) {
-                NSCursor.openHand.set()
-            } else {
-                NSCursor.arrow.set()
-            }
+            updateCursorForSelection(at: pt, in: rect)
+        }
+    }
+
+    private func updateCursorForSelection(at pt: CGPoint, in rect: CGRect) {
+        if activeTool != .none && rect.contains(pt) {
+            (activeTool == .text ? NSCursor.iBeam : NSCursor.crosshair).set()
+        } else if activeTool == .none, hitHandle(at: pt, in: rect) != nil {
+            NSCursor.crosshair.set()
+        } else if isHoveringLiveText(at: pt, in: rect) {
+            NSCursor.iBeam.set()
+        } else if activeTool == .none && rect.contains(pt) {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
         }
     }
 
@@ -340,8 +385,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         let pt = convert(event.locationInWindow, from: nil)
         currentMousePoint = pt
 
-        // If clicking inside toolbar or OCR side panel, let them handle it
+        // If clicking inside toolbar, copy-text pill, or OCR side panel, let them handle it
         if !toolbar.isHidden && toolbar.frame.contains(pt) {
+            super.mouseDown(with: event)
+            return
+        }
+        if let pill = copyTextPillButton, pill.frame.contains(pt) {
             super.mouseDown(with: event)
             return
         }
@@ -356,14 +405,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
 
         if let rect = selectionRect {
-            // Double-click inside selection with no active tool -> Done & copy (WeChat behavior)
-            if event.clickCount == 2 && activeTool == .none && rect.contains(pt) {
-                toolbarDidTapDone()
-                return
-            }
-
             if activeTool != .none {
                 guard rect.contains(pt) else { return }
+                clearLiveTextSelection()
                 if activeTool == .text {
                     beginTextEditor(at: pt)
                 } else {
@@ -374,12 +418,45 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             }
 
             if let handle = hitHandle(at: pt, in: rect) {
+                clearLiveTextSelection()
+                dismissOCRSidePanel()
                 dragMode = .resizingSelection(handle: handle, originalRect: rect)
                 toolbar.isHidden = true
                 return
             }
 
+            // Direct Live-Text hover & drag-selection on image text
+            if isHoveringLiveText(at: pt, in: rect) {
+                let normPt = normalizedPoint(for: pt, in: rect)
+                if event.clickCount == 2,
+                   let lineIdx = OCRTextSelectionHelper.hitTestLine(at: normPt, in: liveTextLines) {
+                    let line = liveTextLines[lineIdx]
+                    liveTextSelectedText = line.text
+                    liveTextHighlightRects = [viewRect(for: line.boundingBox, in: rect)]
+                    showCopyTextPill(near: liveTextHighlightRects)
+                    needsDisplay = true
+                    return
+                }
+                clearLiveTextSelection()
+                dragMode = .selectingText(anchorNorm: normPt)
+                NSCursor.iBeam.set()
+                needsDisplay = true
+                return
+            }
+
+            // Double-click inside non-text area of selection -> Done & copy (WeChat behavior)
+            if event.clickCount == 2 && rect.contains(pt) {
+                toolbarDidTapDone()
+                return
+            }
+
+            if !liveTextHighlightRects.isEmpty {
+                clearLiveTextSelection()
+                needsDisplay = true
+            }
+
             if rect.contains(pt) {
+                dismissOCRSidePanel()
                 dragMode = .movingSelection(startPoint: pt, originalRect: rect)
                 toolbar.isHidden = true
                 return
@@ -426,6 +503,18 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             updateDraftAnnotation(start: startPoint, current: pt)
             needsDisplay = true
 
+        case .selectingText(let anchorNorm):
+            guard let rect = selectionRect?.standardized else { break }
+            let currNorm = normalizedPoint(for: pt, in: rect)
+            let sel = OCRTextSelectionHelper.selection(in: liveTextLines, from: anchorNorm, to: currNorm)
+            let newRects = sel.rects.map { viewRect(for: $0, in: rect) }
+            NSCursor.iBeam.set()
+            if sel.text != liveTextSelectedText || newRects != liveTextHighlightRects {
+                liveTextSelectedText = sel.text
+                liveTextHighlightRects = newRects
+                needsDisplay = true
+            }
+
         case .none:
             break
         }
@@ -444,12 +533,14 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             dragMode = .none
             if selectionRect != nil {
                 positionAndShowToolbar()
+                triggerBackgroundLiveTextOCR()
             }
             needsDisplay = true
 
         case .movingSelection, .resizingSelection:
             dragMode = .none
             positionAndShowToolbar()
+            triggerBackgroundLiveTextOCR()
             needsDisplay = true
 
         case .drawingAnnotation:
@@ -460,6 +551,15 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 toolbar.setUndoRedoEnabled(canUndo: !annotations.isEmpty, canRedo: !redoStack.isEmpty)
             }
             dragMode = .none
+            needsDisplay = true
+
+        case .selectingText:
+            dragMode = .none
+            if !liveTextSelectedText.isEmpty && !liveTextHighlightRects.isEmpty {
+                showCopyTextPill(near: liveTextHighlightRects)
+            } else {
+                clearLiveTextSelection()
+            }
             needsDisplay = true
 
         case .none:
@@ -576,12 +676,18 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             commitActiveTextEditor()
             return
         }
+        if !liveTextHighlightRects.isEmpty {
+            clearLiveTextSelection()
+            needsDisplay = true
+            return
+        }
         if ocrSidePanel != nil {
             dismissOCRSidePanel()
             return
         }
         if selectionRect != nil {
             selectionRect = nil
+            resetLiveTextLayout()
             annotations.removeAll()
             redoStack.removeAll()
             activeTool = .none
@@ -590,6 +696,111 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         } else {
             toolbarDidTapCancel()
         }
+    }
+
+    // MARK: - Live-Text Background OCR & Direct Image Selection
+
+    private func normalizedPoint(for viewPt: CGPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(
+            x: max(0, min(1, (viewPt.x - rect.minX) / max(1, rect.width))),
+            y: max(0, min(1, (viewPt.y - rect.minY) / max(1, rect.height)))
+        )
+    }
+
+    private func viewRect(for normRect: CGRect, in rect: CGRect) -> CGRect {
+        CGRect(
+            x: rect.minX + normRect.minX * rect.width,
+            y: rect.minY + normRect.minY * rect.height,
+            width: normRect.width * rect.width,
+            height: normRect.height * rect.height
+        )
+    }
+
+    private func isHoveringLiveText(at pt: CGPoint, in rect: CGRect) -> Bool {
+        guard activeTool == .none, !liveTextLines.isEmpty, rect.contains(pt) else { return false }
+        let normPt = normalizedPoint(for: pt, in: rect)
+        return OCRTextSelectionHelper.hitTestLine(at: normPt, in: liveTextLines) != nil
+    }
+
+    private func clearLiveTextSelection() {
+        liveTextSelectedText = ""
+        liveTextHighlightRects.removeAll()
+        copyTextPillButton?.removeFromSuperview()
+        copyTextPillButton = nil
+    }
+
+    private func resetLiveTextLayout() {
+        liveTextRequestID = UUID()
+        liveTextCompleted = false
+        liveTextLines.removeAll()
+        clearLiveTextSelection()
+    }
+
+    private func triggerBackgroundLiveTextOCR() {
+        resetLiveTextLayout()
+        guard let rect = selectionRect?.standardized, rect.width >= 20, rect.height >= 16,
+              let cleanImage = renderedFinalImage(includeAnnotations: false) else { return }
+        let reqID = liveTextRequestID
+        OCREngine.shared.recognizeTextLayout(in: cleanImage) { [weak self] result in
+            guard let self = self, self.liveTextRequestID == reqID else { return }
+            if case .success(let lines) = result {
+                self.liveTextLines = lines
+                self.liveTextCompleted = true
+                if let r = self.selectionRect?.standardized, r.contains(self.currentMousePoint) {
+                    self.updateCursorForSelection(at: self.currentMousePoint, in: r)
+                }
+            }
+        }
+    }
+
+    private func showCopyTextPill(near rects: [CGRect]) {
+        copyTextPillButton?.removeFromSuperview()
+        copyTextPillButton = nil
+        guard let lastRect = rects.last else { return }
+
+        let btn = NSButton(title: "复制文字", target: self, action: #selector(copySelectedLiveTextTapped))
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.appearance = NSAppearance(named: .aqua)
+        btn.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        btn.attributedTitle = NSAttributedString(
+            string: "复制文字",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+        )
+        btn.layer?.backgroundColor = weChatGreen.cgColor
+        btn.layer?.cornerRadius = 14
+        btn.shadow = {
+            let s = NSShadow()
+            s.shadowOffset = NSSize(width: 0, height: -2)
+            s.shadowBlurRadius = 8
+            s.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.25)
+            return s
+        }()
+
+        let pillW: CGFloat = 84
+        let pillH: CGFloat = 28
+        var px = lastRect.maxX - pillW
+        px = max(10, min(px, bounds.width - pillW - 10))
+        var py = lastRect.minY - pillH - 6
+        if py < 10 || (!toolbar.isHidden && toolbar.frame.intersects(CGRect(x: px, y: py, width: pillW, height: pillH))) {
+            py = min(bounds.height - pillH - 10, (rects.first?.maxY ?? lastRect.maxY) + 6)
+        }
+        btn.frame = NSRect(x: px, y: py, width: pillW, height: pillH)
+        addSubview(btn)
+        copyTextPillButton = btn
+    }
+
+    @objc private func copySelectedLiveTextTapped() {
+        let text = liveTextSelectedText
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        clearLiveTextSelection()
+        needsDisplay = true
+        ToastHUD.show("已复制选中文字")
     }
 
     private func commitActiveTextEditor() {
@@ -697,6 +908,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     func toolbarDidSelectTool(_ tool: AnnotationTool) {
         commitActiveTextEditor()
+        if tool != .none {
+            clearLiveTextSelection()
+        }
         activeTool = tool
         if tool == .mosaic {
             ensureMosaicCache(for: style.mosaicBlockSize)
@@ -733,12 +947,16 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func toolbarDidTapOCR() {
-        guard let rect = selectionRect?.standardized,
-              let cleanImage = renderedFinalImage(includeAnnotations: false) else { return }
-        showOCRSidePanel(beside: rect, image: cleanImage)
+        guard let rect = selectionRect?.standardized else { return }
+        if liveTextCompleted {
+            showOCRSidePanel(beside: rect, precomputedLines: liveTextLines, fallbackImage: nil)
+            return
+        }
+        guard let cleanImage = renderedFinalImage(includeAnnotations: false) else { return }
+        showOCRSidePanel(beside: rect, precomputedLines: nil, fallbackImage: cleanImage)
     }
 
-    private func showOCRSidePanel(beside rect: CGRect, image: CGImage) {
+    private func showOCRSidePanel(beside rect: CGRect, precomputedLines: [OCRRecognizedLine]?, fallbackImage: CGImage?) {
         dismissOCRSidePanel()
 
         let panelW: CGFloat = min(380, max(300, bounds.width * 0.28))
@@ -764,7 +982,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
         addSubview(panel)
         ocrSidePanel = panel
-        panel.runOCR(on: image)
+        if let precomputed = precomputedLines {
+            panel.displayPrecomputedLines(precomputed)
+        } else if let image = fallbackImage {
+            panel.runOCR(on: image)
+        }
     }
 
     private func dismissOCRSidePanel() {

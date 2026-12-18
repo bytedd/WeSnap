@@ -20,35 +20,53 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
   exit 1
 fi
 
-mkdir -p "${DIST_DIR}"
-rm -f "${DMG_PATH}" "${DMG_PATH}.sha256"
+# 若之前挂载过同名 DMG 卷且未推出，先自动推出避免 hdiutil 冲突或报 Resource busy
+for vol in "/Volumes/${APP_NAME}"*; do
+  if [[ -d "${vol}" ]]; then
+    echo "==> 检测到已挂载旧卷 ${vol}，正在自动推出..."
+    hdiutil detach "${vol}" -force >/dev/null 2>&1 || true
+  fi
+done
 
+mkdir -p "${DIST_DIR}"
+
+# 源目录与临时输出目录严格分离，避免 hdiutil 写入 -srcfolder 自身导致失败
 STAGE_DIR="$(mktemp -d)"
-trap 'rm -rf "${STAGE_DIR}"' EXIT
+TMP_OUT_DIR="$(mktemp -d)"
+TMP_DMG="${TMP_OUT_DIR}/${DMG_NAME}"
+trap 'rm -rf "${STAGE_DIR}" "${TMP_OUT_DIR}"' EXIT
 
 cp -R "${APP_BUNDLE}" "${STAGE_DIR}/${APP_NAME}.app"
 ln -s /Applications "${STAGE_DIR}/Applications"
 
 echo "==> 正在创建 DMG: ${DMG_PATH}"
-# macOS CI runner 上 hdiutil 偶发资源忙，增加重试机制
+# macOS 上 hdiutil 偶发资源忙，增加重试机制；先写入独立临时目录，成功后再原子移动到 dist/
 for attempt in 1 2 3; do
+  rm -f "${TMP_DMG}"
   if hdiutil create \
     -volname "${APP_NAME} v${VERSION_STR}" \
     -srcfolder "${STAGE_DIR}" \
     -ov \
     -format UDZO \
     -imagekey zlib-level=9 \
-    "${DMG_PATH}"; then
+    "${TMP_DMG}"; then
     break
   fi
   if [[ "${attempt}" -eq 3 ]]; then
-    echo "错误：DMG 创建失败（已重试 3 次）" >&2
+    echo "错误：DMG 创建失败（已重试 3 次）。可先在访达中推出旧的 WeSnap 磁盘映像，或直接将根目录 WeSnap.app 拖入应用程序。" >&2
     exit 1
   fi
   echo "==> hdiutil 暂时繁忙，2 秒后重试 (${attempt}/3)..."
   sleep 2
 done
 
-shasum -a 256 "${DMG_PATH}" > "${DMG_PATH}.sha256"
+if [[ ! -s "${TMP_DMG}" ]]; then
+  echo "错误：生成的 DMG 文件为空或不存在：${TMP_DMG}" >&2
+  exit 1
+fi
+
+mv -f "${TMP_DMG}" "${DMG_PATH}"
+(cd "${DIST_DIR}" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
 echo "==> DMG 打包完成: ${DMG_PATH}"
+ls -lh "${DMG_PATH}"
 cat "${DMG_PATH}.sha256"

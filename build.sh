@@ -42,6 +42,7 @@ compile_arch() {
   swiftc \
     -swift-version 5 \
     -O \
+    -warnings-as-errors \
     -target "${target_arch}-apple-macosx${MIN_MACOS}" \
     "${FRAMEWORKS[@]}" \
     "${PROJECT_DIR}/Sources/"*.swift \

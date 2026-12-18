@@ -12,9 +12,125 @@ protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidTapDone()
 }
 
+/// Custom light-themed hover tooltip rendered above the `.screenSaver` overlay window
+/// after a configurable dwell delay (default 1.5s), since native NSView tooltips do not
+/// reliably appear on borderless `.screenSaver` panels.
+final class ToolbarHoverTooltipController {
+    static let defaultDelay: TimeInterval = 1.0
+
+    private var pendingWorkItem: DispatchWorkItem?
+    private var tooltipPanel: NSPanel?
+    private weak var hoveredButton: NSView?
+
+    deinit {
+        cancelAndHide()
+    }
+
+    func buttonDidEnter(_ button: NSView, title: String, detail: String, delay: TimeInterval = ToolbarHoverTooltipController.defaultDelay) {
+        cancelAndHide()
+        hoveredButton = button
+        let work = DispatchWorkItem { [weak self, weak button] in
+            guard let self = self, let btn = button, self.hoveredButton === btn,
+                  !btn.isHiddenOrHasHiddenAncestor, let win = btn.window, win.isVisible else { return }
+            self.showTooltip(for: btn, in: win, title: title, detail: detail)
+        }
+        pendingWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func buttonDidExit(_ button: NSView) {
+        if hoveredButton === button {
+            cancelAndHide()
+        }
+    }
+
+    func cancelAndHide() {
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        hoveredButton = nil
+        if let panel = tooltipPanel {
+            panel.orderOut(nil)
+            panel.close()
+            tooltipPanel = nil
+        }
+    }
+
+    private func showTooltip(for button: NSView, in hostWindow: NSWindow, title: String, detail: String) {
+        let btnInWindow = button.convert(button.bounds, to: nil)
+        let btnInScreen = hostWindow.convertToScreen(btnInWindow)
+
+        let titleLbl = NSTextField(labelWithString: title)
+        titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        titleLbl.textColor = WeSnapTheme.textPrimary
+        titleLbl.sizeToFit()
+
+        let detailLbl = NSTextField(labelWithString: detail)
+        detailLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        detailLbl.textColor = WeSnapTheme.textSecondary
+        detailLbl.sizeToFit()
+
+        let padX: CGFloat = 11
+        let padY: CGFloat = 7
+        let spacing: CGFloat = detail.isEmpty ? 0 : 2
+        let contentW = max(titleLbl.frame.width, detailLbl.frame.width)
+        let contentH = titleLbl.frame.height + (detail.isEmpty ? 0 : (spacing + detailLbl.frame.height))
+        let panelW = ceil(contentW + padX * 2)
+        let panelH = ceil(contentH + padY * 2)
+
+        let screenFrame = hostWindow.screen?.frame ?? ScreenCaptureEngine.activeScreenFrame()
+        let gap: CGFloat = 8
+        var x = btnInScreen.midX - panelW / 2
+        x = max(screenFrame.minX + 8, min(x, screenFrame.maxX - panelW - 8))
+        var y = btnInScreen.maxY + gap
+        if y + panelH > screenFrame.maxY - 8 {
+            y = max(screenFrame.minY + 8, btnInScreen.minY - panelH - gap)
+        }
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: x.rounded(), y: y.rounded(), width: panelW, height: panelH),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.appearance = WeSnapTheme.lightAppearance
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: panelW, height: panelH))
+        WeSnapTheme.applyFloatingCardStyle(to: container, cornerRadius: 8, withShadow: false)
+
+        if detail.isEmpty {
+            titleLbl.frame = NSRect(x: padX, y: padY, width: titleLbl.frame.width, height: titleLbl.frame.height)
+            container.addSubview(titleLbl)
+        } else {
+            detailLbl.frame = NSRect(x: padX, y: padY, width: detailLbl.frame.width, height: detailLbl.frame.height)
+            titleLbl.frame = NSRect(x: padX, y: padY + detailLbl.frame.height + spacing, width: titleLbl.frame.width, height: titleLbl.frame.height)
+            container.addSubview(titleLbl)
+            container.addSubview(detailLbl)
+        }
+
+        panel.contentView = container
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        tooltipPanel = panel
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            panel.animator().alphaValue = 1.0
+        }
+    }
+}
+
 /// Hoverable icon button matching macOS WeChat's clean light toolbar feel.
 private final class ToolbarIconButton: NSButton {
     var isToolActive: Bool = false { didSet { refreshBackground() } }
+    var hoverTitle: String = ""
+    var hoverDetail: String = ""
+    var onHoverChange: ((NSButton, Bool, String, String) -> Void)?
     private var isHovered: Bool = false { didSet { refreshBackground() } }
     private var trackingAreaRef: NSTrackingArea?
 
@@ -33,10 +149,17 @@ private final class ToolbarIconButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
+        onHoverChange?(self, true, hoverTitle, hoverDetail)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
+        onHoverChange?(self, false, hoverTitle, hoverDetail)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onHoverChange?(self, false, hoverTitle, hoverDetail)
+        super.mouseDown(with: event)
     }
 
     private func refreshBackground() {
@@ -65,6 +188,7 @@ final class ToolbarView: NSView {
     private var styleDivider: NSView!
     private var undoButton: ToolbarIconButton!
     private var redoButton: ToolbarIconButton!
+    private let tooltipController = ToolbarHoverTooltipController()
 
     private let weChatGreen = WeSnapTheme.green
     private let cancelRed = WeSnapTheme.cancelRed
@@ -73,6 +197,16 @@ final class ToolbarView: NSView {
     private let mainHeight: CGFloat = 50
     private let styleHeight: CGFloat = 44
     private let gap: CGFloat = 8
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden { tooltipController.cancelAndHide() }
+        }
+    }
+
+    func hideTooltip() {
+        tooltipController.cancelAndHide()
+    }
 
     var showsStyleBar: Bool { activeTool != .none }
 
@@ -117,17 +251,17 @@ final class ToolbarView: NSView {
         ])
 
         // Annotation tools (matching WeChat macOS order & crisp light-stroke icons)
-        let tools: [(AnnotationTool, String, String)] = [
-            (.rectangle, "rectangle", "矩形"),
-            (.ellipse, "circle", "椭圆"),
-            (.arrow, "arrow.up.right", "箭头"),
-            (.brush, "pencil", "画笔"),
-            (.mosaic, "checkerboard.rectangle", "马赛克"),
-            (.text, "t.square", "文字")
+        let tools: [(AnnotationTool, String, String, String)] = [
+            (.rectangle, "rectangle", "矩形标注", "框选重点区域"),
+            (.ellipse, "circle", "椭圆标注", "圈出重点内容"),
+            (.arrow, "arrow.up.right", "箭头标注", "绘制指向箭头"),
+            (.brush, "pencil", "画笔涂鸦", "自由手绘线条"),
+            (.mosaic, "checkerboard.rectangle", "马赛克", "涂抹遮挡敏感信息"),
+            (.text, "t.square", "添加文字", "在截图上输入文字说明")
         ]
 
-        for (tool, symbol, tip) in tools {
-            let btn = makeIconButton(symbol: symbol, tooltip: tip, action: #selector(toolButtonClicked(_:)))
+        for (tool, symbol, title, detail) in tools {
+            let btn = makeIconButton(symbol: symbol, title: title, detail: detail, action: #selector(toolButtonClicked(_:)))
             btn.tag = tagForTool(tool)
             toolButtons[tool] = btn
             stack.addArrangedSubview(btn)
@@ -136,12 +270,12 @@ final class ToolbarView: NSView {
         stack.addArrangedSubview(makeDivider())
 
         // Utility tools: OCR, Undo, Redo, Save, Pin
-        stack.addArrangedSubview(makeIconButton(symbol: "text.viewfinder", tooltip: "提取文字 (OCR)", action: #selector(ocrClicked)))
+        stack.addArrangedSubview(makeIconButton(symbol: "text.viewfinder", title: "提取文字", detail: "离线识别选区内的中英文文字", action: #selector(ocrClicked)))
 
         stack.addArrangedSubview(makeDivider())
 
-        undoButton = makeIconButton(symbol: "arrow.uturn.backward", tooltip: "撤销", action: #selector(undoClicked))
-        redoButton = makeIconButton(symbol: "arrow.uturn.forward", tooltip: "重做", action: #selector(redoClicked))
+        undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注", action: #selector(undoClicked))
+        redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注", action: #selector(redoClicked))
         undoButton.isEnabled = false
         redoButton.isEnabled = false
         undoButton.alphaValue = 0.32
@@ -149,17 +283,17 @@ final class ToolbarView: NSView {
         stack.addArrangedSubview(undoButton)
         stack.addArrangedSubview(redoButton)
 
-        stack.addArrangedSubview(makeIconButton(symbol: "square.and.arrow.down", tooltip: "保存", action: #selector(saveClicked)))
-        stack.addArrangedSubview(makeIconButton(symbol: "pin", tooltip: "贴图置顶", action: #selector(pinClicked)))
+        stack.addArrangedSubview(makeIconButton(symbol: "square.and.arrow.down", title: "保存图片", detail: "将截图导出为 PNG 文件", action: #selector(saveClicked)))
+        stack.addArrangedSubview(makeIconButton(symbol: "pin", title: "贴图置顶", detail: "将截图悬浮钉在桌面最上层", action: #selector(pinClicked)))
 
         stack.addArrangedSubview(makeDivider())
 
         // Cancel (soft coral red X) & Done (WeChat green checkmark)
-        let cancelBtn = makeIconButton(symbol: "xmark", tooltip: "取消", action: #selector(cancelClicked), weight: .regular)
+        let cancelBtn = makeIconButton(symbol: "xmark", title: "取消截图", detail: "放弃本次截图并退出", action: #selector(cancelClicked), weight: .regular)
         cancelBtn.contentTintColor = cancelRed
         stack.addArrangedSubview(cancelBtn)
 
-        let doneBtn = makeIconButton(symbol: "checkmark", tooltip: "完成并复制", action: #selector(doneClicked), weight: .semibold)
+        let doneBtn = makeIconButton(symbol: "checkmark", title: "完成并复制", detail: "确认截图并复制到剪贴板", action: #selector(doneClicked), weight: .semibold)
         doneBtn.contentTintColor = weChatGreen
         stack.addArrangedSubview(doneBtn)
     }
@@ -308,7 +442,8 @@ final class ToolbarView: NSView {
 
     private func makeIconButton(
         symbol: String,
-        tooltip: String,
+        title: String,
+        detail: String,
         action: Selector,
         customSymbol: String? = nil,
         weight: NSFont.Weight = .light
@@ -316,14 +451,22 @@ final class ToolbarView: NSView {
         let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 38, height: 38))
         btn.isBordered = false
         btn.title = ""
-        btn.toolTip = tooltip
+        btn.hoverTitle = title
+        btn.hoverDetail = detail
+        btn.onHoverChange = { [weak self] button, entered, t, d in
+            if entered {
+                self?.tooltipController.buttonDidEnter(button, title: t, detail: d)
+            } else {
+                self?.tooltipController.buttonDidExit(button)
+            }
+        }
         btn.target = self
         btn.action = action
         btn.wantsLayer = true
         btn.layer?.cornerRadius = 8
 
-        let chosen = customSymbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: tooltip) }
-            ?? NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        let chosen = customSymbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: title) }
+            ?? NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         if let img = chosen {
             let cfg = NSImage.SymbolConfiguration(pointSize: 18, weight: weight)
             btn.image = img.withSymbolConfiguration(cfg)

@@ -154,6 +154,14 @@ final class HotKeyManager {
         installHandler()
     }
 
+    deinit {
+        unregister()
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+    }
+
     private func installHandler() {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
