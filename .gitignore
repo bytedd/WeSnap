@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build & Release Artifacts
+WeSnap.app/
+dist/
+build/
+.build/
+*.dmg
+*.dmg.sha256
+*.iconset/
+
+# Xcode / SwiftPM
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+.swiftpm/
