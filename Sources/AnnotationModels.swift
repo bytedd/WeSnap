@@ -46,6 +46,211 @@ enum AnnotationItem {
     case brush(points: [CGPoint], color: NSColor, lineWidth: CGFloat)
     case mosaic(points: [CGPoint], brushWidth: CGFloat, blockSize: CGFloat)
     case text(origin: CGPoint, text: String, color: NSColor, fontSize: CGFloat)
+
+    /// Returns a copy of this annotation shifted by `(dx, dy)` in view points.
+    func translated(by dx: CGFloat, dy: CGFloat) -> AnnotationItem {
+        switch self {
+        case .rectangle(let rect, let color, let lineWidth):
+            return .rectangle(rect: rect.offsetBy(dx: dx, dy: dy), color: color, lineWidth: lineWidth)
+        case .ellipse(let rect, let color, let lineWidth):
+            return .ellipse(rect: rect.offsetBy(dx: dx, dy: dy), color: color, lineWidth: lineWidth)
+        case .arrow(let start, let end, let color, let lineWidth):
+            return .arrow(
+                start: CGPoint(x: start.x + dx, y: start.y + dy),
+                end: CGPoint(x: end.x + dx, y: end.y + dy),
+                color: color,
+                lineWidth: lineWidth
+            )
+        case .brush(let points, let color, let lineWidth):
+            return .brush(
+                points: points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
+                color: color,
+                lineWidth: lineWidth
+            )
+        case .mosaic(let points, let brushWidth, let blockSize):
+            return .mosaic(
+                points: points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
+                brushWidth: brushWidth,
+                blockSize: blockSize
+            )
+        case .text(let origin, let text, let color, let fontSize):
+            return .text(
+                origin: CGPoint(x: origin.x + dx, y: origin.y + dy),
+                text: text,
+                color: color,
+                fontSize: fontSize
+            )
+        }
+    }
+
+    private struct TextMeasureKey: Hashable {
+        let text: String
+        let fontSizeTenths: Int
+    }
+
+    /// Bounded main-thread cache for CoreText string measurement so 120Hz hover hit-testing never re-layouts text.
+    private static var textSizeCache: [TextMeasureKey: CGSize] = [:]
+
+    private static func cachedTextSize(for text: String, fontSize: CGFloat) -> CGSize {
+        guard !text.isEmpty else { return .zero }
+        let key = TextMeasureKey(text: text, fontSizeTenths: Int((fontSize * 10).rounded()))
+        if let cached = textSizeCache[key] { return cached }
+        let sz = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)])
+        if textSizeCache.count >= 256 {
+            textSizeCache.removeAll(keepingCapacity: true)
+        }
+        textSizeCache[key] = sz
+        return sz
+    }
+
+    /// Bounding rectangle of the annotation in view points (used for text frames and fast hit-test rejection).
+    func boundingRect() -> CGRect {
+        switch self {
+        case .rectangle(let rect, _, _), .ellipse(let rect, _, _):
+            return rect.standardized
+        case .arrow(let start, let end, _, _):
+            return CGRect(
+                x: min(start.x, end.x),
+                y: min(start.y, end.y),
+                width: abs(end.x - start.x),
+                height: abs(end.y - start.y)
+            )
+        case .brush(let points, _, _), .mosaic(let points, _, _):
+            guard let first = points.first else { return .zero }
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for p in points.dropFirst() {
+                if p.x < minX { minX = p.x }
+                if p.x > maxX { maxX = p.x }
+                if p.y < minY { minY = p.y }
+                if p.y > maxY { maxY = p.y }
+            }
+            return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        case .text(let origin, let text, _, let fontSize):
+            guard !text.isEmpty else { return CGRect(origin: origin, size: .zero) }
+            return CGRect(origin: origin, size: Self.cachedTextSize(for: text, fontSize: fontSize))
+        }
+    }
+
+    /// Hit-tests `point` against this annotation (perimeter for hollow shapes, stroke for arrows/brushes, full box for text).
+    func hitTest(point: CGPoint, tolerance: CGFloat = 8.0) -> Bool {
+        switch self {
+        case .rectangle(let rawRect, _, let lineWidth):
+            let r = rawRect.standardized
+            let tol = max(tolerance, lineWidth * 0.5 + 5.0)
+            let outer = r.insetBy(dx: -tol, dy: -tol)
+            guard outer.contains(point) else { return false }
+            let inner = r.insetBy(dx: tol, dy: tol)
+            if inner.width > 0 && inner.height > 0 && inner.contains(point) {
+                return false
+            }
+            return true
+
+        case .ellipse(let rawRect, _, let lineWidth):
+            let r = rawRect.standardized
+            let tol = max(tolerance, lineWidth * 0.5 + 5.0)
+            guard r.insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
+            let rx = max(1, r.width * 0.5)
+            let ry = max(1, r.height * 0.5)
+            let nx = (point.x - r.midX) / rx
+            let ny = (point.y - r.midY) / ry
+            let normDist = hypot(nx, ny)
+            let approxPxDist = abs(normDist - 1.0) * min(rx, ry)
+            return approxPxDist <= tol
+
+        case .arrow(let start, let end, _, let lineWidth):
+            let tol = max(tolerance, lineWidth * 0.5 + 6.0)
+            let minX = min(start.x, end.x) - tol, maxX = max(start.x, end.x) + tol
+            let minY = min(start.y, end.y) - tol, maxY = max(start.y, end.y) + tol
+            guard point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY else { return false }
+            return Self.distanceSquaredToSegment(point: point, a: start, b: end) <= tol * tol
+
+        case .brush(let points, _, let lineWidth):
+            guard !points.isEmpty else { return false }
+            let tol = max(tolerance, lineWidth * 0.5 + 5.0)
+            guard boundingRect().insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
+            let tolSq = tol * tol
+            if points.count == 1 {
+                let dx = point.x - points[0].x, dy = point.y - points[0].y
+                return dx * dx + dy * dy <= tolSq
+            }
+            for i in 1..<points.count {
+                if Self.distanceSquaredToSegment(point: point, a: points[i - 1], b: points[i]) <= tolSq {
+                    return true
+                }
+            }
+            return false
+
+        case .mosaic(let points, let brushWidth, _):
+            guard !points.isEmpty else { return false }
+            let tol = max(tolerance, brushWidth * 0.5 + 2.0)
+            guard boundingRect().insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
+            let tolSq = tol * tol
+            if points.count == 1 {
+                let dx = point.x - points[0].x, dy = point.y - points[0].y
+                return dx * dx + dy * dy <= tolSq
+            }
+            for i in 1..<points.count {
+                if Self.distanceSquaredToSegment(point: point, a: points[i - 1], b: points[i]) <= tolSq {
+                    return true
+                }
+            }
+            return false
+
+        case .text(_, let text, _, _):
+            guard !text.isEmpty else { return false }
+            return boundingRect().insetBy(dx: -6, dy: -4).contains(point)
+        }
+    }
+
+    /// Anchor dots drawn on screen when the user hovers over an annotation to indicate it can be dragged.
+    func hoverHandles() -> [CGPoint] {
+        switch self {
+        case .rectangle(let rawRect, _, _):
+            let r = rawRect.standardized
+            return [
+                CGPoint(x: r.minX, y: r.maxY),
+                CGPoint(x: r.maxX, y: r.maxY),
+                CGPoint(x: r.maxX, y: r.minY),
+                CGPoint(x: r.minX, y: r.minY)
+            ]
+        case .ellipse(let rawRect, _, _):
+            let r = rawRect.standardized
+            return [
+                CGPoint(x: r.midX, y: r.maxY),
+                CGPoint(x: r.maxX, y: r.midY),
+                CGPoint(x: r.midX, y: r.minY),
+                CGPoint(x: r.minX, y: r.midY)
+            ]
+        case .arrow(let start, let end, _, _):
+            return [start, end]
+        case .brush(let points, _, _), .mosaic(let points, _, _):
+            guard let first = points.first else { return [] }
+            if points.count == 1 { return [first] }
+            return [first, points[points.count / 2], points[points.count - 1]]
+        case .text:
+            let r = boundingRect().insetBy(dx: -4, dy: -2)
+            return [
+                CGPoint(x: r.minX, y: r.maxY),
+                CGPoint(x: r.maxX, y: r.maxY),
+                CGPoint(x: r.maxX, y: r.minY),
+                CGPoint(x: r.minX, y: r.minY)
+            ]
+        }
+    }
+
+    private static func distanceSquaredToSegment(point p: CGPoint, a: CGPoint, b: CGPoint) -> CGFloat {
+        let vx = b.x - a.x
+        let vy = b.y - a.y
+        let lenSq = vx * vx + vy * vy
+        if lenSq < 0.0001 {
+            let dx = p.x - a.x, dy = p.y - a.y
+            return dx * dx + dy * dy
+        }
+        let t = max(0, min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq))
+        let dx = p.x - (a.x + t * vx)
+        let dy = p.y - (a.y + t * vy)
+        return dx * dx + dy * dy
+    }
 }
 
 final class AnnotationRenderer {

@@ -243,28 +243,19 @@ final class OCREngine {
         return outputLines.joined(separator: "\n")
     }
 
-    /// Runs offline macOS Vision OCR (Chinese Simplified/Traditional + English) on a CGImage,
-    /// preserving the visual layout (indentation, line grouping, column gaps, paragraph breaks).
-    func recognizeText(in cgImage: CGImage, completion: @escaping (Result<String, Error>) -> Void) {
-        guard cgImage.width >= 3, cgImage.height >= 3 else {
-            DispatchQueue.main.async { completion(.success("")) }
-            return
-        }
+    /// Shared Vision execution pipeline with unified language configuration and macOS 14+ CPU fallback.
+    private func performVisionTextRequest(
+        on cgImage: CGImage,
+        completion: @escaping (Result<[VNRecognizedTextObservation], Error>) -> Void
+    ) {
         ocrQueue.async {
             let request = VNRecognizeTextRequest { req, error in
                 if let error = error {
-                    DispatchQueue.main.async { completion(.failure(error)) }
+                    completion(.failure(error))
                     return
                 }
                 let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
-                let boxes: [OCRTextBox] = observations.compactMap { obs in
-                    guard let str = obs.topCandidates(1).first?.string else { return nil }
-                    return OCRTextBox(text: str, boundingBox: obs.boundingBox)
-                }
-                let formatted = Self.formatLayoutPreserving(boxes)
-                DispatchQueue.main.async {
-                    completion(.success(formatted))
-                }
+                completion(.success(observations))
             }
 
             request.recognitionLevel = .accurate
@@ -285,8 +276,30 @@ final class OCREngine {
                 do {
                     try handler.perform([request])
                 } catch {
-                    DispatchQueue.main.async { completion(.failure(error)) }
+                    completion(.failure(error))
                 }
+            }
+        }
+    }
+
+    /// Runs offline macOS Vision OCR (Chinese Simplified/Traditional + English) on a CGImage,
+    /// preserving the visual layout (indentation, line grouping, column gaps, paragraph breaks).
+    func recognizeText(in cgImage: CGImage, completion: @escaping (Result<String, Error>) -> Void) {
+        guard cgImage.width >= 3, cgImage.height >= 3 else {
+            DispatchQueue.main.async { completion(.success("")) }
+            return
+        }
+        performVisionTextRequest(on: cgImage) { result in
+            switch result {
+            case .failure(let error):
+                DispatchQueue.main.async { completion(.failure(error)) }
+            case .success(let observations):
+                let boxes: [OCRTextBox] = observations.compactMap { obs in
+                    guard let str = obs.topCandidates(1).first?.string else { return nil }
+                    return OCRTextBox(text: str, boundingBox: obs.boundingBox)
+                }
+                let formatted = Self.formatLayoutPreserving(boxes)
+                DispatchQueue.main.async { completion(.success(formatted)) }
             }
         }
     }
@@ -298,13 +311,11 @@ final class OCREngine {
             DispatchQueue.main.async { completion(.success([])) }
             return
         }
-        ocrQueue.async {
-            let request = VNRecognizeTextRequest { req, error in
-                if let error = error {
-                    DispatchQueue.main.async { completion(.failure(error)) }
-                    return
-                }
-                let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
+        performVisionTextRequest(on: cgImage) { result in
+            switch result {
+            case .failure(let error):
+                DispatchQueue.main.async { completion(.failure(error)) }
+            case .success(let observations):
                 var lines: [OCRRecognizedLine] = []
                 for obs in observations {
                     guard let candidate = obs.topCandidates(1).first else { continue }
@@ -341,30 +352,7 @@ final class OCREngine {
                     }
                     return a.boundingBox.midY > b.boundingBox.midY
                 }
-                DispatchQueue.main.async {
-                    completion(.success(lines))
-                }
-            }
-
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                if let cpuDevice = MLComputeDevice.allComputeDevices.first(where: {
-                    if case .cpu = $0 { return true }
-                    return false
-                }) {
-                    request.setComputeDevice(cpuDevice, for: .main)
-                }
-                do {
-                    try handler.perform([request])
-                } catch {
-                    DispatchQueue.main.async { completion(.failure(error)) }
-                }
+                DispatchQueue.main.async { completion(.success(lines)) }
             }
         }
     }
@@ -810,6 +798,12 @@ final class OCRResultPanel: NSPanel {
     override func close() {
         super.close()
         Self.activePanels.removeAll { $0 === self }
+    }
+
+    static func closeAll() {
+        let panels = activePanels
+        activePanels.removeAll()
+        for p in panels { p.close() }
     }
 
     static func show(for cgImage: CGImage, scaleFactor: CGFloat) {

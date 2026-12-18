@@ -736,6 +736,10 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
     }
 
 
+    func windowDidResignKey(_ notification: Notification) {
+        shortcutRecorder.stopRecording(restorePrevious: true)
+    }
+
     func windowWillClose(_ notification: Notification) {
         shortcutRecorder.stopRecording(restorePrevious: true)
     }

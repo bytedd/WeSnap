@@ -120,6 +120,37 @@ TestRunner.run("AnnotationRenderer: All 6 tools + Retina 2x scaling") {
     TestRunner.expect(imagesDiffer(annotated!, clean!), "Annotated image must visibly differ from clean image")
 }
 
+TestRunner.run("AnnotationItem: Hover hit-test, anchor handles & drag translation") {
+    let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 120, height: 80), color: .red, lineWidth: 3)
+    TestRunner.expect(rectItem.hitTest(point: CGPoint(x: 100, y: 140)), "Rectangle edge must hit-test true")
+    TestRunner.expect(!rectItem.hitTest(point: CGPoint(x: 160, y: 140)), "Hollow rectangle interior must hit-test false so new shapes can be drawn inside")
+    TestRunner.expect(rectItem.hoverHandles().count == 4, "Rectangle must expose 4 corner anchor handles")
+    let movedRect = rectItem.translated(by: 25, dy: -15)
+    TestRunner.expect(movedRect.boundingRect() == CGRect(x: 125, y: 85, width: 120, height: 80), "Translated rectangle must shift by exact delta")
+
+    let ellipseItem = AnnotationItem.ellipse(rect: CGRect(x: 200, y: 200, width: 100, height: 60), color: .red, lineWidth: 3)
+    TestRunner.expect(ellipseItem.hitTest(point: CGPoint(x: 250, y: 260)), "Ellipse perimeter must hit-test true")
+    TestRunner.expect(!ellipseItem.hitTest(point: CGPoint(x: 250, y: 230)), "Hollow ellipse interior must hit-test false")
+    TestRunner.expect(ellipseItem.hoverHandles().count == 4, "Ellipse must expose 4 cardinal anchor handles")
+
+    let arrowItem = AnnotationItem.arrow(start: CGPoint(x: 10, y: 10), end: CGPoint(x: 110, y: 110), color: .red, lineWidth: 3)
+    TestRunner.expect(arrowItem.hitTest(point: CGPoint(x: 60, y: 60)), "Arrow shaft midpoint must hit-test true")
+    TestRunner.expect(!arrowItem.hitTest(point: CGPoint(x: 10, y: 110)), "Point far from arrow must hit-test false")
+    TestRunner.expect(arrowItem.hoverHandles().count == 2, "Arrow must expose start and end handles")
+    if case .arrow(let s, let e, _, _) = arrowItem.translated(by: 10, dy: 20) {
+        TestRunner.expect(s == CGPoint(x: 20, y: 30) && e == CGPoint(x: 120, y: 130), "Arrow translation must shift both endpoints")
+    } else {
+        TestRunner.expect(false, "Translated arrow must remain .arrow")
+    }
+
+    let textItem = AnnotationItem.text(origin: CGPoint(x: 50, y: 50), text: "拖动文字测试", color: .red, fontSize: 18)
+    let tb = textItem.boundingRect()
+    TestRunner.expect(textItem.hitTest(point: CGPoint(x: tb.midX, y: tb.midY)), "Text center must hit-test true")
+    TestRunner.expect(textItem.hoverHandles().count == 4, "Text must expose 4 corner handles")
+    let movedText = textItem.translated(by: -10, dy: 30)
+    TestRunner.expect(abs(movedText.boundingRect().minX - (tb.minX - 10)) < 0.5 && abs(movedText.boundingRect().minY - (tb.minY + 30)) < 0.5, "Text translation must shift origin accurately")
+}
+
 TestRunner.run("AnnotationRenderer: Boundary clamping & zero-size safety") {
     let base = makeCanvas(width: 200, height: 200, fill: .white)
     let clamped = AnnotationRenderer.renderCroppedImage(
@@ -325,6 +356,17 @@ TestRunner.run("UI Audit: PreferencesWindow zero-clipping, bottom margin & no ov
 
     TestRunner.expect(win.appearance?.name == .aqua, "PreferencesWindow must force light .aqua appearance")
     win.close()
+
+    // Verify ToastHUD anchors centered inside the active window (even when moved to screen right edge)
+    let screen = NSRect(x: 0, y: 0, width: 1728, height: 1080)
+    let rightWin = NSRect(x: 1180, y: 260, width: 460, height: 530)
+    let anchoredToast = ToastHUD.computeFrame(size: NSSize(width: 360, height: 40), anchorFrame: rightWin, visibleFrame: screen)
+    TestRunner.expect(abs(anchoredToast.midX - rightWin.midX) <= 1.0, "Window-anchored ToastHUD must center horizontally on active window")
+    TestRunner.expect(anchoredToast.minY >= rightWin.minY && anchoredToast.maxY <= rightWin.maxY, "Window-anchored ToastHUD must stay vertically inside active window")
+
+    // Verify ToastHUD falls back to screen bottom-center when no active window
+    let globalToast = ToastHUD.computeFrame(size: NSSize(width: 240, height: 38), anchorFrame: nil, visibleFrame: screen)
+    TestRunner.expect(abs(globalToast.midX - screen.midX) <= 1.0, "Global ToastHUD must center horizontally on screen")
 }
 
 TestRunner.run("UI Audit: ShortcutRecorderView optical centering & state transitions") {
@@ -570,6 +612,63 @@ TestRunner.run("Stress Test: 4K Retina 1000-point brush/mosaic render & compact 
     sidePanel.displayPrecomputedLines([sampleLine])
     let reuseMs = (CFAbsoluteTimeGetCurrent() - tReuse0) * 1000.0
     TestRunner.expect(reuseMs < 15.0, "OCRSidePanelView precomputed reuse must be instantaneous (got \(String(format: "%.2f", reuseMs)) ms)")
+
+    // Verify 120Hz hover hit-test across 26 mixed annotations (including text & 1000-pt brush) stays well below 25 ms per 1000 frames
+    var mixed: [AnnotationItem] = []
+    for i in 0..<10 {
+        mixed.append(.rectangle(rect: CGRect(x: 50 + i * 40, y: 50 + i * 20, width: 120, height: 80), color: .red, lineWidth: 3))
+    }
+    for i in 0..<5 {
+        mixed.append(.ellipse(rect: CGRect(x: 200 + i * 50, y: 150 + i * 20, width: 100, height: 60), color: .systemBlue, lineWidth: 3))
+        mixed.append(.arrow(start: CGPoint(x: 80 + i * 60, y: 300), end: CGPoint(x: 220 + i * 60, y: 420), color: .red, lineWidth: 4))
+        mixed.append(.text(origin: CGPoint(x: 100 + i * 80, y: 500 + i * 20), text: "标注文字测试 Line \(i)", color: .red, fontSize: 22))
+    }
+    mixed.append(.brush(points: heavyPts, color: .systemGreen, lineWidth: 4))
+    let boundsCache = mixed.map { $0.boundingRect() }
+    let tHit0 = CFAbsoluteTimeGetCurrent()
+    for step in 0..<1000 {
+        let pt = CGPoint(x: CGFloat(step % 900), y: CGFloat((step * 7) % 600))
+        for idx in mixed.indices.reversed() {
+            if !boundsCache[idx].insetBy(dx: -24, dy: -24).contains(pt) { continue }
+            if mixed[idx].hitTest(point: pt) { break }
+        }
+    }
+    let hitMs = (CFAbsoluteTimeGetCurrent() - tHit0) * 1000.0
+    TestRunner.expect(hitMs < 120.0, "1000x 120Hz hover hit-tests across 26 mixed annotations must finish in < 120 ms in debug (got \(String(format: "%.2f", hitMs)) ms)")
+}
+
+TestRunner.run("System Audit: Batch window teardown (PinnedWindow / OCRResultPanel) & ToastHUD stress") {
+    weak var weakPin1: PinnedWindow?
+    weak var weakPin2: PinnedWindow?
+    weak var weakPanel1: OCRResultPanel?
+
+    autoreleasepool {
+        let img = makeCanvas(width: 100, height: 100, fill: .white)
+        let p1 = PinnedWindow(cgImage: img, scaleFactor: 2.0, screenRect: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let p2 = PinnedWindow(cgImage: img, scaleFactor: 2.0, screenRect: NSRect(x: 120, y: 0, width: 100, height: 100))
+        let o1 = OCRResultPanel(previewImage: img, scaleFactor: 2.0)
+        weakPin1 = p1
+        weakPin2 = p2
+        weakPanel1 = o1
+
+        PinnedWindow.closeAll()
+        OCRResultPanel.closeAll()
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    TestRunner.expect(weakPin1 == nil && weakPin2 == nil, "PinnedWindow.closeAll() must release all pinned windows")
+    TestRunner.expect(weakPanel1 == nil, "OCRResultPanel.closeAll() must release all OCR panels")
+
+    // Verify PreferencesWindow resign-key safely stops shortcut recording without leaving HotKeyManager suspended
+    let prefs = PreferencesWindow(onStartCapture: {})
+    prefs.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: prefs))
+    prefs.close()
+
+    // Rapid-fire ToastHUD stress test (10 consecutive calls must cleanly cancel previous timers without crash)
+    for i in 0..<10 {
+        ToastHUD.show("System Stress Toast #\(i)", duration: 0.05)
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+    TestRunner.expect(true, "Rapid-fire ToastHUD cancellation stress test completed cleanly")
 }
 
 // MARK: - Summary

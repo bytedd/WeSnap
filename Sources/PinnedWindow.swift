@@ -80,6 +80,8 @@ final class PinnedWindow: NSPanel {
     }
 
     func handleScrollWheel(_ event: NSEvent) {
+        // Ignore trackpad inertial momentum so zooming stops cleanly when fingers lift
+        guard event.momentumPhase.isEmpty else { return }
         let delta = event.scrollingDeltaY
         guard abs(delta) > 0.1 else { return }
         let factor: CGFloat = delta > 0 ? 1.06 : 0.94
@@ -166,6 +168,12 @@ final class PinnedWindow: NSPanel {
     override func close() {
         super.close()
         Self.activePins.removeAll { $0 === self }
+    }
+
+    static func closeAll() {
+        let pins = activePins
+        activePins.removeAll()
+        for pin in pins { pin.close() }
     }
 }
 

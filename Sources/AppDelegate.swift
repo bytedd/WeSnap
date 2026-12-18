@@ -23,6 +23,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         HotKeyManager.shared.registerSavedIfPresent()
 
+        // macOS system-level resilience: dismiss any active frozen capture overlay if display topology
+        // changes (external monitor plugged/unplugged, resolution change) or system goes to sleep.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleEnvironmentInvalidation),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleEnvironmentInvalidation),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+
         if !ScreenCaptureEngine.hasScreenRecordingPermission() {
             ScreenCaptureEngine.requestScreenRecordingPermission()
         }
@@ -48,6 +63,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openPreferences()
         return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        HotKeyManager.shared.unregister()
+        overlayWindow?.dismissOverlay()
+        overlayWindow = nil
+        PinnedWindow.closeAll()
+        OCRResultPanel.closeAll()
+        PreferencesWindow.closeIfOpen()
+    }
+
+    @objc private func handleEnvironmentInvalidation() {
+        if let overlay = overlayWindow {
+            overlay.dismissOverlay()
+            overlayWindow = nil
+        }
     }
 
     private func isLaunchedAsLoginItem() -> Bool {
@@ -188,10 +221,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() {
-        HotKeyManager.shared.unregister()
-        overlayWindow?.dismissOverlay()
-        overlayWindow = nil
-        PreferencesWindow.closeIfOpen()
         NSApp.terminate(nil)
     }
 }
