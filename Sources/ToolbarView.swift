@@ -3,6 +3,7 @@ import Cocoa
 protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidSelectTool(_ tool: AnnotationTool)
     func toolbarDidUpdateStyle(_ style: AnnotationStyle)
+    func toolbarDidToggleAnnotationDrag(_ enabled: Bool)
     func toolbarDidTapUndo()
     func toolbarDidTapRedo()
     func toolbarDidTapOCR()
@@ -178,11 +179,14 @@ final class ToolbarView: NSView {
 
     private(set) var activeTool: AnnotationTool = .none
     private(set) var style: AnnotationStyle = .default
+    private(set) var isAnnotationDragEnabled: Bool = true
 
     private let mainBar = NSView()
+    private let mainStack = NSStackView()
     private let styleBar = NSView()
 
     private var toolButtons: [AnnotationTool: ToolbarIconButton] = [:]
+    private var dragToggleButton: ToolbarIconButton!
     private var sizeButtons: [NSButton] = []
     private var colorButtons: [NSButton] = []
     private var styleDivider: NSView!
@@ -211,7 +215,7 @@ final class ToolbarView: NSView {
     var showsStyleBar: Bool { activeTool != .none }
 
     var preferredSize: NSSize {
-        let width: CGFloat = 612
+        let width = max(336, ceil(mainStack.fittingSize.width))
         let height = showsStyleBar ? (mainHeight + gap + styleHeight) : mainHeight
         return NSSize(width: width, height: height)
     }
@@ -235,7 +239,7 @@ final class ToolbarView: NSView {
         applyCardStyle(to: mainBar)
         addSubview(mainBar)
 
-        let stack = NSStackView()
+        let stack = mainStack
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.alignment = .centerY
@@ -266,6 +270,15 @@ final class ToolbarView: NSView {
             toolButtons[tool] = btn
             stack.addArrangedSubview(btn)
         }
+
+        dragToggleButton = makeIconButton(
+            symbol: "arrow.up.and.down.and.arrow.left.and.right",
+            title: "拖动标注：已开启",
+            detail: "点击关闭，避免画图时误拖动已有线条或框",
+            action: #selector(dragToggleClicked)
+        )
+        refreshDragToggleButton()
+        stack.addArrangedSubview(dragToggleButton)
 
         stack.addArrangedSubview(makeDivider())
 
@@ -398,6 +411,24 @@ final class ToolbarView: NSView {
         refreshToolButtons()
         refreshStyleSelection()
         delegate?.toolbarDidSelectTool(activeTool)
+    }
+
+    func setAnnotationDragEnabled(_ enabled: Bool) {
+        isAnnotationDragEnabled = enabled
+        refreshDragToggleButton()
+    }
+
+    private func refreshDragToggleButton() {
+        guard let btn = dragToggleButton else { return }
+        btn.isToolActive = isAnnotationDragEnabled
+        btn.contentTintColor = isAnnotationDragEnabled ? weChatGreen : iconNormalColor
+        if isAnnotationDragEnabled {
+            btn.hoverTitle = "拖动标注：已开启"
+            btn.hoverDetail = "点击关闭，避免画图时误拖动已有线条或框"
+        } else {
+            btn.hoverTitle = "拖动标注：已关闭"
+            btn.hoverDetail = "点击开启，悬停已有标注可拖动调整位置"
+        }
     }
 
     private func refreshToolButtons() {
@@ -547,6 +578,12 @@ final class ToolbarView: NSView {
         style.color = AnnotationStyle.palette[sender.tag]
         refreshStyleSelection()
         delegate?.toolbarDidUpdateStyle(style)
+    }
+
+    @objc private func dragToggleClicked() {
+        let next = !isAnnotationDragEnabled
+        setAnnotationDragEnabled(next)
+        delegate?.toolbarDidToggleAnnotationDrag(next)
     }
 
     @objc private func undoClicked() { delegate?.toolbarDidTapUndo() }

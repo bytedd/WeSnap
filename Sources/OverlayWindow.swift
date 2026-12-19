@@ -83,6 +83,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private var redoStack: [AnnotationItem] = []
     private var draftAnnotation: AnnotationItem?
     private var hoveredAnnotationIndex: Int?
+    private var isAnnotationDragEnabled: Bool { AppSettings.shared.isAnnotationDragEnabled }
     private var lastCursor: NSCursor?
 
     private let pixelSampler: FastPixelSampler
@@ -130,6 +131,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         super.init(frame: NSRect(origin: .zero, size: captured.screen.frame.size))
         self.wantsLayer = true
         toolbar.delegate = self
+        toolbar.setAnnotationDragEnabled(AppSettings.shared.isAnnotationDragEnabled)
         toolbar.isHidden = true
         addSubview(toolbar)
         syncInitialMousePosition()
@@ -319,8 +321,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         ctx.restoreGState()
     }
 
-    private func hitTestAnnotation(at pt: CGPoint) -> Int? {
-        guard activeTextView == nil else { return nil }
+    func hitTestAnnotation(at pt: CGPoint) -> Int? {
+        guard isAnnotationDragEnabled, activeTextView == nil else { return nil }
         let hasValidCache = (annotationBoundsCache.count == annotations.count)
         for idx in annotations.indices.reversed() {
             if hasValidCache && !annotationBoundsCache[idx].insetBy(dx: -24, dy: -24).contains(pt) {
@@ -331,6 +333,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             }
         }
         return nil
+    }
+
+    func setAnnotationsForTesting(_ items: [AnnotationItem]) {
+        annotations = items
+        annotationBoundsCache = items.map { $0.boundingRect() }
+        hoveredAnnotationIndex = nil
     }
 
     private func drawDimensionBadge(for rect: CGRect) {
@@ -1069,6 +1077,22 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             tv.textColor = style.color
             tv.insertionPointColor = style.color
         }
+    }
+
+    func toolbarDidToggleAnnotationDrag(_ enabled: Bool) {
+        AppSettings.shared.isAnnotationDragEnabled = enabled
+        toolbar.setAnnotationDragEnabled(enabled)
+        if !enabled {
+            hoveredAnnotationIndex = nil
+            if case .movingAnnotation = dragMode {
+                dragMode = .none
+            }
+        }
+        if let rect = selectionRect {
+            updateCursorForSelection(at: currentMousePoint, in: rect)
+        }
+        needsDisplay = true
+        ToastHUD.show(enabled ? "已开启拖动标注" : "已关闭拖动标注", duration: 1.1)
     }
 
     func toolbarDidTapUndo() {

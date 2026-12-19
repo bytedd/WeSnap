@@ -8,6 +8,7 @@ final class AppSettings {
     private static let showMainWindowKey = "WeSnap.ShowMainWindowOnLaunch"
     private static let showMenuBarIconKey = "WeSnap.ShowMenuBarIcon"
     private static let launchAtLoginKey = "WeSnap.LaunchAtLogin"
+    private static let annotationDragEnabledKey = "WeSnap.AnnotationDragEnabled"
 
     var onMenuBarVisibilityChanged: ((Bool) -> Void)?
 
@@ -15,8 +16,15 @@ final class AppSettings {
         UserDefaults.standard.register(defaults: [
             Self.showMainWindowKey: true,
             Self.showMenuBarIconKey: true,
-            Self.launchAtLoginKey: false
+            Self.launchAtLoginKey: false,
+            Self.annotationDragEnabledKey: true
         ])
+    }
+
+    /// Whether hovering & dragging existing annotations inside the capture overlay is enabled.
+    var isAnnotationDragEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.annotationDragEnabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.annotationDragEnabledKey) }
     }
 
     /// Whether to show the Preferences/Main window when auto-launched at login.

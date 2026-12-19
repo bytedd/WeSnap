@@ -408,6 +408,38 @@ TestRunner.run("UI Audit: ToolbarView symmetry, mosaic divider & zero shortcut t
         toolbar.layoutSubtreeIfNeeded()
         auditViewHierarchy(toolbar, context: "ToolbarView.\(tool)", checkAmbiguity: false)
     }
+
+    // Verify pure UI state updates on ToolbarView and dynamic width calculation
+    TestRunner.expect(toolbar.preferredSize.width > 600, "ToolbarView dynamic fittingSize width must accommodate all controls")
+    toolbar.setAnnotationDragEnabled(false)
+    TestRunner.expect(!toolbar.isAnnotationDragEnabled, "ToolbarView must switch annotation drag UI off cleanly")
+    toolbar.setAnnotationDragEnabled(true)
+    TestRunner.expect(toolbar.isAnnotationDragEnabled, "ToolbarView must switch annotation drag UI back on cleanly")
+
+    // End-to-end contract: toggling annotation drag in CaptureOverlayView updates AppSettings SSOT & gates hitTestAnnotation
+    if let screen = NSScreen.screens.first {
+        let savedPref = AppSettings.shared.isAnnotationDragEnabled
+        defer { AppSettings.shared.isAnnotationDragEnabled = savedPref }
+
+        let img = makeCanvas(width: 400, height: 300, fill: .white)
+        let captured = CapturedScreen(screen: screen, displayID: 0, cgImage: img, scaleFactor: 1.0, windowRects: [])
+        let overlay = CaptureOverlayView(captured: captured)
+        let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 120, height: 80), color: .red, lineWidth: 3)
+        overlay.setAnnotationsForTesting([rectItem])
+        let edgePt = CGPoint(x: 100, y: 140)
+
+        overlay.toolbarDidToggleAnnotationDrag(true)
+        TestRunner.expect(AppSettings.shared.isAnnotationDragEnabled, "AppSettings SSOT must record enabled == true")
+        TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == 0, "Enabled drag mode must hit-test existing annotation edge")
+
+        overlay.toolbarDidToggleAnnotationDrag(false)
+        TestRunner.expect(!AppSettings.shared.isAnnotationDragEnabled, "AppSettings SSOT must record enabled == false")
+        TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == nil, "Disabled drag mode must block annotation hit-testing & hover anchors")
+
+        overlay.toolbarDidToggleAnnotationDrag(true)
+        TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == 0, "Re-enabling drag mode must immediately restore hit-testing")
+        overlay.releaseHeavyResources()
+    }
 }
 
 TestRunner.run("UI Audit: OCRSidePanelView auto-wrap (0 horizontal clip) & footer safety") {
