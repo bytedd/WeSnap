@@ -302,7 +302,7 @@ final class ToolbarView: NSView {
         stack.addArrangedSubview(makeDivider())
 
         // Cancel (soft coral red X) & Done (WeChat green checkmark)
-        let cancelBtn = makeIconButton(symbol: "xmark", title: "取消截图", detail: "放弃本次截图并退出", action: #selector(cancelClicked), weight: .regular)
+        let cancelBtn = makeIconButton(symbol: "xmark", title: "取消截图", detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked), weight: .regular)
         cancelBtn.contentTintColor = cancelRed
         stack.addArrangedSubview(cancelBtn)
 

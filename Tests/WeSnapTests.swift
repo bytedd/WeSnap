@@ -386,7 +386,7 @@ TestRunner.run("UI Audit: ShortcutRecorderView optical centering & state transit
 
 TestRunner.run("UI Audit: ToolbarView symmetry, mosaic divider & zero shortcut tooltips") {
     let toolbar = ToolbarView(frame: .zero)
-    let forbiddenHints = ["(1)", "(2)", "(3)", "(4)", "(5)", "(6)", "⌘Z", "⌘S", "(Esc)", "(Enter)"]
+    let forbiddenHints = ["(1)", "(2)", "(3)", "(4)", "(5)", "(6)", "⌘Z", "⌘S", "(Enter)"]
 
     func verifyTooltips(_ view: NSView) {
         if let tip = view.toolTip {
@@ -416,30 +416,42 @@ TestRunner.run("UI Audit: ToolbarView symmetry, mosaic divider & zero shortcut t
     toolbar.setAnnotationDragEnabled(true)
     TestRunner.expect(toolbar.isAnnotationDragEnabled, "ToolbarView must switch annotation drag UI back on cleanly")
 
-    // End-to-end contract: toggling annotation drag in CaptureOverlayView updates AppSettings SSOT & gates hitTestAnnotation
-    if let screen = NSScreen.screens.first {
-        let savedPref = AppSettings.shared.isAnnotationDragEnabled
-        defer { AppSettings.shared.isAnnotationDragEnabled = savedPref }
+    // End-to-end headless contract: toggling annotation drag updates AppSettings SSOT & gates hitTestAnnotation,
+    // and unmodified Esc exits cleanly while modified Esc (e.g. Cmd+Esc) is ignored.
+    let savedPref = AppSettings.shared.isAnnotationDragEnabled
+    defer { AppSettings.shared.isAnnotationDragEnabled = savedPref }
 
-        let img = makeCanvas(width: 400, height: 300, fill: .white)
-        let captured = CapturedScreen(screen: screen, displayID: 0, cgImage: img, scaleFactor: 1.0, windowRects: [])
-        let overlay = CaptureOverlayView(captured: captured)
-        let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 120, height: 80), color: .red, lineWidth: 3)
-        overlay.setAnnotationsForTesting([rectItem])
-        let edgePt = CGPoint(x: 100, y: 140)
+    let img = makeCanvas(width: 400, height: 300, fill: .white)
+    let captured = CapturedScreen(screenFrame: CGRect(x: 0, y: 0, width: 400, height: 300), displayID: 0, cgImage: img, scaleFactor: 1.0, windowRects: [])
+    let overlay = CaptureOverlayView(captured: captured)
+    let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 120, height: 80), color: .red, lineWidth: 3)
+    overlay.setAnnotationsForTesting([rectItem])
+    let edgePt = CGPoint(x: 100, y: 140)
 
-        overlay.toolbarDidToggleAnnotationDrag(true)
-        TestRunner.expect(AppSettings.shared.isAnnotationDragEnabled, "AppSettings SSOT must record enabled == true")
-        TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == 0, "Enabled drag mode must hit-test existing annotation edge")
+    overlay.toolbarDidToggleAnnotationDrag(true)
+    TestRunner.expect(AppSettings.shared.isAnnotationDragEnabled, "AppSettings SSOT must record enabled == true")
+    TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == 0, "Enabled drag mode must hit-test existing annotation edge")
 
-        overlay.toolbarDidToggleAnnotationDrag(false)
-        TestRunner.expect(!AppSettings.shared.isAnnotationDragEnabled, "AppSettings SSOT must record enabled == false")
-        TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == nil, "Disabled drag mode must block annotation hit-testing & hover anchors")
+    overlay.toolbarDidToggleAnnotationDrag(false)
+    TestRunner.expect(!AppSettings.shared.isAnnotationDragEnabled, "AppSettings SSOT must record enabled == false")
+    TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == nil, "Disabled drag mode must block annotation hit-testing & hover anchors")
 
-        overlay.toolbarDidToggleAnnotationDrag(true)
-        TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == 0, "Re-enabling drag mode must immediately restore hit-testing")
-        overlay.releaseHeavyResources()
+    overlay.toolbarDidToggleAnnotationDrag(true)
+    TestRunner.expect(overlay.hitTestAnnotation(at: edgePt) == 0, "Re-enabling drag mode must immediately restore hit-testing")
+
+    var escExitCount = 0
+    overlay.onFinish = { escExitCount += 1 }
+    if let cmdEsc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53) {
+        overlay.keyDown(with: cmdEsc)
+        TestRunner.expect(escExitCount == 0, "Modified Cmd+Esc must not accidentally exit screenshot overlay")
     }
+    if let plainEsc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53) {
+        overlay.keyDown(with: plainEsc)
+        TestRunner.expect(escExitCount == 1, "Unmodified Esc keyDown must exit screenshot overlay via cancelOperation")
+    }
+    overlay.cancelOperation(nil)
+    TestRunner.expect(escExitCount == 2, "Direct cancelOperation responder action must exit screenshot overlay")
+    overlay.releaseHeavyResources()
 }
 
 TestRunner.run("UI Audit: OCRSidePanelView auto-wrap (0 horizontal clip) & footer safety") {
@@ -469,7 +481,7 @@ TestRunner.run("UI Audit: OCRSidePanelView auto-wrap (0 horizontal clip) & foote
     TestRunner.expect(used.height > 40, "Long OCR text must wrap onto multiple lines (used height: \(used.height))")
 }
 
-TestRunner.run("Policy Audit: Strict shortcut whitelist (ONLY Cmd+Q & user capture hotkey)") {
+TestRunner.run("Policy Audit: Strict shortcut whitelist (ONLY Cmd+Q, Esc in capture & user capture hotkey)") {
     let img = makeCanvas(width: 100, height: 100, fill: .white)
     let pin = PinnedWindow(cgImage: img, scaleFactor: 2.0, screenRect: NSRect(x: 0, y: 0, width: 100, height: 100))
     let pinMenu = pin.buildContextMenu()

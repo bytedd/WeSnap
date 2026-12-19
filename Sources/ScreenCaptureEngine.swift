@@ -2,11 +2,30 @@ import Cocoa
 import ScreenCaptureKit
 
 struct CapturedScreen {
-    let screen: NSScreen
+    let screen: NSScreen?
+    let screenFrame: CGRect
     let displayID: CGDirectDisplayID
     let cgImage: CGImage
     let scaleFactor: CGFloat
     let windowRects: [CGRect] // In screen-local AppKit coordinates (origin bottom-left of this screen)
+
+    init(screen: NSScreen, displayID: CGDirectDisplayID, cgImage: CGImage, scaleFactor: CGFloat, windowRects: [CGRect]) {
+        self.screen = screen
+        self.screenFrame = screen.frame
+        self.displayID = displayID
+        self.cgImage = cgImage
+        self.scaleFactor = scaleFactor
+        self.windowRects = windowRects
+    }
+
+    init(screenFrame: CGRect, displayID: CGDirectDisplayID, cgImage: CGImage, scaleFactor: CGFloat, windowRects: [CGRect]) {
+        self.screen = nil
+        self.screenFrame = screenFrame
+        self.displayID = displayID
+        self.cgImage = cgImage
+        self.scaleFactor = scaleFactor
+        self.windowRects = windowRects
+    }
 }
 
 enum ScreenCaptureError: LocalizedError {

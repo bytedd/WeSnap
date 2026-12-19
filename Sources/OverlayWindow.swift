@@ -1,4 +1,5 @@
 import Cocoa
+import Carbon.HIToolbox
 
 final class CaptureOverlayWindow: NSPanel {
     private let captureView: CaptureOverlayView
@@ -7,7 +8,7 @@ final class CaptureOverlayWindow: NSPanel {
     init(captured: CapturedScreen) {
         self.captureView = CaptureOverlayView(captured: captured)
         super.init(
-            contentRect: captured.screen.frame,
+            contentRect: captured.screenFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -21,7 +22,7 @@ final class CaptureOverlayWindow: NSPanel {
         self.acceptsMouseMovedEvents = true
         self.isReleasedWhenClosed = false
 
-        captureView.frame = NSRect(origin: .zero, size: captured.screen.frame.size)
+        captureView.frame = NSRect(origin: .zero, size: captured.screenFrame.size)
         captureView.onFinish = { [weak self] in
             self?.dismissOverlay()
         }
@@ -32,12 +33,16 @@ final class CaptureOverlayWindow: NSPanel {
     override var canBecomeMain: Bool { true }
 
     func present() {
-        setFrame(captureView.captured.screen.frame, display: true)
+        setFrame(captureView.captured.screenFrame, display: true)
         captureView.syncInitialMousePosition()
         NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
         makeFirstResponder(captureView)
         NSCursor.crosshair.set()
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        captureView.cancelOperation(sender)
     }
 
     func dismissOverlay() {
@@ -128,7 +133,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     init(captured: CapturedScreen) {
         self.captured = captured
         self.pixelSampler = FastPixelSampler(image: captured.cgImage)
-        super.init(frame: NSRect(origin: .zero, size: captured.screen.frame.size))
+        super.init(frame: NSRect(origin: .zero, size: captured.screenFrame.size))
         self.wantsLayer = true
         toolbar.delegate = self
         toolbar.setAnnotationDragEnabled(AppSettings.shared.isAnnotationDragEnabled)
@@ -141,7 +146,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     /// so the magnifier and hovered-window highlight never start at `(0, 0)` (bottom-left corner).
     func syncInitialMousePosition() {
         let globalMouse = NSEvent.mouseLocation
-        let screenFrame = captured.screen.frame
+        let screenFrame = captured.screenFrame
         let localPt = CGPoint(
             x: max(0, min(screenFrame.width, globalMouse.x - screenFrame.origin.x)),
             y: max(0, min(screenFrame.height, globalMouse.y - screenFrame.origin.y))
@@ -698,7 +703,14 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     override func keyDown(with event: NSEvent) {
-        // Intentionally no extra in-app keyboard shortcuts (only Command+Q and user-configured global capture shortcut).
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if event.keyCode == UInt16(kVK_Escape), modifiers.isEmpty {
+            cancelOperation(nil)
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        toolbarDidTapCancel()
     }
 
     // MARK: - Annotation Drafting & Inline Text
@@ -1168,8 +1180,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         guard let rect = selectionRect?.standardized,
               let finalImg = renderedFinalImage(includeAnnotations: true) else { return }
         let globalRect = NSRect(
-            x: captured.screen.frame.origin.x + rect.origin.x,
-            y: captured.screen.frame.origin.y + rect.origin.y,
+            x: captured.screenFrame.origin.x + rect.origin.x,
+            y: captured.screenFrame.origin.y + rect.origin.y,
             width: rect.width,
             height: rect.height
         )
