@@ -1,0 +1,561 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Media.Core;
+using Windows.Media.MediaProperties;
+using Windows.Media.Transcoding;
+using Windows.Storage;
+using WeSnap.Models;
+
+namespace WeSnap.Services;
+
+public readonly record struct RecordingMaskRegion(RectangleF RectNormalized, bool IsSolid, Color SolidColor, int BlockSize = 18);
+
+public sealed class RecordingOptions
+{
+    public RecordingFormat Format { get; init; } = RecordingFormat.Gif;
+    public bool CaptureSystemAudio { get; init; } = false;
+    public Rectangle CaptureBoundsScreen { get; init; }
+    public List<RectangleF> MosaicNormalizedRects { get; init; } = new();
+    public List<RecordingMaskRegion> MaskRegions { get; init; } = new();
+    public bool SolidRedaction { get; init; } = false;
+    public WatermarkConfig Watermark { get; init; } = new();
+    public WatermarkSessionOverride? WatermarkOverride { get; init; }
+
+    public bool IsWatermarkActive => Format == RecordingFormat.Gif
+        ? (Watermark.EnabledForGif || WatermarkOverride?.ForceEnabledForSession == true)
+        : (Watermark.EnabledForVideo || WatermarkOverride?.ForceEnabledForSession == true);
+}
+
+/// <summary>
+/// Pure-software regional GIF &amp; MP4 screen recorder:
+/// - Reusable capture bitmap + cached BGRA watermark ROI (zero per-frame PNG encoding/decoding)
+/// - 64-pt BGRA stride hash static-frame dedup &amp; VFR timestamp skipping
+/// - In-place CPU ROI Anti-Depix mosaic / solid redaction
+/// - Streaming multi-core GIF89a dirty-rect encoder (<25 MB RAM, instant original export)
+/// - Pure-software MediaStreamSource + MediaTranscoder (HardwareAccelerationEnabled = false) streaming MP4
+///   from a single sequential compressed frame spool (zero 900-PNG temp disk writes, 100% VM/RDP compatible).
+/// </summary>
+public sealed class RecordingService : IDisposable
+{
+    private readonly RecordingOptions _options;
+    private readonly object _syncLock = new();
+
+    private FastGif89aEncoder? _gifEncoder;
+
+    // Pure-software MP4 sequential frame spool (keeps RAM <25 MB, zero per-frame PNG files on disk)
+    private sealed record Mp4FrameMeta(long Offset, int CompressedLength, long TimestampMs, int DurationMs);
+    private readonly List<Mp4FrameMeta> _mp4Frames = new();
+    private string? _mp4SpoolPath;
+    private FileStream? _mp4SpoolStream;
+    private int _mp4Width;
+    private int _mp4Height;
+    private long _mp4ElapsedMs;
+    private byte[]? _prevMp4Bgra;
+    private long _lastMp4EncodedMs;
+
+    // Reusable capture buffers (allocated once per recording session)
+    private Bitmap? _captureBmp;
+    private Graphics? _captureGraphics;
+    private byte[]? _workBgra;
+    private List<MosaicProcessor.MaskRegion>? _cachedMaskRegions;
+    private byte[]? _cachedWatermarkRoiBgra;
+    private Rectangle _cachedWatermarkRoi;
+
+    private CancellationTokenSource? _cts;
+    private Task? _captureTask;
+    private volatile bool _isRecording;
+
+    public int FrameCount
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return _options.Format == RecordingFormat.Gif
+                    ? (_gifEncoder?.FrameCount ?? 0)
+                    : _mp4Frames.Count;
+            }
+        }
+    }
+
+    public bool IsRecording => _isRecording;
+
+    public RecordingService(RecordingOptions options)
+    {
+        _options = options;
+    }
+
+    public void Start()
+    {
+        if (IsRecording) return;
+        var rect = _options.CaptureBoundsScreen;
+        if (rect.Width < 16 || rect.Height < 16) return;
+
+        // Ensure even dimensions for H.264 compatibility
+        int capW = Math.Max(16, rect.Width & ~1);
+        int capH = Math.Max(16, rect.Height & ~1);
+
+        _captureBmp = new Bitmap(capW, capH, PixelFormat.Format32bppArgb);
+        _captureGraphics = Graphics.FromImage(_captureBmp);
+        _workBgra = new byte[capW * capH * 4];
+
+        if (_options.MaskRegions.Count > 0)
+        {
+            _cachedMaskRegions = _options.MaskRegions.Select(m => new MosaicProcessor.MaskRegion(
+                new Rectangle(
+                    (int)Math.Round(m.RectNormalized.X * capW),
+                    (int)Math.Round(m.RectNormalized.Y * capH),
+                    (int)Math.Round(m.RectNormalized.Width * capW),
+                    (int)Math.Round(m.RectNormalized.Height * capH)),
+                m.IsSolid,
+                m.SolidColor,
+                m.BlockSize)).ToList();
+        }
+        else if (_options.MosaicNormalizedRects.Count > 0)
+        {
+            var defaultSolid = Color.FromArgb(255, 28, 28, 30);
+            _cachedMaskRegions = _options.MosaicNormalizedRects.Select(n => new MosaicProcessor.MaskRegion(
+                new Rectangle(
+                    (int)Math.Round(n.X * capW),
+                    (int)Math.Round(n.Y * capH),
+                    (int)Math.Round(n.Width * capW),
+                    (int)Math.Round(n.Height * capH)),
+                _options.SolidRedaction,
+                defaultSolid,
+                18)).ToList();
+        }
+
+        if (_options.IsWatermarkActive)
+        {
+            BuildCachedWatermarkBgra(capW, capH);
+        }
+
+        if (_options.Format == RecordingFormat.Gif)
+        {
+            _gifEncoder = new FastGif89aEncoder(maxFrames: 450);
+        }
+        else
+        {
+            _mp4Width = capW;
+            _mp4Height = capH;
+            _mp4SpoolPath = Path.Combine(Path.GetTempPath(), $"WeSnap_mp4_spool_{Guid.NewGuid():N}.bin");
+            _mp4SpoolStream = new FileStream(_mp4SpoolPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 65536);
+        }
+
+        _isRecording = true;
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
+
+        int fps = _options.Format == RecordingFormat.Gif ? 12 : 24;
+        int intervalMs = Math.Max(33, 1000 / fps);
+        int maxFrames = _options.Format == RecordingFormat.Gif ? 450 : 1200;
+
+        _captureTask = Task.Run(async () =>
+        {
+            var wallClock = System.Diagnostics.Stopwatch.StartNew();
+            long lastCaptureMs = 0;
+            bool hasCaptured = false;
+            while (!token.IsCancellationRequested && FrameCount < maxFrames)
+            {
+                long frameStartMs = wallClock.ElapsedMilliseconds;
+                int actualDelayMs = hasCaptured
+                    ? Math.Clamp((int)(frameStartMs - lastCaptureMs), 20, 5000)
+                    : intervalMs;
+                try
+                {
+                    CaptureSingleFrame(rect.Left, rect.Top, capW, capH, actualDelayMs);
+                    lastCaptureMs = frameStartMs;
+                    hasCaptured = true;
+                }
+                catch
+                {
+                    // Transient GDI CopyFromScreen failures (UAC prompt, Win+L, RDP transition)
+                    // should skip this tick rather than terminating the capture loop.
+                }
+                long elapsed = wallClock.ElapsedMilliseconds - frameStartMs;
+                int wait = Math.Max(4, intervalMs - (int)elapsed);
+                try { await Task.Delay(wait, token); } catch (TaskCanceledException) { break; }
+            }
+        }, token);
+    }
+
+    public async Task StopAsync()
+    {
+        if (!_isRecording) return;
+        _isRecording = false;
+        _cts?.Cancel();
+        if (_captureTask != null)
+        {
+            try { await _captureTask; } catch { }
+            _captureTask = null;
+        }
+        lock (_syncLock)
+        {
+            _mp4SpoolStream?.Flush();
+        }
+    }
+
+    private void CaptureSingleFrame(int left, int top, int width, int height, int delayMs)
+    {
+        if (_captureBmp == null || _captureGraphics == null || _workBgra == null) return;
+
+        // 1. Capture directly into reusable Bitmap (zero per-frame Bitmap/Graphics allocation)
+        _captureGraphics.CopyFromScreen(left, top, 0, 0, new Size(width, height), CopyPixelOperation.SourceCopy);
+
+        // 2. Copy raw BGRA into reusable work buffer (zero PNG encoding!)
+        var data = _captureBmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = data.Stride;
+            int rowBytes = width * 4;
+            if (stride == rowBytes)
+            {
+                Marshal.Copy(data.Scan0, _workBgra, 0, rowBytes * height);
+            }
+            else
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), _workBgra, y * rowBytes, rowBytes);
+                }
+            }
+        }
+        finally
+        {
+            _captureBmp.UnlockBits(data);
+        }
+
+        if (_options.Format == RecordingFormat.Gif)
+        {
+            lock (_syncLock)
+            {
+                // Apply mosaic & watermark first, then let FastGif89aEncoder's exact 64-bit full-frame diff
+                // handle deduplication without dropping small UI changes (typing, cursors, spinners).
+                ApplyInPlaceMosaicAndWatermark(_workBgra, width, height);
+                ulong sig = FastGif89aEncoder.ComputeStrideHash64(_workBgra, width, height);
+                _gifEncoder?.AppendBgraFrame(_workBgra, width, height, delayMs, sig);
+            }
+            return;
+        }
+
+        // MP4 pure-software VFR path: exact SIMD full-frame comparison (zero dropped cursor/typing frames)
+        lock (_syncLock)
+        {
+            long tsMs = _mp4ElapsedMs;
+            _mp4ElapsedMs += delayMs;
+            if (_prevMp4Bgra != null
+                && _workBgra.AsSpan().SequenceEqual(_prevMp4Bgra)
+                && (tsMs - _lastMp4EncodedMs) < 1000
+                && _mp4Frames.Count > 0)
+            {
+                var prev = _mp4Frames[^1];
+                _mp4Frames[^1] = prev with { DurationMs = prev.DurationMs + delayMs };
+                return;
+            }
+
+            if (_prevMp4Bgra == null || _prevMp4Bgra.Length != _workBgra.Length)
+                _prevMp4Bgra = new byte[_workBgra.Length];
+            Buffer.BlockCopy(_workBgra, 0, _prevMp4Bgra, 0, _workBgra.Length);
+
+            ApplyInPlaceMosaicAndWatermark(_workBgra, width, height);
+            WriteCompressedMp4SpoolFrame(_workBgra, tsMs, delayMs);
+            _lastMp4EncodedMs = tsMs;
+        }
+    }
+
+    private void ApplyInPlaceMosaicAndWatermark(byte[] bgra, int width, int height)
+    {
+        // 1. In-place ROI Anti-Depix pixel mosaic & customizable colored solid mask
+        if (_cachedMaskRegions != null && _cachedMaskRegions.Count > 0)
+        {
+            MosaicProcessor.ApplyMaskRegionsInPlaceBgra(bgra, width, height, _cachedMaskRegions);
+        }
+
+        // 2. Compact tight-ROI premultiplied alpha blend for watermark (stores only non-empty ROI bytes)
+        if (_cachedWatermarkRoiBgra != null && _cachedWatermarkRoi.Width > 0 && _cachedWatermarkRoi.Height > 0)
+        {
+            int dstStride = width * 4;
+            int rx0 = _cachedWatermarkRoi.Left;
+            int ry0 = _cachedWatermarkRoi.Top;
+            int roiW = _cachedWatermarkRoi.Width;
+            int roiH = _cachedWatermarkRoi.Height;
+            int srcStride = roiW * 4;
+            var wm = _cachedWatermarkRoiBgra;
+
+            for (int dy = 0; dy < roiH; dy++)
+            {
+                int dstRow = (ry0 + dy) * dstStride + rx0 * 4;
+                int srcRow = dy * srcStride;
+                for (int dx = 0; dx < roiW; dx++)
+                {
+                    int sOff = srcRow + dx * 4;
+                    int srcA = wm[sOff + 3];
+                    if (srcA == 0) continue;
+                    int dOff = dstRow + dx * 4;
+                    if (srcA == 255)
+                    {
+                        bgra[dOff] = wm[sOff];
+                        bgra[dOff + 1] = wm[sOff + 1];
+                        bgra[dOff + 2] = wm[sOff + 2];
+                        bgra[dOff + 3] = 255;
+                    }
+                    else
+                    {
+                        int invA = 255 - srcA;
+                        bgra[dOff] = (byte)Math.Min(255, wm[sOff] + (bgra[dOff] * invA + 127) / 255);
+                        bgra[dOff + 1] = (byte)Math.Min(255, wm[sOff + 1] + (bgra[dOff + 1] * invA + 127) / 255);
+                        bgra[dOff + 2] = (byte)Math.Min(255, wm[sOff + 2] + (bgra[dOff + 2] * invA + 127) / 255);
+                        bgra[dOff + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    private void BuildCachedWatermarkBgra(int width, int height)
+    {
+        using var wmBmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(wmBmp))
+        {
+            g.Clear(Color.Transparent);
+            WatermarkRenderer.Draw(g, _options.Watermark, _options.WatermarkOverride, new RectangleF(0, 0, width, height));
+        }
+
+        var fullBuf = new byte[width * height * 4];
+        var data = wmBmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+        try
+        {
+            int stride = data.Stride;
+            int rowBytes = width * 4;
+            for (int y = 0; y < height; y++)
+            {
+                Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), fullBuf, y * rowBytes, rowBytes);
+            }
+        }
+        finally
+        {
+            wmBmp.UnlockBits(data);
+        }
+
+        int minX = width, minY = height, maxX = -1, maxY = -1;
+        for (int y = 0; y < height; y++)
+        {
+            int row = y * width * 4;
+            for (int x = 0; x < width; x++)
+            {
+                if (fullBuf[row + x * 4 + 3] != 0)
+                {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+        if (maxX >= minX && maxY >= minY)
+        {
+            int roiW = maxX - minX + 1;
+            int roiH = maxY - minY + 1;
+            var compact = new byte[roiW * roiH * 4];
+            int fullStride = width * 4;
+            int roiStride = roiW * 4;
+            for (int dy = 0; dy < roiH; dy++)
+            {
+                Buffer.BlockCopy(fullBuf, (minY + dy) * fullStride + minX * 4, compact, dy * roiStride, roiStride);
+            }
+            _cachedWatermarkRoiBgra = compact;
+            _cachedWatermarkRoi = new Rectangle(minX, minY, roiW, roiH);
+        }
+        else
+        {
+            _cachedWatermarkRoiBgra = null;
+            _cachedWatermarkRoi = Rectangle.Empty;
+        }
+    }
+
+    private void WriteCompressedMp4SpoolFrame(byte[] bgra, long tsMs, int durationMs)
+    {
+        if (_mp4SpoolStream == null) return;
+        long offset = _mp4SpoolStream.Position;
+        using (var deflate = new DeflateStream(_mp4SpoolStream, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            deflate.Write(bgra, 0, bgra.Length);
+        }
+        int compLen = (int)(_mp4SpoolStream.Position - offset);
+        _mp4Frames.Add(new Mp4FrameMeta(offset, compLen, tsMs, durationMs));
+    }
+
+    public async Task<bool> ExportAsync(string outputPath, ExportCompressionPreset preset)
+    {
+        if (FrameCount == 0) return false;
+        return _options.Format == RecordingFormat.Gif
+            ? await Task.Run(() =>
+            {
+                lock (_syncLock) { return _gifEncoder?.Export(outputPath, preset) ?? false; }
+            })
+            : await ExportMp4PureSoftwareAsync(outputPath, preset);
+    }
+
+    /// <summary>
+    /// Pure-software MP4 export via WinRT MediaStreamSource + MediaTranscoder(HardwareAccelerationEnabled = false).
+    /// Streams BGRA frames directly from the single sequential spool file with VFR timestamps — zero PNG disk files!
+    /// </summary>
+    private async Task<bool> ExportMp4PureSoftwareAsync(string outputPath, ExportCompressionPreset preset)
+    {
+        if (_mp4SpoolPath == null || _mp4Frames.Count == 0) return false;
+        _mp4SpoolStream?.Flush();
+
+        List<Mp4FrameMeta> snapshot;
+        long totalDurationMs;
+        lock (_syncLock)
+        {
+            snapshot = new List<Mp4FrameMeta>(_mp4Frames);
+            totalDurationMs = _mp4ElapsedMs;
+        }
+        if (snapshot.Count == 0) return false;
+
+        float scale = preset switch
+        {
+            ExportCompressionPreset.Balanced => 0.75f,
+            ExportCompressionPreset.Compact => 0.55f,
+            _ => 1.0f
+        };
+        int maxDim = preset switch
+        {
+            ExportCompressionPreset.Balanced => 1080,
+            ExportCompressionPreset.Compact => 720,
+            _ => 4096
+        };
+
+        double tw = _mp4Width * scale;
+        double th = _mp4Height * scale;
+        double longest = Math.Max(tw, th);
+        if (longest > maxDim && longest > 0)
+        {
+            double r = maxDim / longest;
+            tw *= r; th *= r;
+        }
+        uint outW = (uint)Math.Max(16, ((int)Math.Round(tw)) & ~1);
+        uint outH = (uint)Math.Max(16, ((int)Math.Round(th)) & ~1);
+
+        var videoProps = VideoEncodingProperties.CreateUncompressed(MediaEncodingSubtypes.Bgra8, (uint)_mp4Width, (uint)_mp4Height);
+        var videoDesc = new VideoStreamDescriptor(videoProps);
+        var mss = new MediaStreamSource(videoDesc)
+        {
+            IsLive = false,
+            Duration = TimeSpan.FromMilliseconds(Math.Max(100, totalDurationMs))
+        };
+
+        int frameIndex = 0;
+        int frameByteLength = _mp4Width * _mp4Height * 4;
+        using var readStream = new FileStream(_mp4SpoolPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
+
+        mss.SampleRequested += (_, args) =>
+        {
+            try
+            {
+                if (frameIndex >= snapshot.Count)
+                {
+                    args.Request.Sample = null;
+                    return;
+                }
+                var meta = snapshot[frameIndex++];
+                readStream.Seek(meta.Offset, SeekOrigin.Begin);
+                var compBytes = new byte[meta.CompressedLength];
+                readStream.ReadExactly(compBytes, 0, compBytes.Length);
+                // Allocate a dedicated buffer per sample so Media Foundation's async look-ahead pipeline
+                // never reads memory overwritten by a subsequent SampleRequested callback.
+                var sampleBuf = new byte[frameByteLength];
+                using (var ms = new MemoryStream(compBytes))
+                using (var inflate = new DeflateStream(ms, CompressionMode.Decompress))
+                {
+                    int totalRead = 0;
+                    while (totalRead < sampleBuf.Length)
+                    {
+                        int n = inflate.Read(sampleBuf, totalRead, sampleBuf.Length - totalRead);
+                        if (n <= 0) break;
+                        totalRead += n;
+                    }
+                }
+                var sample = MediaStreamSample.CreateFromBuffer(sampleBuf.AsBuffer(), TimeSpan.FromMilliseconds(meta.TimestampMs));
+                sample.Duration = TimeSpan.FromMilliseconds(Math.Max(33, meta.DurationMs));
+                args.Request.Sample = sample;
+            }
+            catch
+            {
+                args.Request.Sample = null;
+            }
+        };
+
+        string fullOutputPath = Path.GetFullPath(outputPath);
+        var outDir = Path.GetDirectoryName(fullOutputPath) ?? Path.GetTempPath();
+        var outName = Path.GetFileName(fullOutputPath);
+        Directory.CreateDirectory(outDir);
+        var folder = await StorageFolder.GetFolderFromPathAsync(outDir);
+        var destFile = await folder.CreateFileAsync(outName, CreationCollisionOption.ReplaceExisting);
+        using var destStream = await destFile.OpenAsync(FileAccessMode.ReadWrite);
+
+        var profile = MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);
+        profile.Audio = null;
+        profile.Video.Width = outW;
+        profile.Video.Height = outH;
+        profile.Video.Bitrate = preset switch
+        {
+            ExportCompressionPreset.Balanced => Math.Max(1_200_000U, outW * outH * 3U),
+            ExportCompressionPreset.Compact => Math.Max(700_000U, outW * outH * 2U),
+            _ => Math.Max(2_500_000U, outW * outH * 5U)
+        };
+
+        var transcoder = new MediaTranscoder
+        {
+            // Explicitly force 100% pure-software encoding for maximum driver/VM/RDP compatibility
+            HardwareAccelerationEnabled = false
+        };
+
+        var prep = await transcoder.PrepareMediaStreamSourceTranscodeAsync(mss, destStream, profile);
+        if (!prep.CanTranscode) return false;
+        await prep.TranscodeAsync();
+        return true;
+    }
+
+    public void Dispose()
+    {
+        _isRecording = false;
+        _cts?.Cancel();
+        if (_captureTask != null)
+        {
+            // Ensure capture thread exits before disposing GDI+ Graphics/Bitmap & stream handles.
+            try { _captureTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            _captureTask = null;
+        }
+        _cts?.Dispose();
+        _cts = null;
+
+        lock (_syncLock)
+        {
+            _gifEncoder?.Dispose();
+            _gifEncoder = null;
+
+            try { _mp4SpoolStream?.Dispose(); } catch { }
+            _mp4SpoolStream = null;
+            if (_mp4SpoolPath != null)
+            {
+                try { File.Delete(_mp4SpoolPath); } catch { }
+                _mp4SpoolPath = null;
+            }
+            _mp4Frames.Clear();
+
+            _captureGraphics?.Dispose();
+            _captureGraphics = null;
+            _captureBmp?.Dispose();
+            _captureBmp = null;
+            _workBgra = null;
+            _prevMp4Bgra = null;
+            _cachedWatermarkRoiBgra = null;
+        }
+    }
+}

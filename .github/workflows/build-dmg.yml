@@ -1,4 +1,4 @@
-name: Build & Package DMG
+name: Build & Package macOS & Windows
 
 on:
   push:
@@ -17,9 +17,13 @@ permissions:
   contents: write
 
 jobs:
-  build-dmg:
+  build-macos:
     name: Build Universal macOS DMG
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
 
     steps:
       - name: Checkout repository
@@ -43,13 +47,13 @@ jobs:
           fi
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
-      - name: Run Automated Test Suite
+      - name: Run macOS Automated Test Suite
         shell: bash
         run: |
           chmod +x scripts/run-tests.sh
           ./scripts/run-tests.sh
 
-      - name: Build Universal .app & Package .dmg
+      - name: Build Universal .app & Package .dmg (macOS Scripts)
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -67,7 +71,7 @@ jobs:
           lipo -info WeSnap.app/Contents/MacOS/WeSnap
           codesign --verify --deep --strict WeSnap.app
 
-      - name: Upload DMG Artifact
+      - name: Upload macOS DMG Artifact
         uses: actions/upload-artifact@v4
         with:
           name: WeSnap-${{ steps.meta.outputs.version }}-macOS14+-universal
@@ -76,19 +80,80 @@ jobs:
             dist/*.dmg.sha256
           retention-days: 30
 
+  build-windows:
+    name: Build Native Windows x64 ZIP
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Resolve version metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $baseVer = (Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          } else {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            $ver = "$baseVer-build.$($env:GITHUB_RUN_NUMBER).$shortSha"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run Windows Automated Test Suite
+        shell: pwsh
+        run: |
+          dotnet test windows/Tests/WeSnap.Windows.Tests.csproj -c Release --verbosity normal
+
+      - name: Build & Package Windows x64 (Windows PowerShell Scripts)
+        shell: pwsh
+        run: |
+          ./scripts/package-windows.ps1 -Version "${{ steps.meta.outputs.version }}" -Runtime "win-x64"
+          Get-ChildItem dist/
+
+      - name: Upload Windows ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WeSnap-${{ steps.meta.outputs.version }}-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          retention-days: 30
+
+  publish-release:
+    name: Publish Dual-OS Release Assets
+    needs: [build-macos, build-windows]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all OS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Publish Formal GitHub Release (on v* tag)
-        if: steps.meta.outputs.is_tag == 'true'
+        if: needs.build-macos.outputs.is_tag == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.release_tag }}
-          name: WeSnap ${{ steps.meta.outputs.release_tag }}
+          tag_name: ${{ needs.build-macos.outputs.release_tag }}
+          name: WeSnap ${{ needs.build-macos.outputs.release_tag }}
           generate_release_notes: true
           files: |
-            dist/*.dmg
-            dist/*.dmg.sha256
+            release-assets/*.dmg
+            release-assets/*.dmg.sha256
+            release-assets/*.zip
+            release-assets/*.zip.sha256
 
       - name: Update Rolling Nightly Release (on main/master push)
-        if: github.event_name == 'push' && steps.meta.outputs.is_tag == 'false'
+        if: needs.build-macos.outputs.is_tag == 'false'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: nightly
@@ -96,8 +161,11 @@ jobs:
           prerelease: true
           make_latest: false
           body: |
-            自动构建于提交 `${{ github.sha }}`（版本 `${{ steps.meta.outputs.version }}`）。
-            适用于 **macOS 14.0 Sonoma 及以上**（Apple Silicon & Intel Universal）。
+            自动构建于提交 `${{ github.sha }}`（版本 `${{ needs.build-macos.outputs.version }}`）。
+            - **macOS**：适用于 **macOS 14.0 Sonoma 及以上**（Apple Silicon & Intel Universal `.dmg`）
+            - **Windows**：适用于 **Windows 10/11 64 位**（独立免安装 `.zip`）
           files: |
-            dist/*.dmg
-            dist/*.dmg.sha256
+            release-assets/*.dmg
+            release-assets/*.dmg.sha256
+            release-assets/*.zip
+            release-assets/*.zip.sha256

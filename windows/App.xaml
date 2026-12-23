@@ -1,0 +1,12 @@
+<Application x:Class="WeSnap.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <SolidColorBrush x:Key="WeChatGreen" Color="#07C160"/>
+        <SolidColorBrush x:Key="CancelRed" Color="#E64340"/>
+        <SolidColorBrush x:Key="PageBg" Color="#F5F5F7"/>
+        <SolidColorBrush x:Key="CardBg" Color="#FFFFFF"/>
+        <SolidColorBrush x:Key="CardBorder" Color="#E5E5EA"/>
+    </Application.Resources>
+</Application>

@@ -1,9 +1,12 @@
 import Cocoa
 
+@MainActor
 protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidSelectTool(_ tool: AnnotationTool)
     func toolbarDidUpdateStyle(_ style: AnnotationStyle)
     func toolbarDidToggleAnnotationDrag(_ enabled: Bool)
+    func toolbarDidToggleWatermarkEdit(_ enabled: Bool)
+    func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool)
     func toolbarDidTapUndo()
     func toolbarDidTapRedo()
     func toolbarDidTapOCR()
@@ -11,29 +14,41 @@ protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidTapSave()
     func toolbarDidTapCancel()
     func toolbarDidTapDone()
+    func toolbarDidTapOpenSettings()
 }
 
 /// Custom light-themed hover tooltip rendered above the `.screenSaver` overlay window
 /// after a configurable dwell delay (default 1.5s), since native NSView tooltips do not
 /// reliably appear on borderless `.screenSaver` panels.
+@MainActor
 final class ToolbarHoverTooltipController {
-    static let defaultDelay: TimeInterval = 1.0
+    nonisolated static let defaultDelay: TimeInterval = 0.7
 
-    private var pendingWorkItem: DispatchWorkItem?
-    private var tooltipPanel: NSPanel?
+    private nonisolated(unsafe) var pendingWorkItem: DispatchWorkItem?
+    private nonisolated(unsafe) var tooltipPanel: NSPanel?
     private weak var hoveredButton: NSView?
 
     deinit {
-        cancelAndHide()
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        if let panel = tooltipPanel {
+            tooltipPanel = nil
+            Task { @MainActor in
+                panel.orderOut(nil)
+                panel.close()
+            }
+        }
     }
 
     func buttonDidEnter(_ button: NSView, title: String, detail: String, delay: TimeInterval = ToolbarHoverTooltipController.defaultDelay) {
         cancelAndHide()
         hoveredButton = button
         let work = DispatchWorkItem { [weak self, weak button] in
-            guard let self = self, let btn = button, self.hoveredButton === btn,
-                  !btn.isHiddenOrHasHiddenAncestor, let win = btn.window, win.isVisible else { return }
-            self.showTooltip(for: btn, in: win, title: title, detail: detail)
+            MainActor.assumeIsolated {
+                guard let self = self, let btn = button, self.hoveredButton === btn,
+                      !btn.isHiddenOrHasHiddenAncestor, let win = btn.window, win.isVisible else { return }
+                self.showTooltip(for: btn, in: win, title: title, detail: detail)
+            }
         }
         pendingWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -97,6 +112,7 @@ final class ToolbarHoverTooltipController {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
         panel.ignoresMouseEvents = true
         panel.appearance = WeSnapTheme.lightAppearance
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -180,6 +196,7 @@ final class ToolbarView: NSView {
     private(set) var activeTool: AnnotationTool = .none
     private(set) var style: AnnotationStyle = .default
     private(set) var isAnnotationDragEnabled: Bool = true
+    private(set) var isWatermarkEditEnabled: Bool = false
 
     private let mainBar = NSView()
     private let mainStack = NSStackView()
@@ -187,6 +204,9 @@ final class ToolbarView: NSView {
 
     private var toolButtons: [AnnotationTool: ToolbarIconButton] = [:]
     private var dragToggleButton: ToolbarIconButton!
+    private var watermarkButton: ToolbarIconButton!
+    private var recordGIFButton: ToolbarIconButton!
+    private var recordVideoButton: ToolbarIconButton!
     private var sizeButtons: [NSButton] = []
     private var colorButtons: [NSButton] = []
     private var styleDivider: NSView!
@@ -237,6 +257,7 @@ final class ToolbarView: NSView {
 
     private func setupMainBar() {
         applyCardStyle(to: mainBar)
+        mainBar.setAccessibilityIdentifier("toolbar.mainBar")
         addSubview(mainBar)
 
         let stack = mainStack
@@ -260,13 +281,15 @@ final class ToolbarView: NSView {
             (.ellipse, "circle", "椭圆标注", "圈出重点内容"),
             (.arrow, "arrow.up.right", "箭头标注", "绘制指向箭头"),
             (.brush, "pencil", "画笔涂鸦", "自由手绘线条"),
-            (.mosaic, "checkerboard.rectangle", "马赛克", "涂抹遮挡敏感信息"),
+            (.mosaic, "checkerboard.rectangle", "像素马赛克", "涂抹真实像素格马赛克（防 Depix 还原）"),
+            (.solidMask, "square.fill", "色块遮罩", "纯色涂抹遮挡敏感信息，支持在下方选色"),
             (.text, "t.square", "添加文字", "在截图上输入文字说明")
         ]
 
         for (tool, symbol, title, detail) in tools {
             let btn = makeIconButton(symbol: symbol, title: title, detail: detail, action: #selector(toolButtonClicked(_:)))
             btn.tag = tagForTool(tool)
+            btn.setAccessibilityIdentifier("toolbar.tool.\(tool)")
             toolButtons[tool] = btn
             stack.addArrangedSubview(btn)
         }
@@ -277,18 +300,49 @@ final class ToolbarView: NSView {
             detail: "点击关闭，避免画图时误拖动已有线条或框",
             action: #selector(dragToggleClicked)
         )
+        dragToggleButton.setAccessibilityIdentifier("toolbar.dragToggle")
         refreshDragToggleButton()
         stack.addArrangedSubview(dragToggleButton)
 
+        watermarkButton = makeIconButton(
+            symbol: "seal",
+            title: "调整水印位置",
+            detail: "本次截图/录屏临时拖拽水印位置或缩放，不影响默认设置",
+            action: #selector(watermarkEditClicked)
+        )
+        watermarkButton.setAccessibilityIdentifier("toolbar.watermarkEdit")
+        refreshWatermarkButton()
+        stack.addArrangedSubview(watermarkButton)
+
         stack.addArrangedSubview(makeDivider())
 
-        // Utility tools: OCR, Undo, Redo, Save, Pin
-        stack.addArrangedSubview(makeIconButton(symbol: "text.viewfinder", title: "提取文字", detail: "离线识别选区内的中英文文字", action: #selector(ocrClicked)))
+        // Recording tools (GIF & MP4 Video in their own dedicated group)
+        recordGIFButton = makeIconButton(
+            symbol: "record.circle",
+            title: "录制 GIF",
+            detail: "点击直接录制选区 GIF（12fps 静音，保存可选压缩比）",
+            action: #selector(startGIFRecording)
+        )
+        recordGIFButton.setAccessibilityIdentifier("toolbar.recordGIF")
+        recordGIFButton.image = makeGIFBadgeImage()
+        stack.addArrangedSubview(recordGIFButton)
+
+        recordVideoButton = makeIconButton(
+            symbol: "video",
+            title: "录制视频",
+            detail: "点击选择录制选区 MP4 视频（静音或含系统音频）",
+            action: #selector(recordVideoMenuClicked)
+        )
+        recordVideoButton.setAccessibilityIdentifier("toolbar.recordVideo")
+        stack.addArrangedSubview(recordVideoButton)
 
         stack.addArrangedSubview(makeDivider())
 
+        // Editing & static-screenshot utility tools: Undo, Redo, OCR, Save, Pin
         undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注", action: #selector(undoClicked))
+        undoButton.setAccessibilityIdentifier("toolbar.undo")
         redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注", action: #selector(redoClicked))
+        redoButton.setAccessibilityIdentifier("toolbar.redo")
         undoButton.isEnabled = false
         redoButton.isEnabled = false
         undoButton.alphaValue = 0.32
@@ -296,23 +350,39 @@ final class ToolbarView: NSView {
         stack.addArrangedSubview(undoButton)
         stack.addArrangedSubview(redoButton)
 
-        stack.addArrangedSubview(makeIconButton(symbol: "square.and.arrow.down", title: "保存图片", detail: "将截图导出为 PNG 文件", action: #selector(saveClicked)))
-        stack.addArrangedSubview(makeIconButton(symbol: "pin", title: "贴图置顶", detail: "将截图悬浮钉在桌面最上层", action: #selector(pinClicked)))
+        let ocrBtn = makeIconButton(symbol: "text.viewfinder", title: "提取文字", detail: "离线识别选区内的中英文文字", action: #selector(ocrClicked))
+        ocrBtn.setAccessibilityIdentifier("toolbar.ocr")
+        stack.addArrangedSubview(ocrBtn)
+
+        let saveBtn = makeIconButton(symbol: "square.and.arrow.down", title: "保存图片", detail: "将截图导出为 PNG 文件", action: #selector(saveClicked))
+        saveBtn.setAccessibilityIdentifier("toolbar.save")
+        stack.addArrangedSubview(saveBtn)
+
+        let pinBtn = makeIconButton(symbol: "pin", title: "贴图置顶", detail: "将截图悬浮钉在桌面最上层", action: #selector(pinClicked))
+        pinBtn.setAccessibilityIdentifier("toolbar.pin")
+        stack.addArrangedSubview(pinBtn)
+
+        let settingsBtn = makeIconButton(symbol: "gearshape", title: "打开主界面", detail: "退出当前截图并打开 WeSnap 设置主界面", action: #selector(openSettingsClicked))
+        settingsBtn.setAccessibilityIdentifier("toolbar.openSettings")
+        stack.addArrangedSubview(settingsBtn)
 
         stack.addArrangedSubview(makeDivider())
 
-        // Cancel (soft coral red X) & Done (WeChat green checkmark)
+        // Cancel (soft coral red X) & Done (WeChat green checkmark — strictly rightmost for muscle memory)
         let cancelBtn = makeIconButton(symbol: "xmark", title: "取消截图", detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked), weight: .regular)
         cancelBtn.contentTintColor = cancelRed
+        cancelBtn.setAccessibilityIdentifier("toolbar.cancel")
         stack.addArrangedSubview(cancelBtn)
 
         let doneBtn = makeIconButton(symbol: "checkmark", title: "完成并复制", detail: "确认截图并复制到剪贴板", action: #selector(doneClicked), weight: .semibold)
         doneBtn.contentTintColor = weChatGreen
+        doneBtn.setAccessibilityIdentifier("toolbar.done")
         stack.addArrangedSubview(doneBtn)
     }
 
     private func setupStyleBar() {
         applyCardStyle(to: styleBar)
+        styleBar.setAccessibilityIdentifier("toolbar.styleBar")
         styleBar.isHidden = true
         addSubview(styleBar)
 
@@ -418,6 +488,11 @@ final class ToolbarView: NSView {
         refreshDragToggleButton()
     }
 
+    func setWatermarkEditEnabled(_ enabled: Bool) {
+        isWatermarkEditEnabled = enabled
+        refreshWatermarkButton()
+    }
+
     private func refreshDragToggleButton() {
         guard let btn = dragToggleButton else { return }
         btn.isToolActive = isAnnotationDragEnabled
@@ -428,6 +503,19 @@ final class ToolbarView: NSView {
         } else {
             btn.hoverTitle = "拖动标注：已关闭"
             btn.hoverDetail = "点击开启，悬停已有标注可拖动调整位置"
+        }
+    }
+
+    private func refreshWatermarkButton() {
+        guard let btn = watermarkButton else { return }
+        btn.isToolActive = isWatermarkEditEnabled
+        btn.contentTintColor = isWatermarkEditEnabled ? weChatGreen : iconNormalColor
+        if isWatermarkEditEnabled {
+            btn.hoverTitle = "调整水印：进行中"
+            btn.hoverDetail = "拖拽水印移动位置，拖拽四角缩放（仅对本次生效）"
+        } else {
+            btn.hoverTitle = "调整水印位置"
+            btn.hoverDetail = "本次截图/录屏临时拖拽水印位置或缩放，不影响默认设置"
         }
     }
 
@@ -443,7 +531,7 @@ final class ToolbarView: NSView {
         let selectedSizeIdx: Int
         if activeTool == .text {
             selectedSizeIdx = AnnotationStyle.fontSizes.firstIndex(of: style.fontSize) ?? 1
-        } else if activeTool == .mosaic {
+        } else if activeTool == .mosaic || activeTool == .solidMask {
             selectedSizeIdx = AnnotationStyle.mosaicSizes.firstIndex(of: style.mosaicBlockSize) ?? 1
         } else {
             selectedSizeIdx = AnnotationStyle.lineWidths.firstIndex(of: style.lineWidth) ?? 0
@@ -532,6 +620,29 @@ final class ToolbarView: NSView {
         return img
     }
 
+    private func makeGIFBadgeImage() -> NSImage {
+        let size = NSSize(width: 24, height: 17)
+        let img = NSImage(size: size, flipped: false) { rect in
+            let box = rect.insetBy(dx: 1.0, dy: 1.0)
+            let path = NSBezierPath(roundedRect: box, xRadius: 3.5, yRadius: 3.5)
+            path.lineWidth = 1.35
+            NSColor.black.setStroke()
+            path.stroke()
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
+                .foregroundColor: NSColor.black
+            ]
+            let str = "GIF" as NSString
+            let sz = str.size(withAttributes: attrs)
+            let pt = NSPoint(x: (rect.width - sz.width) * 0.5, y: (rect.height - sz.height) * 0.5 + 0.2)
+            str.draw(at: pt, withAttributes: attrs)
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
     private func tagForTool(_ tool: AnnotationTool) -> Int {
         switch tool {
         case .none: return 0
@@ -540,7 +651,8 @@ final class ToolbarView: NSView {
         case .arrow: return 3
         case .brush: return 4
         case .mosaic: return 5
-        case .text: return 6
+        case .solidMask: return 6
+        case .text: return 7
         }
     }
 
@@ -551,7 +663,8 @@ final class ToolbarView: NSView {
         case 3: return .arrow
         case 4: return .brush
         case 5: return .mosaic
-        case 6: return .text
+        case 6: return .solidMask
+        case 7: return .text
         default: return .none
         }
     }
@@ -564,7 +677,7 @@ final class ToolbarView: NSView {
         let idx = max(0, min(2, sender.tag))
         if activeTool == .text {
             style.fontSize = AnnotationStyle.fontSizes[idx]
-        } else if activeTool == .mosaic {
+        } else if activeTool == .mosaic || activeTool == .solidMask {
             style.mosaicBlockSize = AnnotationStyle.mosaicSizes[idx]
         } else {
             style.lineWidth = AnnotationStyle.lineWidths[idx]
@@ -586,6 +699,37 @@ final class ToolbarView: NSView {
         delegate?.toolbarDidToggleAnnotationDrag(next)
     }
 
+    @objc private func watermarkEditClicked() {
+        let next = !isWatermarkEditEnabled
+        setWatermarkEditEnabled(next)
+        delegate?.toolbarDidToggleWatermarkEdit(next)
+    }
+
+    @objc private func recordVideoMenuClicked() {
+        tooltipController.cancelAndHide()
+        let menu = NSMenu(title: "录制视频")
+        menu.appearance = WeSnapTheme.lightAppearance
+
+        let defaultAudio = AppSettings.shared.recordSystemAudio
+        let mp4Silent = NSMenuItem(title: defaultAudio ? "录制 MP4 视频（静音）" : "录制 MP4 视频（静音 · 默认）", action: #selector(startMP4SilentRecording), keyEquivalent: "")
+        mp4Silent.target = self
+        menu.addItem(mp4Silent)
+
+        let mp4Audio = NSMenuItem(title: defaultAudio ? "录制 MP4 视频（含系统音频 · 默认）" : "录制 MP4 视频（含系统音频）", action: #selector(startMP4AudioRecording), keyEquivalent: "")
+        mp4Audio.target = self
+        menu.addItem(mp4Audio)
+
+        let origin = NSPoint(x: 0, y: recordVideoButton.bounds.height + 4)
+        menu.popUp(positioning: nil, at: origin, in: recordVideoButton)
+    }
+
+    @objc private func startGIFRecording() {
+        tooltipController.cancelAndHide()
+        delegate?.toolbarDidStartRecording(format: .gif, captureAudio: false)
+    }
+    @objc private func startMP4SilentRecording() { delegate?.toolbarDidStartRecording(format: .mp4, captureAudio: false) }
+    @objc private func startMP4AudioRecording() { delegate?.toolbarDidStartRecording(format: .mp4, captureAudio: true) }
+
     @objc private func undoClicked() { delegate?.toolbarDidTapUndo() }
     @objc private func redoClicked() { delegate?.toolbarDidTapRedo() }
     @objc private func ocrClicked() { delegate?.toolbarDidTapOCR() }
@@ -593,4 +737,8 @@ final class ToolbarView: NSView {
     @objc private func saveClicked() { delegate?.toolbarDidTapSave() }
     @objc private func cancelClicked() { delegate?.toolbarDidTapCancel() }
     @objc private func doneClicked() { delegate?.toolbarDidTapDone() }
+    @objc private func openSettingsClicked() {
+        tooltipController.cancelAndHide()
+        delegate?.toolbarDidTapOpenSettings()
+    }
 }

@@ -1,0 +1,124 @@
+using System.Drawing;
+
+namespace WeSnap.Models;
+
+public enum WatermarkKind
+{
+    Text,
+    Emoji,
+    Image
+}
+
+public enum WatermarkPosition
+{
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+    Center
+}
+
+public enum RecordingFormat
+{
+    Gif,
+    Mp4
+}
+
+public enum ExportCompressionPreset
+{
+    Original = 0, // 原画 100%
+    Balanced = 1, // 均衡 70%
+    Compact = 2   // 高压缩 45%
+}
+
+/// <summary>
+/// Persistent watermark configuration. All three format toggles default to false; default position is BottomRight.
+/// </summary>
+public sealed class WatermarkConfig
+{
+    public bool EnabledForScreenshot { get; set; } = false;
+    public bool EnabledForGif { get; set; } = false;
+    public bool EnabledForVideo { get; set; } = false;
+
+    public WatermarkKind Kind { get; set; } = WatermarkKind.Text;
+
+    // Text watermark properties
+    public string Text { get; set; } = "WeSnap";
+    public string FontName { get; set; } = "Microsoft YaHei UI";
+    public float FontSize { get; set; } = 20f;
+    public string TextColorHex { get; set; } = "#FFFFFF";
+    public bool StrokeEnabled { get; set; } = true;
+    public string StrokeColorHex { get; set; } = "#1F2329";
+    public float StrokeWidth { get; set; } = 2.0f;
+
+    // Emoji watermark properties
+    public string Emoji { get; set; } = "✨";
+    public float EmojiSize { get; set; } = 44f;
+
+    // Image watermark properties
+    public string ImagePath { get; set; } = "";
+    public float ImageMaxDimension { get; set; } = 96f;
+
+    // Shared properties
+    public float Opacity { get; set; } = 0.78f;
+    public WatermarkPosition DefaultPosition { get; set; } = WatermarkPosition.BottomRight;
+
+    public static readonly string[] PresetFonts =
+    {
+        "Microsoft YaHei UI",
+        "Segoe UI",
+        "Consolas",
+        "SimSun",
+        "KaiTi"
+    };
+
+    public static readonly string[] PresetEmojis =
+    {
+        "✨", "🔥", "📌", "©️", "🔒", "🚀", "💡", "🐾"
+    };
+
+    public Color GetTextColor()
+    {
+        try
+        {
+            return ColorTranslator.FromHtml(TextColorHex);
+        }
+        catch
+        {
+            return Color.White;
+        }
+    }
+
+    public Color GetStrokeColor()
+    {
+        try
+        {
+            return ColorTranslator.FromHtml(StrokeColorHex);
+        }
+        catch
+        {
+            return Color.FromArgb(0x1F, 0x23, 0x29);
+        }
+    }
+
+    public float ClampedStrokeWidth => Math.Clamp(StrokeWidth, 0.5f, 8.0f);
+
+    public WatermarkConfig Clone() => (WatermarkConfig)MemberwiseClone();
+}
+
+/// <summary>
+/// Ephemeral per-capture/per-recording watermark placement and scale override.
+/// Never persisted to AppSettings so dragging/resizing in the capture overlay never alters defaults.
+/// </summary>
+public sealed class WatermarkSessionOverride
+{
+    /// <summary>Normalized center (0..1, 0..1) inside the selection rect (top-left origin).</summary>
+    public PointF? CustomCenterNormalized { get; set; }
+    public float ScaleMultiplier { get; set; } = 1.0f;
+    public bool ForceEnabledForSession { get; set; } = false;
+
+    public void ClampScale()
+    {
+        ScaleMultiplier = Math.Clamp(ScaleMultiplier, 0.35f, 4.0f);
+    }
+}

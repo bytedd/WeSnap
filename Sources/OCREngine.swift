@@ -14,11 +14,172 @@ struct OCRCharBox {
     let boundingBox: CGRect
 }
 
-struct OCRRecognizedLine {
+/// Thread-safe lazy storage for per-character bounding boxes.
+/// Defers `VNRecognizedText.boundingBox(for:)` Obj-C calls until a line is actually
+/// hovered or drag-selected (turning ~1,500 upfront Vision calls into 0 upfront calls).
+final class OCRCharBoxStorage: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedBoxes: [OCRCharBox]?
+    private let text: String
+    private let sourceLineBox: CGRect
+    private var candidate: VNRecognizedText?
+    private var parentStorage: OCRCharBoxStorage?
+    private let normalizedCrop: CGRect?
+
+    init(precomputed: [OCRCharBox], text: String, lineBox: CGRect) {
+        self.cachedBoxes = precomputed
+        self.text = text
+        self.sourceLineBox = lineBox
+        self.candidate = nil
+        self.parentStorage = nil
+        self.normalizedCrop = nil
+    }
+
+    init(candidate: VNRecognizedText, text: String, lineBox: CGRect) {
+        self.cachedBoxes = nil
+        self.text = text
+        self.sourceLineBox = lineBox
+        self.candidate = candidate
+        self.parentStorage = nil
+        self.normalizedCrop = nil
+    }
+
+    init(remapping parent: OCRCharBoxStorage, toNormalizedCrop crop: CGRect, text: String, remappedLineBox: CGRect) {
+        self.cachedBoxes = nil
+        self.text = text
+        self.sourceLineBox = remappedLineBox
+        self.candidate = nil
+        self.parentStorage = parent
+        self.normalizedCrop = crop
+    }
+
+    var isMaterialized: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedBoxes != nil
+    }
+
+    func resolve() -> [OCRCharBox] {
+        lock.lock()
+        if let existing = cachedBoxes {
+            lock.unlock()
+            return existing
+        }
+        let parent = parentStorage
+        let crop = normalizedCrop
+        if let parent = parent, let crop = crop {
+            lock.unlock()
+            let parentBoxes = parent.resolve()
+            let resolved = parentBoxes.map { cb in
+                let remapped = OCRTextSelectionHelper.remapRect(cb.boundingBox, toNormalizedCrop: crop)
+                return OCRCharBox(character: cb.character, boundingBox: remapped)
+            }
+            lock.lock()
+            if cachedBoxes == nil {
+                cachedBoxes = resolved
+                candidate = nil
+                parentStorage = nil
+            }
+            let out = cachedBoxes ?? resolved
+            lock.unlock()
+            return out
+        }
+
+        // Hold lock while calling VNRecognizedText.boundingBox(for:) to prevent concurrent Obj-C access
+        defer { lock.unlock() }
+        if let existing = cachedBoxes {
+            return existing
+        }
+        let cand = candidate
+        let sourceText = cand?.string ?? text
+        var boxes: [OCRCharBox] = []
+        boxes.reserveCapacity(sourceText.count)
+        let totalCount = max(1, sourceText.count)
+        let fallbackW = sourceLineBox.width / CGFloat(totalCount)
+        var idx = sourceText.startIndex
+        var pos = 0
+        while idx < sourceText.endIndex {
+            let next = sourceText.index(after: idx)
+            let ch = sourceText[idx]
+            let rawBox = (try? cand?.boundingBox(for: idx..<next))?.boundingBox
+            let fallbackX = sourceLineBox.minX + CGFloat(pos) * fallbackW
+            let box = OCRTextSelectionHelper.sanitizedCharBox(
+                rawBox,
+                fallbackX: fallbackX,
+                fallbackW: fallbackW,
+                lineBox: sourceLineBox
+            )
+            boxes.append(OCRCharBox(character: ch, boundingBox: box))
+            idx = next
+            pos += 1
+        }
+        cachedBoxes = boxes
+        candidate = nil
+        parentStorage = nil
+        return boxes
+    }
+}
+
+struct OCRRecognizedLine: Sendable {
     let text: String
     /// Normalized Vision bounding box (origin bottom-left, values in 0...1)
     let boundingBox: CGRect
-    let charBoxes: [OCRCharBox]
+    fileprivate let storage: OCRCharBoxStorage
+
+    var charBoxes: [OCRCharBox] { storage.resolve() }
+    var hasMaterializedCharBoxes: Bool { storage.isMaterialized }
+
+    init(text: String, boundingBox: CGRect, charBoxes: [OCRCharBox]) {
+        self.text = text
+        self.boundingBox = boundingBox
+        self.storage = OCRCharBoxStorage(precomputed: charBoxes, text: text, lineBox: boundingBox)
+    }
+
+    init(text: String, boundingBox: CGRect, lazyCandidate: VNRecognizedText) {
+        self.text = text
+        self.boundingBox = boundingBox
+        self.storage = OCRCharBoxStorage(candidate: lazyCandidate, text: text, lineBox: boundingBox)
+    }
+
+    fileprivate init(text: String, boundingBox: CGRect, storage: OCRCharBoxStorage) {
+        self.text = text
+        self.boundingBox = boundingBox
+        self.storage = storage
+    }
+}
+
+/// Cooperative cancellation token for in-flight Vision OCR requests.
+final class OCRRequestToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isCancelled = false
+    private weak var activeRequest: VNRecognizeTextRequest?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isCancelled
+    }
+
+    func attach(_ request: VNRecognizeTextRequest) {
+        lock.lock()
+        let alreadyCancelled = _isCancelled
+        if !alreadyCancelled {
+            activeRequest = request
+        }
+        lock.unlock()
+        if alreadyCancelled {
+            request.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        _isCancelled = true
+        let req = activeRequest
+        activeRequest = nil
+        lock.unlock()
+        req?.cancel()
+    }
 }
 
 /// Pure geometry helper for Apple Live-Text-style direct hover & drag-selection on screenshot images.
@@ -44,9 +205,10 @@ enum OCRTextSelectionHelper {
               raw.maxY <= lineBox.maxY + lineBox.height * 1.5 else {
             return safeFallback
         }
-        let clampedMinX = max(lineBox.minX, min(lineBox.maxX, raw.minX))
-        let clampedMaxX = max(clampedMinX + 0.001, min(lineBox.maxX, raw.maxX))
-        return CGRect(x: clampedMinX, y: lineBox.minY, width: clampedMaxX - clampedMinX, height: lineBox.height)
+        let clampedMaxX = max(lineBox.minX, min(lineBox.maxX, raw.maxX))
+        let clampedMinX = max(lineBox.minX, min(clampedMaxX, raw.minX))
+        let width = max(0.0005, min(lineBox.maxX - clampedMinX, clampedMaxX - clampedMinX))
+        return CGRect(x: clampedMinX, y: lineBox.minY, width: width, height: lineBox.height)
     }
 
     /// Returns the index of the first recognized line hit by `normPt` (Vision bottom-left 0...1 coords).
@@ -135,19 +297,98 @@ enum OCRTextSelectionHelper {
                 selectedLines.append(lineStr)
             }
             if minX <= maxX {
-                let clampedMinX = max(lineBox.minX, min(lineBox.maxX, minX))
-                let clampedMaxX = max(clampedMinX + 0.001, min(lineBox.maxX, maxX))
-                highlightRects.append(CGRect(x: clampedMinX, y: lineBox.minY, width: clampedMaxX - clampedMinX, height: lineBox.height))
+                let clampedMaxX = max(lineBox.minX, min(lineBox.maxX, maxX))
+                let clampedMinX = max(lineBox.minX, min(clampedMaxX, minX))
+                let width = max(0.0005, min(lineBox.maxX - clampedMinX, clampedMaxX - clampedMinX))
+                highlightRects.append(CGRect(x: clampedMinX, y: lineBox.minY, width: width, height: lineBox.height))
             }
         }
 
         return (selectedLines.joined(separator: "\n"), highlightRects)
     }
+
+    /// Remaps a rect from full-image normalized coords (0...1) into a sub-crop's normalized coords (0...1).
+    static func remapRect(_ rect: CGRect, toNormalizedCrop crop: CGRect) -> CGRect {
+        let cw = max(0.0001, crop.width)
+        let ch = max(0.0001, crop.height)
+        let rawMaxX = max(0, min(1, (rect.maxX - crop.minX) / cw))
+        let minX = max(0, min(rawMaxX, (rect.minX - crop.minX) / cw))
+        let rawMaxY = max(0, min(1, (rect.maxY - crop.minY) / ch))
+        let minY = max(0, min(rawMaxY, (rect.minY - crop.minY) / ch))
+        return CGRect(
+            x: minX,
+            y: minY,
+            width: min(1 - minX, max(0.0005, rawMaxX - minX)),
+            height: min(1 - minY, max(0.0005, rawMaxY - minY))
+        )
+    }
+
+    /// Filters and remaps full-capture OCR lines into a normalized selection crop in O(N) (<0.2 ms)
+    /// so moving/resizing selectionRect never triggers redundant Vision inference.
+    static func filterLines(_ lines: [OCRRecognizedLine], toNormalizedCrop rawCrop: CGRect) -> [OCRRecognizedLine] {
+        let crop = rawCrop.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !lines.isEmpty, !crop.isNull, crop.width > 0.001, crop.height > 0.001 else { return [] }
+
+        var result: [OCRRecognizedLine] = []
+        let tol: CGFloat = 0.002
+        let expandedCrop = crop.insetBy(dx: -tol, dy: -tol)
+
+        for line in lines {
+            let lb = line.boundingBox
+            let inter = lb.intersection(crop)
+            guard !inter.isNull, inter.width > 0.0005, inter.height > 0.0005 else { continue }
+
+            // Fast path: line is completely inside crop -> preserve lazy charBoxes without materializing
+            if expandedCrop.contains(lb) {
+                let remappedLineBox = remapRect(lb, toNormalizedCrop: crop)
+                let remappedStorage = OCRCharBoxStorage(
+                    remapping: line.storage,
+                    toNormalizedCrop: crop,
+                    text: line.text,
+                    remappedLineBox: remappedLineBox
+                )
+                result.append(OCRRecognizedLine(text: line.text, boundingBox: remappedLineBox, storage: remappedStorage))
+                continue
+            }
+
+            // Partial intersection: require vertical center inside crop, then keep only chars inside crop
+            guard lb.midY >= crop.minY && lb.midY <= crop.maxY else { continue }
+            let allChars = line.charBoxes
+            var keptChars: [OCRCharBox] = []
+            var keptText = ""
+            var minX = CGFloat.greatestFiniteMagnitude
+            var maxX = -CGFloat.greatestFiniteMagnitude
+            for cb in allChars {
+                let cx = cb.boundingBox.midX
+                if cx >= crop.minX && cx <= crop.maxX {
+                    let remapped = remapRect(cb.boundingBox, toNormalizedCrop: crop)
+                    keptChars.append(OCRCharBox(character: cb.character, boundingBox: remapped))
+                    keptText.append(cb.character)
+                    minX = min(minX, remapped.minX)
+                    maxX = max(maxX, remapped.maxX)
+                }
+            }
+            let trimmed = keptText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !keptChars.isEmpty, minX <= maxX else { continue }
+            let remappedLineY = remapRect(lb, toNormalizedCrop: crop)
+            let tightBox = CGRect(x: minX, y: remappedLineY.minY, width: max(0.001, maxX - minX), height: remappedLineY.height)
+            result.append(OCRRecognizedLine(text: keptText, boundingBox: tightBox, charBoxes: keptChars))
+        }
+        return result
+    }
 }
 
-final class OCREngine {
+enum OCRPriority {
+    case interactive
+    case background
+}
+
+final class OCREngine: @unchecked Sendable {
     static let shared = OCREngine()
-    private let ocrQueue = DispatchQueue(label: "com.wesnap.ocr", qos: .userInitiated)
+    /// Separate serial queues so background full-screen speculative OCR never head-of-line blocks
+    /// interactive selection or side-panel OCR requests.
+    private let interactiveQueue = DispatchQueue(label: "com.wesnap.ocr.interactive", qos: .userInitiated)
+    private let backgroundQueue = DispatchQueue(label: "com.wesnap.ocr.background", qos: .utility)
     private init() {}
 
     /// Formats recognized text boxes while preserving the visual layout of the source screenshot:
@@ -243,39 +484,61 @@ final class OCREngine {
         return outputLines.joined(separator: "\n")
     }
 
-    /// Shared Vision execution pipeline with unified language configuration and macOS 14+ CPU fallback.
+    /// Shared Vision execution pipeline with unified language configuration, cooperative cancellation,
+    /// guaranteed single-callback delivery, and clean fresh-request CPU fallback on macOS 14+.
     private func performVisionTextRequest(
         on cgImage: CGImage,
-        completion: @escaping (Result<[VNRecognizedTextObservation], Error>) -> Void
+        token: OCRRequestToken? = nil,
+        priority: OCRPriority = .interactive,
+        completion: @escaping @Sendable (Result<[VNRecognizedTextObservation], Error>) -> Void
     ) {
-        ocrQueue.async {
-            let request = VNRecognizeTextRequest { req, error in
-                if let error = error {
-                    completion(.failure(error))
-                    return
+        let queue = (priority == .background) ? backgroundQueue : interactiveQueue
+        queue.async {
+            guard token?.isCancelled != true else { return }
+
+            func makeRequest(computeDevice: MLComputeDevice? = nil) -> VNRecognizeTextRequest {
+                let req = VNRecognizeTextRequest()
+                req.recognitionLevel = .accurate
+                req.usesLanguageCorrection = true
+                req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+                if let device = computeDevice {
+                    req.setComputeDevice(device, for: .main)
                 }
-                let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
-                completion(.success(observations))
+                return req
             }
 
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+            let primaryRequest = makeRequest()
+            token?.attach(primaryRequest)
+            guard token?.isCancelled != true else { return }
 
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             do {
-                try handler.perform([request])
-            } catch {
-                // Automatic CPU fallback using macOS 14+ MLComputeDevice API
-                if let cpuDevice = MLComputeDevice.allComputeDevices.first(where: {
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                try handler.perform([primaryRequest])
+                guard token?.isCancelled != true else { return }
+                let observations = primaryRequest.results ?? []
+                completion(.success(observations))
+                return
+            } catch let primaryError {
+                guard token?.isCancelled != true else { return }
+                guard let cpuDevice = MLComputeDevice.allComputeDevices.first(where: {
                     if case .cpu = $0 { return true }
                     return false
-                }) {
-                    request.setComputeDevice(cpuDevice, for: .main)
+                }) else {
+                    completion(.failure(primaryError))
+                    return
                 }
+
+                let cpuRequest = makeRequest(computeDevice: cpuDevice)
+                token?.attach(cpuRequest)
+                guard token?.isCancelled != true else { return }
                 do {
-                    try handler.perform([request])
+                    let fallbackHandler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                    try fallbackHandler.perform([cpuRequest])
+                    guard token?.isCancelled != true else { return }
+                    let observations = cpuRequest.results ?? []
+                    completion(.success(observations))
                 } catch {
+                    guard token?.isCancelled != true else { return }
                     completion(.failure(error))
                 }
             }
@@ -284,531 +547,130 @@ final class OCREngine {
 
     /// Runs offline macOS Vision OCR (Chinese Simplified/Traditional + English) on a CGImage,
     /// preserving the visual layout (indentation, line grouping, column gaps, paragraph breaks).
-    func recognizeText(in cgImage: CGImage, completion: @escaping (Result<String, Error>) -> Void) {
+    @discardableResult
+    func recognizeText(
+        in cgImage: CGImage,
+        token: OCRRequestToken? = nil,
+        completion: @escaping @Sendable @MainActor (Result<String, Error>) -> Void
+    ) -> OCRRequestToken {
+        let activeToken = token ?? OCRRequestToken()
         guard cgImage.width >= 3, cgImage.height >= 3 else {
-            DispatchQueue.main.async { completion(.success("")) }
-            return
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard !activeToken.isCancelled else { return }
+                    completion(.success(""))
+                }
+            }
+            return activeToken
         }
-        performVisionTextRequest(on: cgImage) { result in
+        performVisionTextRequest(on: cgImage, token: activeToken) { result in
+            guard !activeToken.isCancelled else { return }
             switch result {
             case .failure(let error):
-                DispatchQueue.main.async { completion(.failure(error)) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard !activeToken.isCancelled else { return }
+                        completion(.failure(error))
+                    }
+                }
             case .success(let observations):
                 let boxes: [OCRTextBox] = observations.compactMap { obs in
                     guard let str = obs.topCandidates(1).first?.string else { return nil }
                     return OCRTextBox(text: str, boundingBox: obs.boundingBox)
                 }
                 let formatted = Self.formatLayoutPreserving(boxes)
-                DispatchQueue.main.async { completion(.success(formatted)) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard !activeToken.isCancelled else { return }
+                        completion(.success(formatted))
+                    }
+                }
             }
         }
+        return activeToken
     }
 
-    /// Runs offline Vision OCR and extracts per-character normalized bounding boxes
+    /// Runs offline Vision OCR and returns lazily-indexed lines (0 upfront per-char Vision calls)
     /// sorted in natural reading order (top-to-bottom, left-to-right) for direct Live-Text drag selection.
-    func recognizeTextLayout(in cgImage: CGImage, completion: @escaping (Result<[OCRRecognizedLine], Error>) -> Void) {
+    @discardableResult
+    func recognizeTextLayout(
+        in cgImage: CGImage,
+        token: OCRRequestToken? = nil,
+        priority: OCRPriority = .interactive,
+        completion: @escaping @Sendable @MainActor (Result<[OCRRecognizedLine], Error>) -> Void
+    ) -> OCRRequestToken {
+        let activeToken = token ?? OCRRequestToken()
         guard cgImage.width >= 3, cgImage.height >= 3 else {
-            DispatchQueue.main.async { completion(.success([])) }
-            return
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard !activeToken.isCancelled else { return }
+                    completion(.success([]))
+                }
+            }
+            return activeToken
         }
-        performVisionTextRequest(on: cgImage) { result in
+        performVisionTextRequest(on: cgImage, token: activeToken, priority: priority) { result in
+            guard !activeToken.isCancelled else { return }
             switch result {
             case .failure(let error):
-                DispatchQueue.main.async { completion(.failure(error)) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard !activeToken.isCancelled else { return }
+                        completion(.failure(error))
+                    }
+                }
             case .success(let observations):
                 var lines: [OCRRecognizedLine] = []
+                lines.reserveCapacity(observations.count)
                 for obs in observations {
                     guard let candidate = obs.topCandidates(1).first else { continue }
                     let str = candidate.string
                     guard !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                    let lineBox = obs.boundingBox
-                    var charBoxes: [OCRCharBox] = []
-                    let totalCount = max(1, str.count)
-                    let fallbackW = lineBox.width / CGFloat(totalCount)
-                    var idx = str.startIndex
-                    var pos = 0
-                    while idx < str.endIndex {
-                        let next = str.index(after: idx)
-                        let ch = str[idx]
-                        let rawBox = (try? candidate.boundingBox(for: idx..<next))?.boundingBox
-                        let fallbackX = lineBox.minX + CGFloat(pos) * fallbackW
-                        let box = OCRTextSelectionHelper.sanitizedCharBox(
-                            rawBox,
-                            fallbackX: fallbackX,
-                            fallbackW: fallbackW,
-                            lineBox: lineBox
-                        )
-                        charBoxes.append(OCRCharBox(character: ch, boundingBox: box))
-                        idx = next
-                        pos += 1
+                    lines.append(OCRRecognizedLine(text: str, boundingBox: obs.boundingBox, lazyCandidate: candidate))
+                }
+                // Two-phase strict-weak-ordering sort:
+                // 1) Sort by midY descending (transitive)
+                // 2) Bucket into visual rows, then sort each row left-to-right by minX
+                let orderedLines = Self.sortLinesInReadingOrder(lines)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard !activeToken.isCancelled else { return }
+                        completion(.success(orderedLines))
                     }
-                    lines.append(OCRRecognizedLine(text: str, boundingBox: lineBox, charBoxes: charBoxes))
                 }
-                // Sort top-to-bottom (higher midY first), grouping visually same-line items left-to-right
-                lines.sort { a, b in
-                    let avgH = max(0.008, (a.boundingBox.height + b.boundingBox.height) * 0.5)
-                    if abs(a.boundingBox.midY - b.boundingBox.midY) <= avgH * 0.55 {
-                        return a.boundingBox.minX < b.boundingBox.minX
-                    }
-                    return a.boundingBox.midY > b.boundingBox.midY
-                }
-                DispatchQueue.main.async { completion(.success(lines)) }
             }
         }
-    }
-}
-
-/// Inline WeChat-style side panel displayed right beside the screenshot selection inside CaptureOverlayView.
-final class OCRSidePanelView: NSView {
-    var onClose: (() -> Void)?
-
-    private let titleLabel = NSTextField(labelWithString: "提取文字")
-    private let statusLabel = NSTextField(labelWithString: "正在离线识别...")
-    private let scrollView = NSScrollView()
-    private let textView = NSTextView()
-    private var activeRequestID = UUID()
-    private let weChatGreen = WeSnapTheme.green
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupUI()
+        return activeToken
     }
 
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func layout() {
-        super.layout()
-        let contentW = max(120, scrollView.contentSize.width)
-        if abs(textView.frame.width - contentW) > 0.5 {
-            textView.frame.size.width = contentW
-            textView.textContainer?.containerSize = NSSize(width: contentW, height: CGFloat.greatestFiniteMagnitude)
-        }
-    }
-
-    private func setupUI() {
-        appearance = NSAppearance(named: .aqua)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.985, alpha: 0.97).cgColor
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 0.75
-        layer?.borderColor = NSColor(calibratedWhite: 0.0, alpha: 0.10).cgColor
-        shadow = {
-            let s = NSShadow()
-            s.shadowOffset = NSSize(width: 0, height: -2)
-            s.shadowBlurRadius = 14
-            s.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.24)
-            return s
-        }()
-
-        // Header bar
-        let header = NSView()
-        header.translatesAutoresizingMaskIntoConstraints = false
-
-        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-        titleLabel.textColor = NSColor(calibratedWhite: 0.12, alpha: 1.0)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let closeBtn = NSButton(frame: .zero)
-        closeBtn.isBordered = false
-        closeBtn.title = ""
-        closeBtn.toolTip = "关闭文字面板"
-        closeBtn.target = self
-        closeBtn.action = #selector(closeTapped)
-        if let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭") {
-            closeBtn.image = img.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-        }
-        closeBtn.contentTintColor = NSColor(calibratedWhite: 0.45, alpha: 1.0)
-        closeBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        header.addSubview(titleLabel)
-        header.addSubview(closeBtn)
-
-        let topDivider = NSView()
-        topDivider.wantsLayer = true
-        topDivider.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.08).cgColor
-        topDivider.translatesAutoresizingMaskIntoConstraints = false
-
-        // Scrollable text view: always soft-wraps to fit panel width so NO text is clipped horizontally,
-        // while preserving paragraph breaks, line breaks, and indentation from the source image.
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
-        scrollView.drawsBackground = false
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-
-        let initialW = max(200, frame.width)
-        textView.frame = NSRect(x: 0, y: 0, width: initialW, height: max(120, frame.height - 82))
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.isEditable = true
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.textColor = NSColor(calibratedWhite: 0.12, alpha: 1.0)
-        textView.insertionPointColor = weChatGreen
-        textView.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 4
-        para.lineBreakMode = .byWordWrapping
-        textView.defaultParagraphStyle = para
-        textView.typingAttributes = [
-            .font: NSFont.systemFont(ofSize: 13.5, weight: .regular),
-            .foregroundColor: NSColor(calibratedWhite: 0.12, alpha: 1.0),
-            .paragraphStyle: para
-        ]
-        textView.textContainerInset = NSSize(width: 14, height: 12)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.lineBreakMode = .byWordWrapping
-        textView.textContainer?.containerSize = NSSize(width: initialW, height: CGFloat.greatestFiniteMagnitude)
-        scrollView.documentView = textView
-
-        let bottomDivider = NSView()
-        bottomDivider.wantsLayer = true
-        bottomDivider.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.08).cgColor
-        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
-
-        // Footer bar
-        let footer = NSView()
-        footer.translatesAutoresizingMaskIntoConstraints = false
-
-        statusLabel.font = NSFont.systemFont(ofSize: 11.5)
-        statusLabel.textColor = WeSnapTheme.textSecondary
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let mergeBtn = NSButton(title: "合并换行", target: self, action: #selector(copyMergedText))
-        mergeBtn.bezelStyle = .rounded
-        mergeBtn.controlSize = .small
-        mergeBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        let copyBtn = NSButton(title: "复制全部", target: self, action: #selector(copyAllText))
-        copyBtn.bezelStyle = .rounded
-        copyBtn.controlSize = .small
-        copyBtn.contentTintColor = weChatGreen
-        copyBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        footer.addSubview(statusLabel)
-        footer.addSubview(mergeBtn)
-        footer.addSubview(copyBtn)
-
-        addSubview(header)
-        addSubview(topDivider)
-        addSubview(scrollView)
-        addSubview(bottomDivider)
-        addSubview(footer)
-
-        NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: topAnchor),
-            header.leadingAnchor.constraint(equalTo: leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 38),
-
-            titleLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 14),
-            titleLabel.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-
-            closeBtn.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -10),
-            closeBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            closeBtn.widthAnchor.constraint(equalToConstant: 24),
-            closeBtn.heightAnchor.constraint(equalToConstant: 24),
-
-            topDivider.topAnchor.constraint(equalTo: header.bottomAnchor),
-            topDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
-            topDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-            topDivider.heightAnchor.constraint(equalToConstant: 1),
-
-            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
-
-            bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
-            bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-            bottomDivider.bottomAnchor.constraint(equalTo: footer.topAnchor),
-            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
-
-            footer.leadingAnchor.constraint(equalTo: leadingAnchor),
-            footer.trailingAnchor.constraint(equalTo: trailingAnchor),
-            footer.bottomAnchor.constraint(equalTo: bottomAnchor),
-            footer.heightAnchor.constraint(equalToConstant: 42),
-
-            statusLabel.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 12),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: mergeBtn.leadingAnchor, constant: -8),
-            statusLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
-
-            copyBtn.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -10),
-            copyBtn.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
-
-            mergeBtn.trailingAnchor.constraint(equalTo: copyBtn.leadingAnchor, constant: -6),
-            mergeBtn.centerYAnchor.constraint(equalTo: footer.centerYAnchor)
-        ])
-    }
-
-    /// Immediately displays precomputed Live-Text OCR lines without running a redundant Vision pass.
-    func displayPrecomputedLines(_ lines: [OCRRecognizedLine]) {
-        activeRequestID = UUID()
-        let boxes = lines.map { OCRTextBox(text: $0.text, boundingBox: $0.boundingBox) }
-        let formatted = OCREngine.formatLayoutPreserving(boxes)
-        if formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            statusLabel.stringValue = "未检测到文字"
-            textView.string = ""
-        } else {
-            statusLabel.stringValue = "共 \(formatted.count) 字 · 保留原排版"
-            textView.string = formatted
-        }
-    }
-
-    func runOCR(on cgImage: CGImage) {
-        let reqID = UUID()
-        activeRequestID = reqID
-        statusLabel.stringValue = "正在离线识别..."
-        textView.string = ""
-        OCREngine.shared.recognizeText(in: cgImage) { [weak self] result in
-            guard let self = self, self.activeRequestID == reqID else { return }
-            switch result {
-            case .success(let text):
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    self.statusLabel.stringValue = "未检测到文字"
-                    self.textView.string = ""
-                } else {
-                    self.statusLabel.stringValue = "共 \(text.count) 字 · 保留原排版"
-                    self.textView.string = text
-                }
-            case .failure(let error):
-                self.statusLabel.stringValue = "识别失败：\(error.localizedDescription)"
+    /// Two-phase reading-order sort that strictly obeys strict weak ordering (no non-transitive cycles):
+    /// Phase 1: sort top-to-bottom by `midY` descending (with deterministic `minX` tie-breaker).
+    /// Phase 2: bucket consecutive boxes into visual rows using row-anchor Y, then sort each row left-to-right by `minX`.
+    static func sortLinesInReadingOrder(_ lines: [OCRRecognizedLine]) -> [OCRRecognizedLine] {
+        guard lines.count > 1 else { return lines }
+        let byY = lines.sorted { a, b in
+            if a.boundingBox.midY != b.boundingBox.midY {
+                return a.boundingBox.midY > b.boundingBox.midY
             }
+            return a.boundingBox.minX < b.boundingBox.minX
         }
-    }
-
-    @objc private func copyAllText() {
-        let text = textView.string
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已复制全部文字（保留格式）")
-    }
-
-    @objc private func copyMergedText() {
-        let text = textView.string
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已合并换行并复制")
-    }
-
-    @objc private func closeTapped() {
-        onClose?()
-    }
-}
-
-/// Standalone floating OCR panel (used by PinnedWindow and ScrollPreviewWindow).
-final class OCRResultPanel: NSPanel {
-    private static var activePanels: [OCRResultPanel] = []
-    private let textView = NSTextView()
-    private let statusLabel = NSTextField(labelWithString: "正在离线识别文字...")
-
-    init(previewImage: CGImage, scaleFactor: CGFloat) {
-        let panelWidth: CGFloat = 720
-        let panelHeight: CGFloat = 480
-        let visibleFrame = ScreenCaptureEngine.activeScreenVisibleFrame()
-        let rect = NSRect(
-            x: visibleFrame.midX - panelWidth / 2,
-            y: visibleFrame.midY - panelHeight / 2,
-            width: panelWidth,
-            height: panelHeight
-        )
-
-        super.init(
-            contentRect: rect,
-            styleMask: [.titled, .closable, .resizable, .utilityWindow],
-            backing: .buffered,
-            defer: false
-        )
-
-        self.title = "提取文字（本地离线 OCR）"
-        self.level = .floating
-        self.isReleasedWhenClosed = false
-        self.appearance = NSAppearance(named: .aqua)
-        self.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0)
-        self.minSize = NSSize(width: 500, height: 340)
-
-        setupUI(previewImage: previewImage, scaleFactor: scaleFactor)
-        Self.activePanels.append(self)
-
-        OCREngine.shared.recognizeText(in: previewImage) { [weak self] result in
-            guard let self = self else { return }
-            switch result {
-            case .success(let text):
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    self.statusLabel.stringValue = "未检测到文字"
-                    self.textView.string = ""
-                } else {
-                    self.statusLabel.stringValue = "识别完成 · 共 \(text.count) 字（保留原排版）"
-                    self.textView.string = text
+        var rows: [[OCRRecognizedLine]] = []
+        for item in byY {
+            if var lastRow = rows.last, let anchor = lastRow.first {
+                let avgH = max(0.008, (anchor.boundingBox.height + item.boundingBox.height) * 0.5)
+                if abs(anchor.boundingBox.midY - item.boundingBox.midY) <= avgH * 0.55 {
+                    lastRow.append(item)
+                    rows[rows.count - 1] = lastRow
+                    continue
                 }
-            case .failure(let error):
-                self.statusLabel.stringValue = "识别失败：\(error.localizedDescription)"
             }
+            rows.append([item])
         }
-    }
-
-    private func setupUI(previewImage: CGImage, scaleFactor: CGFloat) {
-        let root = NSView(frame: contentLayoutRect)
-        root.autoresizingMask = [.width, .height]
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0).cgColor
-        contentView = root
-
-        let split = NSSplitView(frame: .zero)
-        split.isVertical = true
-        split.dividerStyle = .thin
-        split.translatesAutoresizingMaskIntoConstraints = false
-
-        let leftContainer = NSView()
-        leftContainer.wantsLayer = true
-        leftContainer.layer?.backgroundColor = NSColor(calibratedWhite: 0.95, alpha: 1.0).cgColor
-
-        let imageView = NSImageView()
-        imageView.image = NSImage(
-            cgImage: previewImage,
-            size: NSSize(width: CGFloat(previewImage.width) / scaleFactor, height: CGFloat(previewImage.height) / scaleFactor)
-        )
-        imageView.imageScaling = .scaleProportionallyDown
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        leftContainer.addSubview(imageView)
-        NSLayoutConstraint.activate([
-            imageView.leadingAnchor.constraint(equalTo: leftContainer.leadingAnchor, constant: 12),
-            imageView.trailingAnchor.constraint(equalTo: leftContainer.trailingAnchor, constant: -12),
-            imageView.topAnchor.constraint(equalTo: leftContainer.topAnchor, constant: 12),
-            imageView.bottomAnchor.constraint(equalTo: leftContainer.bottomAnchor, constant: -12)
-        ])
-
-        let scrollView = NSScrollView()
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.borderType = .noBorder
-        scrollView.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0)
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.isEditable = true
-        textView.isSelectable = true
-        textView.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0)
-        textView.textColor = NSColor(calibratedWhite: 0.14, alpha: 1.0)
-        textView.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 4
-        para.lineBreakMode = .byWordWrapping
-        textView.defaultParagraphStyle = para
-        textView.textContainerInset = NSSize(width: 14, height: 12)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.lineBreakMode = .byWordWrapping
-        textView.textContainer?.containerSize = NSSize(width: 360, height: CGFloat.greatestFiniteMagnitude)
-        scrollView.documentView = textView
-
-        split.addArrangedSubview(leftContainer)
-        split.addArrangedSubview(scrollView)
-        split.setHoldingPriority(.defaultLow, forSubviewAt: 0)
-        split.setHoldingPriority(.defaultLow, forSubviewAt: 1)
-
-        let bottomBar = NSView()
-        bottomBar.wantsLayer = true
-        bottomBar.layer?.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0).cgColor
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
-
-        statusLabel.font = NSFont.systemFont(ofSize: 12)
-        statusLabel.textColor = WeSnapTheme.textSecondary
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let copyBtn = NSButton(title: "复制全部文字", target: self, action: #selector(copyAllText))
-        copyBtn.bezelStyle = .rounded
-        copyBtn.contentTintColor = WeSnapTheme.green
-        copyBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        let copyNoNewlineBtn = NSButton(title: "合并换行并复制", target: self, action: #selector(copyMergedText))
-        copyNoNewlineBtn.bezelStyle = .rounded
-        copyNoNewlineBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        bottomBar.addSubview(statusLabel)
-        bottomBar.addSubview(copyNoNewlineBtn)
-        bottomBar.addSubview(copyBtn)
-
-        root.addSubview(split)
-        root.addSubview(bottomBar)
-
-        NSLayoutConstraint.activate([
-            split.topAnchor.constraint(equalTo: root.topAnchor),
-            split.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            split.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            split.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
-
-            bottomBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            bottomBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            bottomBar.heightAnchor.constraint(equalToConstant: 48),
-
-            statusLabel.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: copyNoNewlineBtn.leadingAnchor, constant: -10),
-            statusLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-
-            copyBtn.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -14),
-            copyBtn.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-
-            copyNoNewlineBtn.trailingAnchor.constraint(equalTo: copyBtn.leadingAnchor, constant: -10),
-            copyNoNewlineBtn.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor)
-        ])
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            split.setPosition(self.frame.width * 0.42, ofDividerAt: 0)
+        var result: [OCRRecognizedLine] = []
+        result.reserveCapacity(lines.count)
+        for row in rows {
+            result.append(contentsOf: row.sorted { $0.boundingBox.minX < $1.boundingBox.minX })
         }
-    }
-
-    @objc private func copyAllText() {
-        let text = textView.string
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已复制识别文字")
-    }
-
-    @objc private func copyMergedText() {
-        let text = textView.string
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已合并换行并复制")
-    }
-
-    override func close() {
-        super.close()
-        Self.activePanels.removeAll { $0 === self }
-    }
-
-    static func closeAll() {
-        let panels = activePanels
-        activePanels.removeAll()
-        for p in panels { p.close() }
-    }
-
-    static func show(for cgImage: CGImage, scaleFactor: CGFloat) {
-        let panel = OCRResultPanel(previewImage: cgImage, scaleFactor: scaleFactor)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        return result
     }
 }

@@ -5,13 +5,46 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-# 多文件编译时将测试入口命名为 main.swift
-cp "${PROJECT_DIR}/Tests/WeSnapTests.swift" "${TMP_DIR}/main.swift"
+# Keep Clang module cache in a writable location so sandboxed / CI runs never fail on system cache permissions.
+MODULE_CACHE_DIR="${CLANG_MODULE_CACHE_PATH:-/tmp/wesnap-clang-module-cache}"
+mkdir -p "${MODULE_CACHE_DIR}"
+export CLANG_MODULE_CACHE_PATH="${MODULE_CACHE_DIR}"
 
-echo "==> 编译全模块自动化测试套件（含 UI 布局与快捷键策略校验）..."
+OPT_FLAGS=()
+for arg in "$@"; do
+  if [[ "${arg}" == "--perf" || "${arg}" == "perf" ]]; then
+    OPT_FLAGS=(-O)
+  fi
+done
+
+# Auto-discover all production Swift sources except app entry point main.swift.
+SWIFT_SOURCES=()
+while IFS= read -r src_file; do
+  SWIFT_SOURCES+=("${src_file}")
+done < <(find "${PROJECT_DIR}/Sources" -name '*.swift' ! -name 'main.swift' | sort)
+
+# Auto-discover modular test sources under Tests/ (Tests/main.swift is the entry point).
+TEST_SOURCES=()
+while IFS= read -r test_file; do
+  TEST_SOURCES+=("${test_file}")
+done < <(find "${PROJECT_DIR}/Tests" -name '*.swift' | sort)
+
+if [[ ${#SWIFT_SOURCES[@]} -eq 0 ]]; then
+  echo "错误：未在 ${PROJECT_DIR}/Sources 下找到任何 Swift 源文件" >&2
+  exit 1
+fi
+
+if [[ ${#TEST_SOURCES[@]} -eq 0 ]]; then
+  echo "错误：未在 ${PROJECT_DIR}/Tests 下找到任何测试源文件" >&2
+  exit 1
+fi
+
+echo "==> 编译模块化测试套件（${#SWIFT_SOURCES[@]} 个业务源文件 + ${#TEST_SOURCES[@]} 个测试文件${OPT_FLAGS[*]:+，优化模式 ${OPT_FLAGS[*]}}）..."
 swiftc \
   -swift-version 5 \
+  -strict-concurrency=complete \
   -warnings-as-errors \
+  ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"} \
   -target "$(uname -m)-apple-macosx14.0" \
   -framework Cocoa \
   -framework Carbon \
@@ -21,18 +54,13 @@ swiftc \
   -framework ServiceManagement \
   -framework ImageIO \
   -framework UniformTypeIdentifiers \
-  "${PROJECT_DIR}/Sources/WeSnapTheme.swift" \
-  "${PROJECT_DIR}/Sources/HotKeyManager.swift" \
-  "${PROJECT_DIR}/Sources/ScreenCaptureEngine.swift" \
-  "${PROJECT_DIR}/Sources/AnnotationModels.swift" \
-  "${PROJECT_DIR}/Sources/ToolbarView.swift" \
-  "${PROJECT_DIR}/Sources/OverlayWindow.swift" \
-  "${PROJECT_DIR}/Sources/OCREngine.swift" \
-  "${PROJECT_DIR}/Sources/PinnedWindow.swift" \
-  "${PROJECT_DIR}/Sources/PreferencesWindow.swift" \
-  "${PROJECT_DIR}/Sources/AppDelegate.swift" \
-  "${TMP_DIR}/main.swift" \
+  -framework AVFoundation \
+  -framework CoreImage \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  "${SWIFT_SOURCES[@]}" \
+  "${TEST_SOURCES[@]}" \
   -o "${TMP_DIR}/wesnap_tests"
 
 echo "==> 运行自动化测试..."
-"${TMP_DIR}/wesnap_tests"
+"${TMP_DIR}/wesnap_tests" "$@"

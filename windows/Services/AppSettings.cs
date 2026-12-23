@@ -1,0 +1,199 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Win32;
+using WeSnap.Models;
+
+namespace WeSnap.Services;
+
+public sealed class AppSettingsData
+{
+    public bool LaunchAtLogin { get; set; } = false;
+    public bool ShowMainWindowOnLaunch { get; set; } = true;
+    public bool ShowTrayIcon { get; set; } = true;
+    public bool RecordSystemAudio { get; set; } = false;
+    public bool SolidMosaicMode { get; set; } = false;
+    public string HotKeyDisplay { get; set; } = "Ctrl+Alt+A";
+    public WatermarkConfig Watermark { get; set; } = new();
+}
+
+/// <summary>
+/// Local JSON persistence in %AppData%\WeSnap\settings.json + Registry Run key for Launch-at-Login.
+/// Uses atomic temp-file replacement to prevent settings corruption on crash or power loss.
+/// </summary>
+public sealed class AppSettings
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter(allowIntegerValues: true) }
+    };
+
+    public static AppSettings Shared { get; } = new();
+
+    private readonly object _ioLock = new();
+    private readonly string _settingsPath;
+    private AppSettingsData _data;
+
+    public event Action<bool>? TrayVisibilityChanged;
+    public event Action? WatermarkChanged;
+
+    private AppSettings()
+        : this(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "WeSnap",
+            "settings.json"))
+    {
+    }
+
+    public AppSettings(string settingsPath)
+    {
+        _settingsPath = Path.GetFullPath(settingsPath);
+        var dir = Path.GetDirectoryName(_settingsPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        _data = Load();
+    }
+
+    public bool LaunchAtLogin
+    {
+        get => _data.LaunchAtLogin;
+        set
+        {
+            if (_data.LaunchAtLogin == value) return;
+            _data.LaunchAtLogin = value;
+            ApplyRegistryStartup(value);
+            Save();
+        }
+    }
+
+    public bool ShowMainWindowOnLaunch
+    {
+        get => _data.ShowMainWindowOnLaunch;
+        set
+        {
+            if (_data.ShowMainWindowOnLaunch == value) return;
+            _data.ShowMainWindowOnLaunch = value;
+            Save();
+        }
+    }
+
+    public bool ShowTrayIcon
+    {
+        get => _data.ShowTrayIcon;
+        set
+        {
+            if (_data.ShowTrayIcon == value) return;
+            _data.ShowTrayIcon = value;
+            Save();
+            TrayVisibilityChanged?.Invoke(value);
+        }
+    }
+
+    public bool RecordSystemAudio
+    {
+        get => _data.RecordSystemAudio;
+        set
+        {
+            if (_data.RecordSystemAudio == value) return;
+            _data.RecordSystemAudio = value;
+            Save();
+        }
+    }
+
+    public bool SolidMosaicMode
+    {
+        get => _data.SolidMosaicMode;
+        set
+        {
+            if (_data.SolidMosaicMode == value) return;
+            _data.SolidMosaicMode = value;
+            Save();
+        }
+    }
+
+    public WatermarkConfig Watermark
+    {
+        get => _data.Watermark;
+        set
+        {
+            _data.Watermark = value;
+            Save();
+            WatermarkChanged?.Invoke();
+        }
+    }
+
+    public void NotifyWatermarkChanged()
+    {
+        Save();
+        WatermarkChanged?.Invoke();
+    }
+
+    public void Save()
+    {
+        lock (_ioLock)
+        {
+            string tempPath = _settingsPath + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                var dir = Path.GetDirectoryName(_settingsPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var json = JsonSerializer.Serialize(_data, JsonOptions);
+                File.WriteAllText(tempPath, json);
+                File.Move(tempPath, _settingsPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+        }
+    }
+
+    private AppSettingsData Load()
+    {
+        lock (_ioLock)
+        {
+            try
+            {
+                if (File.Exists(_settingsPath))
+                {
+                    var json = File.ReadAllText(_settingsPath);
+                    return JsonSerializer.Deserialize<AppSettingsData>(json, JsonOptions) ?? new AppSettingsData();
+                }
+            }
+            catch
+            {
+                // Fall back to clean defaults if settings file is corrupted
+            }
+            return new AppSettingsData();
+        }
+    }
+
+    private static void ApplyRegistryStartup(bool enabled)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable: true);
+            if (key == null) return;
+            if (enabled)
+            {
+                var exePath = Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    key.SetValue("WeSnap", $"\"{exePath}\" --background");
+                }
+            }
+            else
+            {
+                key.DeleteValue("WeSnap", throwOnMissingValue: false);
+            }
+        }
+        catch
+        {
+            // Registry access may be restricted by policy
+        }
+    }
+}

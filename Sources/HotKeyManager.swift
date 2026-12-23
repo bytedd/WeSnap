@@ -60,6 +60,17 @@ struct HotKeyCombo: Codable, Equatable {
         return hasPrimaryModifier
     }
 
+    /// Rejects bare `⌘ + core editing/app key` shortcuts so users cannot accidentally hijack ⌘C/⌘V/⌘Q/⌘W/⌘Z globally.
+    static func isReservedSystemShortcut(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        guard modifiers == UInt32(cmdKey) else { return false }
+        let reserved: Set<UInt32> = [
+            UInt32(kVK_ANSI_Q), UInt32(kVK_ANSI_W), UInt32(kVK_ANSI_C),
+            UInt32(kVK_ANSI_V), UInt32(kVK_ANSI_X), UInt32(kVK_ANSI_A),
+            UInt32(kVK_ANSI_S), UInt32(kVK_ANSI_Z), UInt32(kVK_Tab), UInt32(kVK_Space)
+        ]
+        return reserved.contains(keyCode)
+    }
+
     static func keyLabel(for keyCode: UInt32) -> String {
         switch Int(keyCode) {
         case kVK_ANSI_A: return "A"
@@ -135,27 +146,74 @@ struct HotKeyCombo: Codable, Equatable {
     }
 }
 
+protocol HotKeyRegistrar: AnyObject {
+    func registerHotKey(keyCode: UInt32, modifiers: UInt32) -> AnyObject?
+    func unregisterHotKey(_ token: AnyObject)
+}
+
+private final class CarbonHotKeyRegistrar: HotKeyRegistrar {
+    private final class Token {
+        let ref: EventHotKeyRef
+        init(_ ref: EventHotKeyRef) { self.ref = ref }
+    }
+
+    func registerHotKey(keyCode: UInt32, modifiers: UInt32) -> AnyObject? {
+        let hotKeyID = EventHotKeyID(signature: OSType(0x57534E50), id: 1) // 'WSNP'
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            keyCode,
+            modifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        guard status == noErr, let ref = ref else { return nil }
+        return Token(ref)
+    }
+
+    func unregisterHotKey(_ token: AnyObject) {
+        if let carbonToken = token as? Token {
+            UnregisterEventHotKey(carbonToken.ref)
+        }
+    }
+}
+
+@MainActor
 final class HotKeyManager {
     static let shared = HotKeyManager()
 
     private static let savedComboKey = "WeSnap.HotKeyCombo.v2"
 
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
-    private var isSuspendedForRecording = false
+    private var defaults: UserDefaults = .standard
+    private nonisolated(unsafe) var registrar: HotKeyRegistrar = CarbonHotKeyRegistrar()
+    private nonisolated(unsafe) var hotKeyToken: AnyObject?
+    private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
+    private(set) var isSuspendedForRecording = false
 
-    var onTrigger: (() -> Void)?
-    var onComboChanged: ((HotKeyCombo?) -> Void)?
+    var onTrigger: (@MainActor () -> Void)?
+    var onComboChanged: (@MainActor (HotKeyCombo?) -> Void)?
 
     /// `nil` by default until the user records a shortcut or clicks "设为 ⌃⌘A".
     private(set) var currentCombo: HotKeyCombo? = nil
+
+    func configureStorageForTesting(_ testDefaults: UserDefaults, registrar: HotKeyRegistrar? = nil) {
+        unregister()
+        defaults = testDefaults
+        self.registrar = registrar ?? CarbonHotKeyRegistrar()
+        currentCombo = nil
+        isSuspendedForRecording = false
+    }
 
     private init() {
         installHandler()
     }
 
     deinit {
-        unregister()
+        if let token = hotKeyToken {
+            registrar.unregisterHotKey(token)
+            hotKeyToken = nil
+        }
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
             eventHandlerRef = nil
@@ -173,8 +231,8 @@ final class HotKeyManager {
             { _, _, userData -> OSStatus in
                 guard let userData = userData else { return noErr }
                 let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-                guard !manager.isSuspendedForRecording else { return noErr }
-                DispatchQueue.main.async {
+                Task { @MainActor in
+                    guard !manager.isSuspendedForRecording else { return }
                     manager.onTrigger?()
                 }
                 return noErr
@@ -202,26 +260,27 @@ final class HotKeyManager {
 
     @discardableResult
     func register(combo: HotKeyCombo, persist: Bool = true) -> Bool {
+        let previousCombo = currentCombo
         isSuspendedForRecording = false
         unregister()
-        let hotKeyID = EventHotKeyID(signature: OSType(0x57534E50), id: 1) // 'WSNP'
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            combo.keyCode,
-            combo.modifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &ref
-        )
-        if status == noErr, let ref = ref {
-            self.hotKeyRef = ref
+        if let token = registrar.registerHotKey(keyCode: combo.keyCode, modifiers: combo.modifiers) {
+            self.hotKeyToken = token
             self.currentCombo = combo
             if persist, let data = try? JSONEncoder().encode(combo) {
-                UserDefaults.standard.set(data, forKey: Self.savedComboKey)
+                defaults.set(data, forKey: Self.savedComboKey)
             }
             onComboChanged?(combo)
             return true
+        }
+        // Atomic rollback: restore previous working hotkey so a conflict never silently kills the active shortcut.
+        if let prev = previousCombo {
+            if let prevToken = registrar.registerHotKey(keyCode: prev.keyCode, modifiers: prev.modifiers) {
+                self.hotKeyToken = prevToken
+                self.currentCombo = prev
+            } else {
+                self.currentCombo = nil
+                onComboChanged?(nil)
+            }
         }
         return false
     }
@@ -231,7 +290,7 @@ final class HotKeyManager {
         isSuspendedForRecording = false
         unregister()
         currentCombo = nil
-        UserDefaults.standard.removeObject(forKey: Self.savedComboKey)
+        defaults.removeObject(forKey: Self.savedComboKey)
         onComboChanged?(nil)
     }
 
@@ -242,7 +301,7 @@ final class HotKeyManager {
 
     /// Loads only a user-saved shortcut; stays `nil` (unset) by default if the user hasn't configured one.
     func registerSavedIfPresent() {
-        guard let data = UserDefaults.standard.data(forKey: Self.savedComboKey),
+        guard let data = defaults.data(forKey: Self.savedComboKey),
               let saved = try? JSONDecoder().decode(HotKeyCombo.self, from: data) else {
             currentCombo = nil
             onComboChanged?(nil)
@@ -255,9 +314,9 @@ final class HotKeyManager {
     }
 
     func unregister() {
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
+        if let token = hotKeyToken {
+            registrar.unregisterHotKey(token)
+            hotKeyToken = nil
         }
     }
 }

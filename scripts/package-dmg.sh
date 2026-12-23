@@ -20,13 +20,12 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
   exit 1
 fi
 
-# 若之前挂载过同名 DMG 卷且未推出，先自动推出避免 hdiutil 冲突或报 Resource busy
-for vol in "/Volumes/${APP_NAME}"*; do
-  if [[ -d "${vol}" ]]; then
-    echo "==> 检测到已挂载旧卷 ${vol}，正在自动推出..."
-    hdiutil detach "${vol}" -force >/dev/null 2>&1 || true
-  fi
-done
+# 仅精确推出与本次目标卷名一致的旧挂载卷，避免误伤名称前缀相近的无关磁盘卷
+TARGET_VOL="/Volumes/${APP_NAME} v${VERSION_STR}"
+if [[ -d "${TARGET_VOL}" ]]; then
+  echo "==> 检测到已挂载同名旧卷 ${TARGET_VOL}，正在安全推出..."
+  hdiutil detach "${TARGET_VOL}" >/dev/null 2>&1 || hdiutil detach "${TARGET_VOL}" -force >/dev/null 2>&1 || true
+fi
 
 mkdir -p "${DIST_DIR}"
 

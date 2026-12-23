@@ -1,0 +1,65 @@
+<Window x:Class="WeSnap.UI.CaptureOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        Cursor="Cross"
+        KeyDown="Window_KeyDown">
+    <Canvas x:Name="RootCanvas"
+            MouseLeftButtonDown="Canvas_MouseDown"
+            MouseMove="Canvas_MouseMove"
+            MouseLeftButtonUp="Canvas_MouseUp">
+        <Image x:Name="FrozenImage" Stretch="Fill"/>
+
+        <!-- Dim overlay around selection -->
+        <Path x:Name="DimOverlay" Fill="#73000000" IsHitTestVisible="False"/>
+
+        <!-- Selection border -->
+        <Rectangle x:Name="SelectionBorder" Stroke="#07C160" StrokeThickness="2" Visibility="Collapsed" IsHitTestVisible="False"/>
+
+        <!-- Mosaic & solid mask zones preview canvas -->
+        <Canvas x:Name="OverlayMarksCanvas" IsHitTestVisible="False"/>
+
+        <!-- Floating Toolbar -->
+        <Border x:Name="FloatingToolbar" Visibility="Collapsed"
+                ToolTipService.InitialShowDelay="700"
+                Background="#FCFCFC" BorderBrush="#D1D1D6" BorderThickness="1"
+                CornerRadius="10" Padding="8,5">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="14" ShadowDepth="2" Opacity="0.22" Color="Black"/>
+            </Border.Effect>
+            <StackPanel Orientation="Vertical">
+                <StackPanel Orientation="Horizontal">
+                    <ToggleButton x:Name="MosaicToggle" Content="像素马赛克" ToolTip="涂抹真实像素格马赛克（防 Depix 还原）" Padding="8,4" Margin="2,0" Click="MosaicToggle_Click"/>
+                    <ToggleButton x:Name="SolidMaskToggle" Content="色块遮罩" ToolTip="纯色遮挡敏感信息，支持下方选色" Padding="8,4" Margin="2,0" Click="SolidMaskToggle_Click"/>
+                    <ToggleButton x:Name="WatermarkEditToggle" Content="调整水印" Padding="8,4" Margin="2,0" Click="WatermarkEditToggle_Click"/>
+                    <Separator Width="1" Margin="6,2"/>
+                    <Button Content="录 GIF" Padding="8,4" Margin="2,0" Click="RecordGif_Click"/>
+                    <Button Content="录 MP4" Padding="8,4" Margin="2,0" Click="RecordMp4_Click"/>
+                    <Separator Width="1" Margin="6,2"/>
+                    <Button Content="提取文字" Padding="8,4" Margin="2,0" Click="Ocr_Click"/>
+                    <Button Content="保存" Padding="8,4" Margin="2,0" Click="SavePng_Click"/>
+                    <Button Content="主界面" ToolTip="退出当前截图并打开 WeSnap 设置主界面" Padding="8,4" Margin="2,0" Click="OpenSettings_Click"/>
+                    <Separator Width="1" Margin="6,2"/>
+                    <Button Content="取消" Padding="8,4" Margin="2,0" Foreground="#E64340" Click="Cancel_Click"/>
+                    <Button Content="完成" Padding="10,4" Margin="2,0" Background="#07C160" Foreground="White" FontWeight="SemiBold" Click="Done_Click"/>
+                </StackPanel>
+
+                <!-- Color palette bar shown when 色块遮罩 is active -->
+                <StackPanel x:Name="SolidMaskColorBar" Orientation="Horizontal" Visibility="Collapsed" Margin="2,6,2,1" VerticalAlignment="Center">
+                    <TextBlock Text="遮罩颜色：" FontSize="11.5" Foreground="#6E6E73" VerticalAlignment="Center" Margin="2,0,6,0"/>
+                    <Button Tag="#F54236" Width="20" Height="20" Margin="3,0" Background="#F54236" BorderBrush="#07C160" BorderThickness="2" Click="SolidColorSwatch_Click" ToolTip="红色"/>
+                    <Button Tag="#FCC726" Width="20" Height="20" Margin="3,0" Background="#FCC726" BorderBrush="#33000000" BorderThickness="1" Click="SolidColorSwatch_Click" ToolTip="黄色"/>
+                    <Button Tag="#2196F2" Width="20" Height="20" Margin="3,0" Background="#2196F2" BorderBrush="#33000000" BorderThickness="1" Click="SolidColorSwatch_Click" ToolTip="蓝色"/>
+                    <Button Tag="#07C160" Width="20" Height="20" Margin="3,0" Background="#07C160" BorderBrush="#33000000" BorderThickness="1" Click="SolidColorSwatch_Click" ToolTip="绿色"/>
+                    <Button Tag="#1F1F1F" Width="20" Height="20" Margin="3,0" Background="#1F1F1F" BorderBrush="#33000000" BorderThickness="1" Click="SolidColorSwatch_Click" ToolTip="深灰黑"/>
+                    <Button Tag="#FFFFFF" Width="20" Height="20" Margin="3,0" Background="#FFFFFF" BorderBrush="#33000000" BorderThickness="1" Click="SolidColorSwatch_Click" ToolTip="纯白"/>
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </Canvas>
+</Window>

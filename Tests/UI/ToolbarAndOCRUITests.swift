@@ -1,0 +1,141 @@
+import Cocoa
+
+private final class SpyToolbarDelegate: ToolbarViewDelegate {
+    var openedSettingsCount = 0
+    var startedGIFCount = 0
+    var tappedDoneCount = 0
+    var selectedTools: [AnnotationTool] = []
+
+    func toolbarDidSelectTool(_ tool: AnnotationTool) { selectedTools.append(tool) }
+    func toolbarDidUpdateStyle(_ style: AnnotationStyle) {}
+    func toolbarDidToggleAnnotationDrag(_ enabled: Bool) {}
+    func toolbarDidToggleWatermarkEdit(_ enabled: Bool) {}
+    func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
+        if format == .gif && !captureAudio { startedGIFCount += 1 }
+    }
+    func toolbarDidTapUndo() {}
+    func toolbarDidTapRedo() {}
+    func toolbarDidTapOCR() {}
+    func toolbarDidTapPin() {}
+    func toolbarDidTapSave() {}
+    func toolbarDidTapCancel() {}
+    func toolbarDidTapDone() { tappedDoneCount += 1 }
+    func toolbarDidTapOpenSettings() { openedSettingsCount += 1 }
+}
+
+enum ToolbarAndOCRUITests {
+    @MainActor
+    static func registerAll() {
+        let r = TestRunner.shared
+
+        r.register(.ui, "ToolbarView: semantic control order, style bar layout, zero removed-shortcut tooltips & delegate actions") {
+            let spy = SpyToolbarDelegate()
+            let toolbar = ToolbarView(frame: .zero)
+            toolbar.delegate = spy
+
+            let forbiddenHints = ["(1)", "(2)", "(3)", "(4)", "(5)", "(6)", "⌘Z", "⌘S", "(Enter)"]
+            let allViews = findDescendants(in: toolbar, ofType: NSView.self)
+            var badTooltips: [String] = []
+            for v in allViews {
+                if let tip = v.toolTip {
+                    for hint in forbiddenHints where tip.contains(hint) {
+                        badTooltips.append("'\(tip)' contains '\(hint)'")
+                    }
+                }
+            }
+            expect(badTooltips.isEmpty, "Toolbar must not advertise removed shortcut tooltips: \(badTooltips)")
+
+            for tool: AnnotationTool in [.none, .rectangle, .mosaic, .solidMask, .text] {
+                if toolbar.activeTool != tool {
+                    toolbar.selectTool(tool)
+                }
+                let sz = toolbar.preferredSize
+                toolbar.frame = NSRect(origin: .zero, size: sz)
+                toolbar.layoutBars(styleBarBelow: true)
+                toolbar.layoutSubtreeIfNeeded()
+                auditViewHierarchy(toolbar, context: "ToolbarView.\(tool)", checkAmbiguity: false)
+                expectEqual(toolbar.showsStyleBar, tool != .none, "Style bar visibility must match active tool state for \(tool)")
+            }
+
+            expect(toolbar.preferredSize.width > 600, "Toolbar dynamic fittingSize must accommodate all controls")
+            toolbar.setAnnotationDragEnabled(false)
+            expect(!toolbar.isAnnotationDragEnabled)
+            toolbar.setAnnotationDragEnabled(true)
+            expect(toolbar.isAnnotationDragEnabled)
+
+            // Semantic accessibilityIdentifier lookup instead of brittle subview array indices
+            let mainBar = try require(findView(in: toolbar, identifier: "toolbar.mainBar"), "toolbar.mainBar must exist")
+            let doneBtn = try require(findView(in: mainBar, identifier: "toolbar.done") as? NSButton, "toolbar.done must exist")
+            let cancelBtn = try require(findView(in: mainBar, identifier: "toolbar.cancel") as? NSButton, "toolbar.cancel must exist")
+            let settingsBtn = try require(findView(in: mainBar, identifier: "toolbar.openSettings") as? NSButton, "toolbar.openSettings must exist")
+            let gifBtn = try require(findView(in: mainBar, identifier: "toolbar.recordGIF") as? NSButton, "toolbar.recordGIF must exist")
+
+            let mainButtons = findDescendants(in: mainBar, ofType: NSButton.self)
+            let maxMinX = mainButtons.map(\.frame.minX).max() ?? -1
+            expectEqual(doneBtn.frame.minX, maxMinX, "Done checkmark must be strictly the rightmost button in mainBar")
+            expect(settingsBtn.frame.maxX < cancelBtn.frame.minX && cancelBtn.frame.maxX < doneBtn.frame.minX, "Order must be Open Settings -> Cancel -> Done")
+
+            doneBtn.performClick(nil)
+            settingsBtn.performClick(nil)
+            gifBtn.performClick(nil)
+            expectEqual(spy.tappedDoneCount, 1)
+            expectEqual(spy.openedSettingsCount, 1)
+            expectEqual(spy.startedGIFCount, 1)
+        }
+
+        r.register(.ui, "ShortcutRecorderView & MenuBarWatermarkToggleView: layout audits & state transitions") {
+            let recorder = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 126, height: 30))
+            recorder.layoutSubtreeIfNeeded()
+            auditViewHierarchy(recorder, context: "ShortcutRecorderView.unset")
+
+            recorder.setCombo(.weChatDefault)
+            recorder.layoutSubtreeIfNeeded()
+            auditViewHierarchy(recorder, context: "ShortcutRecorderView.set")
+            assertNoSiblingOverlap(in: recorder, context: "ShortcutRecorderView.set")
+
+            recorder.setCombo(nil)
+            recorder.layoutSubtreeIfNeeded()
+            auditViewHierarchy(recorder, context: "ShortcutRecorderView.cleared")
+
+            let menuToggle = MenuBarWatermarkToggleView(frame: NSRect(x: 0, y: 0, width: 224, height: 30))
+            menuToggle.layoutSubtreeIfNeeded()
+            expect(!menuToggle.isOn, "MenuBarWatermarkToggleView must default OFF")
+            menuToggle.setOn(true, animated: true)
+            expect(menuToggle.isOn)
+            menuToggle.setOn(false, animated: true)
+            expect(!menuToggle.isOn)
+        }
+
+        r.register(.ui, "OCRSidePanelView: auto-wrap (0 horizontal clip) & instant precomputed line display") {
+            let panel = OCRSidePanelView(frame: NSRect(x: 0, y: 0, width: 320, height: 340))
+            panel.layoutSubtreeIfNeeded()
+            auditViewHierarchy(panel, context: "OCRSidePanelView")
+
+            let tv = try require(findView(in: panel, identifier: "ocrSidePanel.textView") as? NSTextView, "ocrSidePanel.textView must exist")
+            let statusLbl = try require(findView(in: panel, identifier: "ocrSidePanel.statusLabel") as? NSTextField, "ocrSidePanel.statusLabel must exist")
+            let tc = try require(tv.textContainer)
+            let lm = try require(tv.layoutManager)
+
+            expect(tc.widthTracksTextView, "OCR NSTextView must track container width")
+            expectEqual(tc.lineBreakMode, .byWordWrapping)
+
+            let longText = String(repeating: "这是一段用来验证右侧提取文字面板绝不截断的超长测试文本1234567890", count: 5)
+            tv.string = longText
+            panel.layoutSubtreeIfNeeded()
+            lm.ensureLayout(for: tc)
+            let used = lm.usedRect(for: tc)
+            expect(used.width <= panel.bounds.width, "Wrapped OCR text width (\(used.width)) must not exceed panel width (\(panel.bounds.width))")
+            expect(used.height > 40, "Long OCR text must wrap onto multiple lines")
+
+            // Precomputed lines reuse populates formatted text & status label immediately.
+            let sampleLine = makeOCRLine("WeSnap Instant OCR", x: 0.1, y: 0.8, totalWidth: 0.5, height: 0.05)
+            panel.displayPrecomputedLines([sampleLine])
+            expectEqual(tv.string, "WeSnap Instant OCR")
+            expect(statusLbl.stringValue.contains("共"), "Status label must report recognized character count")
+
+            panel.displayPrecomputedLines([])
+            expectEqual(tv.string, "")
+            expectEqual(statusLbl.stringValue, "未检测到文字")
+        }
+    }
+}

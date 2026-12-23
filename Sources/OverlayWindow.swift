@@ -1,9 +1,14 @@
 import Cocoa
 import Carbon.HIToolbox
+import QuartzCore
 
 final class CaptureOverlayWindow: NSPanel {
     private let captureView: CaptureOverlayView
     var onDismiss: (() -> Void)?
+    var onOpenPreferences: (() -> Void)? {
+        get { captureView.onOpenPreferences }
+        set { captureView.onOpenPreferences = newValue }
+    }
 
     init(captured: CapturedScreen) {
         self.captureView = CaptureOverlayView(captured: captured)
@@ -35,6 +40,7 @@ final class CaptureOverlayWindow: NSPanel {
     func present() {
         setFrame(captureView.captured.screenFrame, display: true)
         captureView.syncInitialMousePosition()
+        captureView.startFullScreenBackgroundOCRIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
         makeFirstResponder(captureView)
@@ -49,6 +55,7 @@ final class CaptureOverlayWindow: NSPanel {
         let finishCallback = onDismiss
         onDismiss = nil
         captureView.onFinish = nil
+        captureView.onOpenPreferences = nil
         captureView.releaseHeavyResources()
         NSCursor.arrow.set()
         orderOut(nil)
@@ -65,34 +72,218 @@ private enum DragMode {
     case resizingSelection(handle: ResizeHandle, originalRect: CGRect)
     case drawingAnnotation(startPoint: CGPoint)
     case movingAnnotation(index: Int, startPoint: CGPoint, originalItem: AnnotationItem)
+    case movingWatermark(startPoint: CGPoint, initialCenterNorm: CGPoint)
+    case resizingWatermark(initialScale: CGFloat, center: CGPoint, initialDist: CGFloat)
     case selectingText(anchorNorm: CGPoint)
 }
 
-private enum ResizeHandle: CaseIterable {
+enum ResizeHandle: CaseIterable {
     case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+}
+
+/// Pure geometry & conversion helpers extracted from `CaptureOverlayView` for deterministic testing.
+enum CaptureOverlayGeometry {
+    static func resizedRect(from orig: CGRect, handle: ResizeHandle, to pt: CGPoint, bounds: CGRect, minSide: CGFloat = 12) -> CGRect {
+        let clampedPt = CGPoint(
+            x: max(bounds.minX, min(bounds.maxX, pt.x)),
+            y: max(bounds.minY, min(bounds.maxY, pt.y))
+        )
+        var minX = orig.minX, maxX = orig.maxX, minY = orig.minY, maxY = orig.maxY
+        switch handle {
+        case .topLeft: minX = clampedPt.x; maxY = clampedPt.y
+        case .top: maxY = clampedPt.y
+        case .topRight: maxX = clampedPt.x; maxY = clampedPt.y
+        case .right: maxX = clampedPt.x
+        case .bottomRight: maxX = clampedPt.x; minY = clampedPt.y
+        case .bottom: minY = clampedPt.y
+        case .bottomLeft: minX = clampedPt.x; minY = clampedPt.y
+        case .left: minX = clampedPt.x
+        }
+        var x0 = min(minX, maxX)
+        var x1 = max(minX, maxX)
+        if x1 - x0 < minSide {
+            switch handle {
+            case .left, .topLeft, .bottomLeft:
+                x0 = x1 - minSide
+            default:
+                x1 = x0 + minSide
+            }
+        }
+        var y0 = min(minY, maxY)
+        var y1 = max(minY, maxY)
+        if y1 - y0 < minSide {
+            switch handle {
+            case .bottom, .bottomLeft, .bottomRight:
+                y0 = y1 - minSide
+            default:
+                y1 = y0 + minSide
+            }
+        }
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).intersection(bounds)
+    }
+
+    static func buildRecordingMaskRegions(
+        from annotations: [AnnotationItem],
+        selectionRect: CGRect,
+        solidMosaicMode: Bool
+    ) -> [RecordingMaskRegion] {
+        let rect = selectionRect.standardized
+        guard rect.width >= 16, rect.height >= 16 else { return [] }
+        var maskRegions: [RecordingMaskRegion] = []
+        for item in annotations {
+            switch item {
+            case .mosaic(_, let bw, let bs):
+                let expanded = item.boundingRect().insetBy(dx: -bw * 0.5, dy: -bw * 0.5)
+                let clipped = expanded.intersection(rect)
+                guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { continue }
+                let norm = CGRect(
+                    x: (clipped.minX - rect.minX) / rect.width,
+                    y: (clipped.minY - rect.minY) / rect.height,
+                    width: clipped.width / rect.width,
+                    height: clipped.height / rect.height
+                )
+                maskRegions.append(RecordingMaskRegion(rectNormalized: norm, isSolid: solidMosaicMode, blockSize: bs))
+            case .solidMask(_, let bw, let color):
+                let expanded = item.boundingRect().insetBy(dx: -bw * 0.5, dy: -bw * 0.5)
+                let clipped = expanded.intersection(rect)
+                guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { continue }
+                let norm = CGRect(
+                    x: (clipped.minX - rect.minX) / rect.width,
+                    y: (clipped.minY - rect.minY) / rect.height,
+                    width: clipped.width / rect.width,
+                    height: clipped.height / rect.height
+                )
+                let srgb = color.usingColorSpace(.sRGB) ?? color.usingColorSpace(.deviceRGB)
+                let b = UInt8(max(0, min(255, Int(((srgb?.blueComponent ?? 0.12) * 255).rounded()))))
+                let g = UInt8(max(0, min(255, Int(((srgb?.greenComponent ?? 0.11) * 255).rounded()))))
+                let r = UInt8(max(0, min(255, Int(((srgb?.redComponent ?? 0.11) * 255).rounded()))))
+                maskRegions.append(RecordingMaskRegion(rectNormalized: norm, isSolid: true, solidBGRA: (b, g, r, 255)))
+            default:
+                break
+            }
+        }
+        return maskRegions
+    }
+
+    static func toolbarPlacement(selectionRect: CGRect, toolbarSize: NSSize, bounds: CGRect) -> (frame: NSRect, styleBarBelow: Bool) {
+        let rect = selectionRect.standardized
+        var tx = rect.maxX - toolbarSize.width
+        tx = max(10, min(tx, bounds.width - toolbarSize.width - 10))
+
+        let margin: CGFloat = 10
+        let tyBelow = rect.minY - toolbarSize.height - margin
+        let styleBelow: Bool
+        let ty: CGFloat
+        if tyBelow >= 10 {
+            ty = tyBelow
+            styleBelow = true
+        } else if rect.maxY + toolbarSize.height + margin <= bounds.height - 10 {
+            ty = rect.maxY + margin
+            styleBelow = false
+        } else {
+            ty = max(10, rect.minY + margin)
+            styleBelow = true
+        }
+        return (NSRect(x: tx, y: ty, width: toolbarSize.width, height: toolbarSize.height), styleBelow)
+    }
+
+    static func ocrSidePanelFrame(beside rect: CGRect, bounds: CGRect) -> NSRect {
+        let panelW: CGFloat = min(380, max(300, bounds.width * 0.28))
+        let panelH: CGFloat = min(bounds.height - 80, max(280, rect.height))
+        let gap: CGFloat = 10
+
+        let px: CGFloat
+        if rect.maxX + gap + panelW <= bounds.width - 10 {
+            px = rect.maxX + gap
+        } else if rect.minX - gap - panelW >= 10 {
+            px = rect.minX - gap - panelW
+        } else {
+            px = max(12, bounds.width - panelW - 16)
+        }
+
+        var py = rect.maxY - panelH
+        py = max(16, min(py, bounds.height - panelH - 16))
+        return NSRect(x: px, y: py, width: panelW, height: panelH)
+    }
+}
+
+/// Mouse-transparent bottom host view holding the 4 GPU-composited CALayers:
+/// 1. `backgroundLayer` (frozen 4K capture set once)
+/// 2. `dimMaskLayer` (even-odd CAShapeLayer)
+/// 3. `selectionClipLayer` -> `committedAnnotationsLayer` (cached offscreen annotations/mosaics)
+/// 4. `selectionClipLayer` -> `watermarkLayer` (cached rasterized watermark texture)
+private final class CaptureLayerHostView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Lightweight transparent top overlay view (Layer 5) drawing ONLY active draft strokes,
+/// moving annotation, hover anchors, Live-Text highlights, selection chrome, badge, and magnifier.
+final class CaptureInteractiveOverlayView: NSView {
+    var drawHandler: ((CGContext) -> Void)?
+
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        drawHandler?(ctx)
+    }
+}
+
+private struct WatermarkRasterKey: Equatable {
+    let config: WatermarkConfig
+    let widthPx: Int
+    let heightPx: Int
+    let scaleFactor: CGFloat
 }
 
 final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate {
     let captured: CapturedScreen
     var onFinish: (() -> Void)?
+    var onOpenPreferences: (() -> Void)?
+
+    // 5-Layer GPU Compositing Stack (P0-2)
+    private let sceneHostView = CaptureLayerHostView()
+    let backgroundLayer = CALayer()
+    let dimMaskLayer = CAShapeLayer()
+    let selectionClipLayer = CALayer()
+    let committedAnnotationsLayer = CALayer()
+    let watermarkLayer = CALayer()
+    let interactiveOverlayView = CaptureInteractiveOverlayView()
+
+    private var committedAnnotationsRect: CGRect = .zero
+    private var movingAnnotationIndex: Int?
+    private var lastDimHoleRect: CGRect?
+    private var watermarkRasterKey: WatermarkRasterKey?
+    private let watermarkRasterPadding: CGFloat = 6.0
 
     private var hoveredWindowRect: CGRect?
     private var selectionRect: CGRect?
     private var currentMousePoint: CGPoint = .zero
     private var dragMode: DragMode = .none
 
+    private enum UndoCommand {
+        case add(AnnotationItem)
+        case move(index: Int, from: AnnotationItem, to: AnnotationItem)
+    }
+
     private var activeTool: AnnotationTool = .none
     private var style: AnnotationStyle = .default
     private var annotations: [AnnotationItem] = []
     private var annotationBoundsCache: [CGRect] = []
-    private var redoStack: [AnnotationItem] = []
+    private var undoStack: [UndoCommand] = []
+    private var redoStack: [UndoCommand] = []
     private var draftAnnotation: AnnotationItem?
     private var hoveredAnnotationIndex: Int?
     private var isAnnotationDragEnabled: Bool { AppSettings.shared.isAnnotationDragEnabled }
+    private var isWatermarkEditMode: Bool = false
+    private var watermarkOverride = WatermarkSessionOverride()
     private var lastCursor: NSCursor?
+    private var isDismissed: Bool = false
 
     private let pixelSampler: FastPixelSampler
     private var pixelatedCache: [Int: CGImage] = [:]
+    private var mosaicCacheSolidMode: Bool = false
     private var activeTextView: NSTextView?
     private var activeTextOrigin: CGPoint?
 
@@ -101,10 +292,17 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private let weChatGreen = WeSnapTheme.green
     private let handleSize: CGFloat = 8
 
-    // Live-Text direct hover & drag-selection state
+    // Live-Text direct hover & drag-selection state + P0-3 full-capture OCR cache & debounce
+    private var fullScreenOCRLines: [OCRRecognizedLine] = []
+    private var fullScreenOCRCompleted = false
+    private var fullScreenOCRStarted = false
+    private var fullScreenOCRToken: OCRRequestToken?
+
     private var liveTextLines: [OCRRecognizedLine] = []
     private var liveTextCompleted = false
     private var liveTextRequestID = UUID()
+    private var liveTextDebounceWorkItem: DispatchWorkItem?
+    private var liveTextOCRToken: OCRRequestToken?
     private var liveTextSelectedText: String = ""
     private var liveTextHighlightRects: [CGRect] = []
     private var copyTextPillButton: NSButton?
@@ -116,6 +314,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private static let magnifierBorderCGColor = NSColor(calibratedWhite: 0.0, alpha: 0.16).cgColor
     private static let liveTextHighlightFillCGColor = NSColor(calibratedRed: 0.03, green: 0.76, blue: 0.38, alpha: 0.30).cgColor
     private static let liveTextHighlightStrokeCGColor = NSColor(calibratedRed: 0.03, green: 0.76, blue: 0.38, alpha: 0.55).cgColor
+    private static let bitmapInfo: UInt32 =
+        CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
     private static let dimensionBadgeAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
         .foregroundColor: WeSnapTheme.textPrimary
@@ -130,22 +330,94 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         ]
     }()
 
-    init(captured: CapturedScreen) {
+    init(captured: CapturedScreen, initialMouseLocation: CGPoint? = nil) {
         self.captured = captured
         self.pixelSampler = FastPixelSampler(image: captured.cgImage)
         super.init(frame: NSRect(origin: .zero, size: captured.screenFrame.size))
         self.wantsLayer = true
+        setupLayerStack()
+
         toolbar.delegate = self
         toolbar.setAnnotationDragEnabled(AppSettings.shared.isAnnotationDragEnabled)
         toolbar.isHidden = true
         addSubview(toolbar)
-        syncInitialMousePosition()
+        syncInitialMousePosition(globalMouseOverride: initialMouseLocation)
+    }
+
+    private func setupLayerStack() {
+        sceneHostView.frame = bounds
+        sceneHostView.autoresizingMask = [.width, .height]
+        sceneHostView.wantsLayer = true
+        addSubview(sceneHostView)
+
+        backgroundLayer.frame = bounds
+        backgroundLayer.contents = captured.cgImage
+        backgroundLayer.contentsGravity = .resize
+        backgroundLayer.contentsScale = captured.scaleFactor
+
+        dimMaskLayer.frame = bounds
+        dimMaskLayer.fillColor = Self.dimOverlayCGColor
+        dimMaskLayer.fillRule = .evenOdd
+
+        selectionClipLayer.masksToBounds = true
+        selectionClipLayer.isHidden = true
+
+        committedAnnotationsLayer.contentsScale = captured.scaleFactor
+        committedAnnotationsLayer.contentsGravity = .resize
+
+        watermarkLayer.contentsScale = captured.scaleFactor
+        watermarkLayer.contentsGravity = .resize
+        watermarkLayer.isHidden = true
+
+        selectionClipLayer.addSublayer(committedAnnotationsLayer)
+        selectionClipLayer.addSublayer(watermarkLayer)
+
+        sceneHostView.layer?.addSublayer(backgroundLayer)
+        sceneHostView.layer?.addSublayer(dimMaskLayer)
+        sceneHostView.layer?.addSublayer(selectionClipLayer)
+
+        interactiveOverlayView.frame = bounds
+        interactiveOverlayView.autoresizingMask = [.width, .height]
+        interactiveOverlayView.wantsLayer = true
+        interactiveOverlayView.layer?.isOpaque = false
+        interactiveOverlayView.drawHandler = { [weak self] ctx in
+            self?.drawInteractiveOverlay(in: ctx)
+        }
+        addSubview(interactiveOverlayView)
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backgroundLayer.frame = bounds
+        dimMaskLayer.frame = bounds
+        CATransaction.commit()
+        lastDimHoleRect = nil
+        syncSceneLayers(allowWatermarkRasterize: true)
+    }
+
+    /// Starts a single background full-screen Vision OCR pass when the overlay is presented
+    /// so subsequent selection moves/resizes reuse the cached lines in O(N) (<0.2 ms).
+    func startFullScreenBackgroundOCRIfNeeded() {
+        guard !fullScreenOCRStarted, !isDismissed else { return }
+        fullScreenOCRStarted = true
+        fullScreenOCRToken = OCREngine.shared.recognizeTextLayout(in: captured.cgImage, priority: .background) { [weak self] result in
+            guard let self = self, !self.isDismissed else { return }
+            if case .success(let lines) = result {
+                self.fullScreenOCRLines = lines
+                self.fullScreenOCRCompleted = true
+                if let rect = self.selectionRect?.standardized, !self.liveTextCompleted {
+                    self.applyFullScreenOCRCache(for: rect)
+                }
+            }
+        }
     }
 
     /// Syncs `currentMousePoint` and `hoveredWindowRect` to the real cursor position immediately on launch
     /// so the magnifier and hovered-window highlight never start at `(0, 0)` (bottom-left corner).
-    func syncInitialMousePosition() {
-        let globalMouse = NSEvent.mouseLocation
+    func syncInitialMousePosition(globalMouseOverride: CGPoint? = nil) {
+        let globalMouse = globalMouseOverride ?? NSEvent.mouseLocation
         let screenFrame = captured.screenFrame
         let localPt = CGPoint(
             x: max(0, min(screenFrame.width, globalMouse.x - screenFrame.origin.x)),
@@ -155,24 +427,42 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         if selectionRect == nil {
             hoveredWindowRect = captured.windowRects.first(where: { $0.contains(localPt) })
         }
-        needsDisplay = true
+        syncSceneLayers(allowWatermarkRasterize: true)
+        invalidateInteractiveOverlay()
     }
 
     func releaseHeavyResources() {
+        isDismissed = true
         toolbar.hideTooltip()
+        fullScreenOCRToken?.cancel()
+        fullScreenOCRToken = nil
+        fullScreenOCRLines.removeAll()
+        fullScreenOCRCompleted = false
         resetLiveTextLayout()
         activeTextView?.removeFromSuperview()
         activeTextView = nil
         activeTextOrigin = nil
+        ocrSidePanel?.cancelActiveOCR()
         ocrSidePanel?.removeFromSuperview()
         ocrSidePanel = nil
         pixelatedCache.removeAll()
         annotations.removeAll()
         annotationBoundsCache.removeAll()
+        undoStack.removeAll()
         redoStack.removeAll()
         draftAnnotation = nil
         hoveredAnnotationIndex = nil
+        movingAnnotationIndex = nil
+        selectionRect = nil
+        dragMode = .none
         lastCursor = nil
+        watermarkRasterKey = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backgroundLayer.contents = nil
+        committedAnnotationsLayer.contents = nil
+        watermarkLayer.contents = nil
+        CATransaction.commit()
     }
 
     private func setCursorIfNeeded(_ cursor: NSCursor) {
@@ -183,14 +473,24 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func ensureMosaicCache(for blockSize: CGFloat) {
         let key = Int(blockSize.rounded())
-        guard pixelatedCache[key] == nil else { return }
+        let useSolid = AppSettings.shared.solidMosaicMode
+        if pixelatedCache[key] != nil && mosaicCacheSolidMode == useSolid { return }
+        if mosaicCacheSolidMode != useSolid {
+            pixelatedCache.removeAll()
+            mosaicCacheSolidMode = useSolid
+        }
         if let pix = AnnotationRenderer.makePixelatedImage(
             from: captured.cgImage,
             blockSize: blockSize,
-            scaleFactor: captured.scaleFactor
+            scaleFactor: captured.scaleFactor,
+            solidRedaction: useSolid
         ) {
             pixelatedCache[key] = pix
         }
+    }
+
+    private var shouldShowWatermarkInOverlay: Bool {
+        AppSettings.shared.watermarkConfig.enabledForScreenshot || watermarkOverride.forceEnabledForSession
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -208,30 +508,190 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         ))
     }
 
-    // MARK: - Drawing
+    // MARK: - 5-Layer GPU Scene Synchronization & Incremental Redraw (P0-2)
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    private func invalidateInteractiveOverlay() {
+        interactiveOverlayView.needsDisplay = true
+    }
 
-        // 1. Draw full-screen frozen screenshot
-        ctx.draw(captured.cgImage, in: bounds)
+    private func syncSceneLayers(allowWatermarkRasterize: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
 
-        // 2. Dim outside selection (or hovered window)
-        let activeRect = selectionRect ?? hoveredWindowRect
-        ctx.saveGState()
-        ctx.setFillColor(Self.dimOverlayCGColor)
-        if let rect = activeRect?.standardized, rect.width > 1, rect.height > 1 {
+        // Layer 2: Dimming overlay (even-odd hole for selectionRect or hoveredWindowRect)
+        let activeRect = (selectionRect ?? hoveredWindowRect)?.standardized
+        let normalizedHole: CGRect? = (activeRect != nil && activeRect!.width > 1 && activeRect!.height > 1) ? activeRect : nil
+        if normalizedHole != lastDimHoleRect || dimMaskLayer.path == nil {
+            lastDimHoleRect = normalizedHole
             let path = CGMutablePath()
             path.addRect(bounds)
-            path.addRect(rect)
-            ctx.addPath(path)
-            ctx.fillPath(using: .evenOdd)
-        } else {
-            ctx.fill(bounds)
+            if let hole = normalizedHole {
+                path.addRect(hole)
+            }
+            dimMaskLayer.path = path
         }
-        ctx.restoreGState()
 
-        // 3. Draw Live-Text highlights & annotations clipped inside selection
+        // Layer 3 & 4 container: Clipped strictly inside selectionRect
+        if let rect = selectionRect?.standardized, rect.width > 1, rect.height > 1 {
+            selectionClipLayer.isHidden = false
+            selectionClipLayer.frame = rect
+            if !committedAnnotationsRect.isEmpty {
+                committedAnnotationsLayer.frame = CGRect(
+                    x: committedAnnotationsRect.minX - rect.minX,
+                    y: committedAnnotationsRect.minY - rect.minY,
+                    width: committedAnnotationsRect.width,
+                    height: committedAnnotationsRect.height
+                )
+            }
+            syncWatermarkLayerLocked(in: rect, allowRasterize: allowWatermarkRasterize)
+        } else {
+            selectionClipLayer.isHidden = true
+            watermarkLayer.isHidden = true
+        }
+
+        CATransaction.commit()
+    }
+
+    private func syncWatermarkLayer(allowRasterize: Bool) {
+        guard let rect = selectionRect?.standardized, rect.width > 1, rect.height > 1 else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            watermarkLayer.isHidden = true
+            CATransaction.commit()
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        syncWatermarkLayerLocked(in: rect, allowRasterize: allowRasterize)
+        CATransaction.commit()
+    }
+
+    private func syncWatermarkLayerLocked(in rect: CGRect, allowRasterize: Bool) {
+        guard shouldShowWatermarkInOverlay else {
+            watermarkLayer.isHidden = true
+            return
+        }
+        let wmCfg = AppSettings.shared.watermarkConfig
+        let wmRect = WatermarkRenderer.resolvedRect(for: wmCfg, override: watermarkOverride, in: rect)
+        guard wmRect.width >= 1, wmRect.height >= 1 else {
+            watermarkLayer.isHidden = true
+            return
+        }
+
+        let pad = watermarkRasterPadding
+        let targetW = wmRect.width + pad * 2
+        let targetH = wmRect.height + pad * 2
+        let scale = captured.scaleFactor
+        let key = WatermarkRasterKey(
+            config: wmCfg,
+            widthPx: max(1, Int((targetW * scale).rounded())),
+            heightPx: max(1, Int((targetH * scale).rounded())),
+            scaleFactor: scale
+        )
+
+        if watermarkLayer.contents == nil || (allowRasterize && key != watermarkRasterKey) {
+            if let ctx = CGContext(
+                data: nil,
+                width: key.widthPx,
+                height: key.heightPx,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: WeSnapTheme.sRGBColorSpace,
+                bitmapInfo: Self.bitmapInfo
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.scaleBy(x: scale, y: scale)
+                ctx.translateBy(x: -wmRect.minX + pad, y: -wmRect.minY + pad)
+                WatermarkRenderer.draw(config: wmCfg, override: watermarkOverride, in: ctx, canvasRect: rect)
+                watermarkLayer.contents = ctx.makeImage()
+                watermarkRasterKey = key
+            }
+        }
+
+        watermarkLayer.isHidden = false
+        watermarkLayer.frame = CGRect(
+            x: wmRect.minX - rect.minX - pad,
+            y: wmRect.minY - rect.minY - pad,
+            width: targetW,
+            height: targetH
+        )
+    }
+
+    private func annotationPadding(for item: AnnotationItem) -> CGFloat {
+        switch item {
+        case .rectangle(_, _, let lw), .ellipse(_, _, let lw), .brush(_, _, let lw):
+            return lw + 8
+        case .arrow(_, _, _, let lw):
+            return max(20, lw * 5)
+        case .mosaic(_, let bw, _), .solidMask(_, let bw, _):
+            return bw + 8
+        case .text:
+            return 12
+        }
+    }
+
+    /// Re-rasterizes committed annotations (excluding any currently dragged item) into a tight offscreen CGImage.
+    /// Runs ONLY on annotation commit/undo/redo/move-finish — NEVER during 120Hz cursor movement or drafting.
+    private func rebuildCommittedAnnotationsLayer(excludingIndex: Int? = nil) {
+        var unionRect = CGRect.null
+        for (idx, item) in annotations.enumerated() {
+            if idx == excludingIndex { continue }
+            let pad = annotationPadding(for: item)
+            let b = (annotationBoundsCache.indices.contains(idx) ? annotationBoundsCache[idx] : item.boundingRect())
+                .insetBy(dx: -pad, dy: -pad)
+            unionRect = unionRect.isNull ? b : unionRect.union(b)
+        }
+
+        let clipped = unionRect.isNull ? .zero : unionRect.integral.intersection(bounds)
+        guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else {
+            committedAnnotationsRect = .zero
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            committedAnnotationsLayer.contents = nil
+            committedAnnotationsLayer.frame = .zero
+            CATransaction.commit()
+            return
+        }
+
+        let scale = captured.scaleFactor
+        let pxW = max(1, Int((clipped.width * scale).rounded()))
+        let pxH = max(1, Int((clipped.height * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: WeSnapTheme.sRGBColorSpace,
+            bitmapInfo: Self.bitmapInfo
+        ) else { return }
+
+        ctx.interpolationQuality = .high
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -clipped.minX, y: -clipped.minY)
+        for (idx, item) in annotations.enumerated() {
+            if idx == excludingIndex { continue }
+            AnnotationRenderer.draw(item: item, in: ctx, viewBounds: bounds, pixelatedCache: pixelatedCache)
+        }
+
+        committedAnnotationsRect = clipped
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        committedAnnotationsLayer.contents = ctx.makeImage()
+        if let rect = selectionRect?.standardized {
+            committedAnnotationsLayer.frame = CGRect(
+                x: clipped.minX - rect.minX,
+                y: clipped.minY - rect.minY,
+                width: clipped.width,
+                height: clipped.height
+            )
+        }
+        CATransaction.commit()
+    }
+
+    // MARK: - Layer 5: Lightweight Interactive Overlay Drawing
+
+    private func drawInteractiveOverlay(in ctx: CGContext) {
         if let rect = selectionRect?.standardized {
             ctx.saveGState()
             ctx.clip(to: rect)
@@ -248,8 +708,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                     ctx.strokePath()
                 }
             }
-            for item in annotations {
-                AnnotationRenderer.draw(item: item, in: ctx, viewBounds: bounds, pixelatedCache: pixelatedCache)
+            if let movingIdx = movingAnnotationIndex, annotations.indices.contains(movingIdx) {
+                AnnotationRenderer.draw(item: annotations[movingIdx], in: ctx, viewBounds: bounds, pixelatedCache: pixelatedCache)
             }
             if let draft = draftAnnotation {
                 AnnotationRenderer.draw(item: draft, in: ctx, viewBounds: bounds, pixelatedCache: pixelatedCache)
@@ -258,6 +718,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                annotations.indices.contains(hoverIdx),
                draftAnnotation == nil {
                 drawAnnotationHoverOverlay(for: annotations[hoverIdx], in: ctx)
+            }
+            if shouldShowWatermarkInOverlay && isWatermarkEditMode {
+                let wmCfg = AppSettings.shared.watermarkConfig
+                let wmRect = WatermarkRenderer.resolvedRect(for: wmCfg, override: watermarkOverride, in: rect)
+                WatermarkRenderer.drawInteractiveFrame(for: wmRect, allowResize: true, in: ctx)
             }
             ctx.restoreGState()
 
@@ -269,7 +734,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             drawDimensionBadge(for: hover)
         }
 
-        // 4. Magnifier & color picker before finalizing or while dragging selection
+        // Magnifier & color picker before finalizing or while dragging selection
         let showMagnifier: Bool
         switch dragMode {
         case .creatingSelection, .resizingSelection: showMagnifier = true
@@ -340,10 +805,60 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         return nil
     }
 
+    // Read-only state inspection & deterministic test drivers
+    var currentSelectionRect: CGRect? { selectionRect }
+    var currentAnnotations: [AnnotationItem] { annotations }
+    var currentAnnotationBoundsCache: [CGRect] { annotationBoundsCache }
+    var currentActiveTool: AnnotationTool { activeTool }
+    var isWatermarkEditActive: Bool { isWatermarkEditMode }
+    var canUndoAnnotations: Bool { !undoStack.isEmpty }
+    var canRedoAnnotations: Bool { !redoStack.isEmpty }
+    var isOCRSidePanelVisible: Bool { ocrSidePanel != nil }
+    var hasCommittedAnnotationsContent: Bool { committedAnnotationsLayer.contents != nil }
+    var hasBackgroundContent: Bool { backgroundLayer.contents != nil }
+    var hasWatermarkContent: Bool { watermarkLayer.contents != nil }
+
+    func setSelectionRectForTesting(_ rect: CGRect?) {
+        selectionRect = rect
+        positionAndShowToolbar()
+        syncSceneLayers(allowWatermarkRasterize: true)
+        invalidateInteractiveOverlay()
+    }
+
     func setAnnotationsForTesting(_ items: [AnnotationItem]) {
         annotations = items
         annotationBoundsCache = items.map { $0.boundingRect() }
         hoveredAnnotationIndex = nil
+        movingAnnotationIndex = nil
+        rebuildCommittedAnnotationsLayer()
+        invalidateInteractiveOverlay()
+    }
+
+    func commitAnnotationForTesting(_ item: AnnotationItem) {
+        annotations.append(item)
+        annotationBoundsCache.append(item.boundingRect())
+        undoStack.append(.add(item))
+        redoStack.removeAll()
+        toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+        rebuildCommittedAnnotationsLayer()
+        invalidateInteractiveOverlay()
+    }
+
+    func moveAnnotationForTesting(at index: Int, by dx: CGFloat, dy: CGFloat) {
+        guard annotations.indices.contains(index) else { return }
+        let original = annotations[index]
+        let moved = original.translated(by: dx, dy: dy)
+        annotations[index] = moved
+        if annotationBoundsCache.indices.contains(index) {
+            annotationBoundsCache[index] = moved.boundingRect()
+        }
+        if moved.boundingRect() != original.boundingRect() {
+            undoStack.append(.move(index: index, from: original, to: moved))
+            redoStack.removeAll()
+            toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+        }
+        rebuildCommittedAnnotationsLayer()
+        invalidateInteractiveOverlay()
     }
 
     private func drawDimensionBadge(for rect: CGRect) {
@@ -445,27 +960,42 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             || (copyTextPillButton?.frame.contains(pt) == true) {
             if hoveredAnnotationIndex != nil {
                 hoveredAnnotationIndex = nil
-                needsDisplay = true
+                invalidateInteractiveOverlay()
             }
             setCursorIfNeeded(.arrow)
             return
         }
 
         if selectionRect == nil {
-            hoveredWindowRect = captured.windowRects.first(where: { $0.contains(pt) })
+            let nextHover = captured.windowRects.first(where: { $0.contains(pt) })
+            if nextHover != hoveredWindowRect {
+                hoveredWindowRect = nextHover
+                syncSceneLayers(allowWatermarkRasterize: false)
+            }
             setCursorIfNeeded(.crosshair)
-            needsDisplay = true
+            invalidateInteractiveOverlay()
         } else if let rect = selectionRect {
             updateCursorForSelection(at: pt, in: rect)
         }
     }
 
     private func updateCursorForSelection(at pt: CGPoint, in rect: CGRect) {
+        if isWatermarkEditMode && shouldShowWatermarkInOverlay {
+            let wmRect = WatermarkRenderer.resolvedRect(for: AppSettings.shared.watermarkConfig, override: watermarkOverride, in: rect)
+            if let hit = WatermarkRenderer.hitTest(point: pt, watermarkRect: wmRect, allowResize: true) {
+                switch hit {
+                case .cornerHandle: setCursorIfNeeded(.crosshair)
+                case .body: setCursorIfNeeded(.openHand)
+                }
+                return
+            }
+        }
+
         let isOverResizeHandle = (activeTool == .none && hitHandle(at: pt, in: rect) != nil)
         let newHoveredIdx: Int? = (!isOverResizeHandle && rect.contains(pt)) ? hitTestAnnotation(at: pt) : nil
         if newHoveredIdx != hoveredAnnotationIndex {
             hoveredAnnotationIndex = newHoveredIdx
-            needsDisplay = true
+            invalidateInteractiveOverlay()
         }
 
         if isOverResizeHandle {
@@ -507,6 +1037,31 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
 
         if let rect = selectionRect {
+            // In watermark edit mode, dragging watermark body or corner handles takes priority
+            if isWatermarkEditMode && shouldShowWatermarkInOverlay {
+                let wmCfg = AppSettings.shared.watermarkConfig
+                let wmRect = WatermarkRenderer.resolvedRect(for: wmCfg, override: watermarkOverride, in: rect)
+                if let hit = WatermarkRenderer.hitTest(point: pt, watermarkRect: wmRect, allowResize: true) {
+                    clearLiveTextSelection()
+                    switch hit {
+                    case .body:
+                        let centerNorm = CGPoint(
+                            x: (wmRect.midX - rect.minX) / max(1, rect.width),
+                            y: (wmRect.midY - rect.minY) / max(1, rect.height)
+                        )
+                        dragMode = .movingWatermark(startPoint: pt, initialCenterNorm: centerNorm)
+                        setCursorIfNeeded(.closedHand)
+                    case .cornerHandle:
+                        let center = CGPoint(x: wmRect.midX, y: wmRect.midY)
+                        let dist = max(8, hypot(pt.x - center.x, pt.y - center.y))
+                        dragMode = .resizingWatermark(initialScale: watermarkOverride.scaleMultiplier, center: center, initialDist: dist)
+                        setCursorIfNeeded(.crosshair)
+                    }
+                    invalidateInteractiveOverlay()
+                    return
+                }
+            }
+
             if activeTool == .none, let handle = hitHandle(at: pt, in: rect) {
                 hoveredAnnotationIndex = nil
                 clearLiveTextSelection()
@@ -520,9 +1075,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             if rect.contains(pt), let hitIdx = hitTestAnnotation(at: pt) {
                 clearLiveTextSelection()
                 hoveredAnnotationIndex = hitIdx
+                movingAnnotationIndex = hitIdx
+                rebuildCommittedAnnotationsLayer(excludingIndex: hitIdx)
                 dragMode = .movingAnnotation(index: hitIdx, startPoint: pt, originalItem: annotations[hitIdx])
-                NSCursor.closedHand.set()
-                needsDisplay = true
+                setCursorIfNeeded(.closedHand)
+                invalidateInteractiveOverlay()
                 return
             }
 
@@ -535,6 +1092,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 } else {
                     dragMode = .drawingAnnotation(startPoint: pt)
                     startDraftAnnotation(at: pt)
+                    invalidateInteractiveOverlay()
                 }
                 return
             }
@@ -548,13 +1106,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                     liveTextSelectedText = line.text
                     liveTextHighlightRects = [viewRect(for: line.boundingBox, in: rect)]
                     showCopyTextPill(near: liveTextHighlightRects)
-                    needsDisplay = true
+                    invalidateInteractiveOverlay()
                     return
                 }
                 clearLiveTextSelection()
                 dragMode = .selectingText(anchorNorm: normPt)
-                NSCursor.iBeam.set()
-                needsDisplay = true
+                setCursorIfNeeded(.iBeam)
+                invalidateInteractiveOverlay()
                 return
             }
 
@@ -566,7 +1124,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
             if !liveTextHighlightRects.isEmpty {
                 clearLiveTextSelection()
-                needsDisplay = true
+                invalidateInteractiveOverlay()
             }
 
             if rect.contains(pt) {
@@ -598,7 +1156,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 selectionRect = r
                 hoveredWindowRect = nil
             }
-            needsDisplay = true
+            syncSceneLayers(allowWatermarkRasterize: false)
+            invalidateInteractiveOverlay()
 
         case .movingSelection(let startPoint, let orig):
             let dx = pt.x - startPoint.x
@@ -607,15 +1166,20 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             newRect.origin.x = max(0, min(bounds.width - newRect.width, newRect.origin.x))
             newRect.origin.y = max(0, min(bounds.height - newRect.height, newRect.origin.y))
             selectionRect = newRect
-            needsDisplay = true
+            syncSceneLayers(allowWatermarkRasterize: false)
+            invalidateInteractiveOverlay()
 
         case .resizingSelection(let handle, let orig):
-            selectionRect = resizedRect(from: orig, handle: handle, to: pt).intersection(bounds)
-            needsDisplay = true
+            let next = CaptureOverlayGeometry.resizedRect(from: orig, handle: handle, to: pt, bounds: bounds)
+            if !next.isNull && !next.isInfinite && next.width >= 1 && next.height >= 1 {
+                selectionRect = next
+            }
+            syncSceneLayers(allowWatermarkRasterize: false)
+            invalidateInteractiveOverlay()
 
         case .drawingAnnotation(let startPoint):
             updateDraftAnnotation(start: startPoint, current: pt)
-            needsDisplay = true
+            invalidateInteractiveOverlay()
 
         case .movingAnnotation(let index, let startPoint, let originalItem):
             guard annotations.indices.contains(index) else { break }
@@ -628,18 +1192,38 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             }
             hoveredAnnotationIndex = index
             setCursorIfNeeded(.closedHand)
-            needsDisplay = true
+            invalidateInteractiveOverlay()
+
+        case .movingWatermark(let startPoint, let initialCenterNorm):
+            guard let rect = selectionRect?.standardized, rect.width > 1, rect.height > 1 else { break }
+            let dxNorm = (pt.x - startPoint.x) / rect.width
+            let dyNorm = (pt.y - startPoint.y) / rect.height
+            watermarkOverride.customCenterNormalized = CGPoint(
+                x: max(0.02, min(0.98, initialCenterNorm.x + dxNorm)),
+                y: max(0.02, min(0.98, initialCenterNorm.y + dyNorm))
+            )
+            setCursorIfNeeded(.closedHand)
+            syncWatermarkLayer(allowRasterize: false)
+            invalidateInteractiveOverlay()
+
+        case .resizingWatermark(let initialScale, let center, let initialDist):
+            let currDist = max(6, hypot(pt.x - center.x, pt.y - center.y))
+            watermarkOverride.scaleMultiplier = initialScale * (currDist / max(8, initialDist))
+            watermarkOverride.clampScale()
+            setCursorIfNeeded(.crosshair)
+            syncWatermarkLayer(allowRasterize: false)
+            invalidateInteractiveOverlay()
 
         case .selectingText(let anchorNorm):
             guard let rect = selectionRect?.standardized else { break }
             let currNorm = normalizedPoint(for: pt, in: rect)
             let sel = OCRTextSelectionHelper.selection(in: liveTextLines, from: anchorNorm, to: currNorm)
             let newRects = sel.rects.map { viewRect(for: $0, in: rect) }
-            NSCursor.iBeam.set()
+            setCursorIfNeeded(.iBeam)
             if sel.text != liveTextSelectedText || newRects != liveTextHighlightRects {
                 liveTextSelectedText = sel.text
                 liveTextHighlightRects = newRects
-                needsDisplay = true
+                invalidateInteractiveOverlay()
             }
 
         case .none:
@@ -662,31 +1246,53 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 positionAndShowToolbar()
                 triggerBackgroundLiveTextOCR()
             }
-            needsDisplay = true
+            syncSceneLayers(allowWatermarkRasterize: true)
+            invalidateInteractiveOverlay()
 
         case .movingSelection, .resizingSelection:
             dragMode = .none
             positionAndShowToolbar()
             triggerBackgroundLiveTextOCR()
-            needsDisplay = true
+            syncSceneLayers(allowWatermarkRasterize: true)
+            invalidateInteractiveOverlay()
 
         case .drawingAnnotation:
             if let draft = draftAnnotation {
                 annotations.append(draft)
                 annotationBoundsCache.append(draft.boundingRect())
+                undoStack.append(.add(draft))
                 redoStack.removeAll()
                 draftAnnotation = nil
-                toolbar.setUndoRedoEnabled(canUndo: !annotations.isEmpty, canRedo: !redoStack.isEmpty)
+                toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+                rebuildCommittedAnnotationsLayer()
             }
             dragMode = .none
-            needsDisplay = true
+            invalidateInteractiveOverlay()
 
-        case .movingAnnotation:
+        case .movingAnnotation(let index, _, let originalItem):
+            if annotations.indices.contains(index) {
+                let finalItem = annotations[index]
+                if finalItem.boundingRect() != originalItem.boundingRect() {
+                    undoStack.append(.move(index: index, from: originalItem, to: finalItem))
+                    redoStack.removeAll()
+                    toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+                }
+            }
+            movingAnnotationIndex = nil
+            rebuildCommittedAnnotationsLayer()
             dragMode = .none
             if let rect = selectionRect {
                 updateCursorForSelection(at: currentMousePoint, in: rect)
             }
-            needsDisplay = true
+            invalidateInteractiveOverlay()
+
+        case .movingWatermark, .resizingWatermark:
+            dragMode = .none
+            syncWatermarkLayer(allowRasterize: true)
+            if let rect = selectionRect {
+                updateCursorForSelection(at: currentMousePoint, in: rect)
+            }
+            invalidateInteractiveOverlay()
 
         case .selectingText:
             dragMode = .none
@@ -695,7 +1301,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             } else {
                 clearLiveTextSelection()
             }
-            needsDisplay = true
+            invalidateInteractiveOverlay()
 
         case .none:
             break
@@ -729,6 +1335,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             ensureMosaicCache(for: style.mosaicBlockSize)
             let brushW = style.mosaicBlockSize * 1.4
             draftAnnotation = .mosaic(points: [pt], brushWidth: brushW, blockSize: style.mosaicBlockSize)
+        case .solidMask:
+            let brushW = style.mosaicBlockSize * 1.4
+            draftAnnotation = .solidMask(points: [pt], brushWidth: brushW, color: style.color)
         default:
             break
         }
@@ -756,6 +1365,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 pts.append(current)
                 draftAnnotation = .mosaic(points: pts, brushWidth: bw, blockSize: bs)
             }
+        case .solidMask:
+            if case .solidMask(var pts, let bw, let c) = draftAnnotation {
+                if let last = pts.last, hypot(current.x - last.x, current.y - last.y) < 2.0 { return }
+                pts.append(current)
+                draftAnnotation = .solidMask(points: pts, brushWidth: bw, color: c)
+            }
         default:
             break
         }
@@ -763,16 +1378,17 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func beginTextEditor(at pt: CGPoint) {
         commitActiveTextEditor()
-        let tv = NSTextView(frame: NSRect(x: pt.x, y: pt.y - style.fontSize - 8, width: 220, height: style.fontSize + 14))
+        let minW: CGFloat = 140
+        let initH = style.fontSize + 14
+        let clampedX = max(8, min(pt.x, max(8, bounds.width - minW - 12)))
+        let initW = min(220, max(minW, bounds.width - clampedX - 12))
+        let clampedY = max(8, min(pt.y - style.fontSize - 8, max(8, bounds.height - initH - 8)))
+        let tv = NSTextView(frame: NSRect(x: clampedX, y: clampedY, width: initW, height: initH))
         tv.font = NSFont.systemFont(ofSize: style.fontSize, weight: .semibold)
         tv.textColor = style.color
         tv.insertionPointColor = style.color
         tv.drawsBackground = true
-        let rgb = style.color.usingColorSpace(.sRGB)
-        let isVeryLightText = (rgb?.brightnessComponent ?? 0) > 0.85 && (rgb?.saturationComponent ?? 1) < 0.2
-        tv.backgroundColor = isVeryLightText
-            ? NSColor(calibratedWhite: 0.12, alpha: 0.55)
-            : NSColor(calibratedWhite: 0.99, alpha: 0.90)
+        applyTextEditorContrastBackground(to: tv, textColor: style.color)
         tv.wantsLayer = true
         tv.layer?.borderColor = weChatGreen.cgColor
         tv.layer?.borderWidth = 1.2
@@ -787,16 +1403,29 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         activeTextOrigin = pt
     }
 
-    func textDidChange(_ notification: Notification) {
+    private func applyTextEditorContrastBackground(to tv: NSTextView, textColor: NSColor) {
+        let rgb = textColor.usingColorSpace(.sRGB)
+        let isVeryLightText = (rgb?.brightnessComponent ?? 0) > 0.85 && (rgb?.saturationComponent ?? 1) < 0.2
+        tv.backgroundColor = isVeryLightText
+            ? NSColor(calibratedWhite: 0.12, alpha: 0.55)
+            : NSColor(calibratedWhite: 0.99, alpha: 0.90)
+    }
+
+    private func resizeActiveTextViewToFit() {
         guard let tv = activeTextView, let layoutManager = tv.layoutManager, let container = tv.textContainer else { return }
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
-        let newW = min(max(220, used.width + 24), bounds.width - tv.frame.minX - 12)
+        let availW = max(120, bounds.width - tv.frame.minX - 12)
+        let newW = min(max(min(220, availW), used.width + 24), availW)
         let newH = max(style.fontSize + 14, used.height + 10)
         if abs(tv.frame.width - newW) > 1 || abs(tv.frame.height - newH) > 1 {
             let topY = tv.frame.maxY
             tv.frame = NSRect(x: tv.frame.minX, y: max(8, topY - newH), width: newW, height: newH)
         }
+    }
+
+    func textDidChange(_ notification: Notification) {
+        resizeActiveTextViewToFit()
     }
 
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -821,11 +1450,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                     annotationBoundsCache[index] = originalItem.boundingRect()
                 }
             }
+            movingAnnotationIndex = nil
+            rebuildCommittedAnnotationsLayer()
             dragMode = .none
             if let rect = selectionRect {
                 updateCursorForSelection(at: currentMousePoint, in: rect)
             }
-            needsDisplay = true
+            invalidateInteractiveOverlay()
             return
         }
         if activeTextView != nil {
@@ -834,7 +1465,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
         if !liveTextHighlightRects.isEmpty {
             clearLiveTextSelection()
-            needsDisplay = true
+            invalidateInteractiveOverlay()
             return
         }
         if ocrSidePanel != nil {
@@ -842,21 +1473,33 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             return
         }
         if selectionRect != nil {
+            dragMode = .none
+            draftAnnotation = nil
             selectionRect = nil
             resetLiveTextLayout()
             annotations.removeAll()
             annotationBoundsCache.removeAll()
+            undoStack.removeAll()
             redoStack.removeAll()
             hoveredAnnotationIndex = nil
+            movingAnnotationIndex = nil
             activeTool = .none
+            isWatermarkEditMode = false
+            if toolbar.activeTool != .none {
+                toolbar.selectTool(.none)
+            }
+            toolbar.setWatermarkEditEnabled(false)
+            toolbar.setUndoRedoEnabled(canUndo: false, canRedo: false)
             toolbar.isHidden = true
-            needsDisplay = true
+            rebuildCommittedAnnotationsLayer()
+            syncSceneLayers(allowWatermarkRasterize: false)
+            invalidateInteractiveOverlay()
         } else {
             toolbarDidTapCancel()
         }
     }
 
-    // MARK: - Live-Text Background OCR & Direct Image Selection
+    // MARK: - Live-Text Background OCR & Direct Image Selection (P0-3)
 
     private func normalizedPoint(for viewPt: CGPoint, in rect: CGRect) -> CGPoint {
         CGPoint(
@@ -888,27 +1531,68 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     private func resetLiveTextLayout() {
+        liveTextDebounceWorkItem?.cancel()
+        liveTextDebounceWorkItem = nil
+        liveTextOCRToken?.cancel()
+        liveTextOCRToken = nil
         liveTextRequestID = UUID()
         liveTextCompleted = false
         liveTextLines.removeAll()
         clearLiveTextSelection()
     }
 
+    private func applyFullScreenOCRCache(for rect: CGRect) {
+        liveTextDebounceWorkItem?.cancel()
+        liveTextDebounceWorkItem = nil
+        liveTextOCRToken?.cancel()
+        liveTextOCRToken = nil
+
+        let normCrop = CGRect(
+            x: rect.minX / max(1, bounds.width),
+            y: rect.minY / max(1, bounds.height),
+            width: rect.width / max(1, bounds.width),
+            height: rect.height / max(1, bounds.height)
+        )
+        liveTextLines = OCRTextSelectionHelper.filterLines(fullScreenOCRLines, toNormalizedCrop: normCrop)
+        liveTextCompleted = true
+        if rect.contains(currentMousePoint) {
+            updateCursorForSelection(at: currentMousePoint, in: rect)
+        }
+    }
+
     private func triggerBackgroundLiveTextOCR() {
         resetLiveTextLayout()
-        guard let rect = selectionRect?.standardized, rect.width >= 20, rect.height >= 16,
-              let cleanImage = renderedFinalImage(includeAnnotations: false) else { return }
+        guard let rect = selectionRect?.standardized, rect.width >= 20, rect.height >= 16 else { return }
+
+        // O(N) (<0.2 ms) spatial reuse when full-screen OCR cache is ready
+        if fullScreenOCRCompleted {
+            applyFullScreenOCRCache(for: rect)
+            return
+        }
+
+        // 150 ms debounce + cooperative cancellation if full-screen OCR is still running
         let reqID = liveTextRequestID
-        OCREngine.shared.recognizeTextLayout(in: cleanImage) { [weak self] result in
+        let workItem = DispatchWorkItem { [weak self] in
             guard let self = self, self.liveTextRequestID == reqID else { return }
-            if case .success(let lines) = result {
-                self.liveTextLines = lines
-                self.liveTextCompleted = true
-                if let r = self.selectionRect?.standardized, r.contains(self.currentMousePoint) {
-                    self.updateCursorForSelection(at: self.currentMousePoint, in: r)
+            guard let currentRect = self.selectionRect?.standardized, currentRect.width >= 20, currentRect.height >= 16 else { return }
+            if self.fullScreenOCRCompleted {
+                self.applyFullScreenOCRCache(for: currentRect)
+                return
+            }
+            guard let cleanImage = self.renderedFinalImage(includeAnnotations: false) else { return }
+            self.liveTextOCRToken = OCREngine.shared.recognizeTextLayout(in: cleanImage) { [weak self] result in
+                guard let self = self, self.liveTextRequestID == reqID else { return }
+                if case .success(let lines) = result {
+                    self.liveTextLines = lines
+                    self.liveTextCompleted = true
+                    if let r = self.selectionRect?.standardized, r.contains(self.currentMousePoint) {
+                        self.updateCursorForSelection(at: self.currentMousePoint, in: r)
+                    }
                 }
             }
         }
+        liveTextDebounceWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
     }
 
     private func showCopyTextPill(near rects: [CGRect]) {
@@ -957,7 +1641,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         clearLiveTextSelection()
-        needsDisplay = true
+        invalidateInteractiveOverlay()
         ToastHUD.show("已复制选中文字")
     }
 
@@ -974,10 +1658,20 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             let item = AnnotationItem.text(origin: origin, text: text, color: style.color, fontSize: style.fontSize)
             annotations.append(item)
             annotationBoundsCache.append(item.boundingRect())
+            undoStack.append(.add(item))
             redoStack.removeAll()
             toolbar.setUndoRedoEnabled(canUndo: true, canRedo: false)
-            needsDisplay = true
+            rebuildCommittedAnnotationsLayer()
+            invalidateInteractiveOverlay()
         }
+    }
+
+    private func discardActiveTextEditor() {
+        guard let tv = activeTextView else { return }
+        tv.removeFromSuperview()
+        activeTextView = nil
+        activeTextOrigin = nil
+        window?.makeFirstResponder(self)
     }
 
     // MARK: - Handle & Toolbar Geometry
@@ -1005,54 +1699,25 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         return nil
     }
 
-    private func resizedRect(from orig: CGRect, handle: ResizeHandle, to pt: CGPoint) -> CGRect {
-        var minX = orig.minX, maxX = orig.maxX, minY = orig.minY, maxY = orig.maxY
-        switch handle {
-        case .topLeft: minX = pt.x; maxY = pt.y
-        case .top: maxY = pt.y
-        case .topRight: maxX = pt.x; maxY = pt.y
-        case .right: maxX = pt.x
-        case .bottomRight: maxX = pt.x; minY = pt.y
-        case .bottom: minY = pt.y
-        case .bottomLeft: minX = pt.x; minY = pt.y
-        case .left: minX = pt.x
-        }
-        let x = min(minX, maxX), y = min(minY, maxY)
-        return CGRect(x: x, y: y, width: max(12, abs(maxX - minX)), height: max(12, abs(maxY - minY)))
-    }
-
     private func positionAndShowToolbar() {
         guard let rect = selectionRect?.standardized else {
             toolbar.isHidden = true
             return
         }
-        let size = toolbar.preferredSize
-        var tx = rect.maxX - size.width
-        tx = max(10, min(tx, bounds.width - size.width - 10))
-
-        let margin: CGFloat = 10
-        let tyBelow = rect.minY - size.height - margin
-        var styleBelow = true
-        var ty: CGFloat
-        if tyBelow >= 10 {
-            ty = tyBelow
-            styleBelow = true
-        } else if rect.maxY + size.height + margin <= bounds.height - 10 {
-            ty = rect.maxY + margin
-            styleBelow = false
-        } else {
-            ty = max(10, rect.minY + margin)
-            styleBelow = true
-        }
-
-        toolbar.frame = NSRect(x: tx, y: ty, width: size.width, height: size.height)
-        toolbar.layoutBars(styleBarBelow: styleBelow)
+        let placement = CaptureOverlayGeometry.toolbarPlacement(
+            selectionRect: rect,
+            toolbarSize: toolbar.preferredSize,
+            bounds: bounds
+        )
+        toolbar.frame = placement.frame
+        toolbar.layoutBars(styleBarBelow: placement.styleBarBelow)
         toolbar.isHidden = false
     }
 
     private func renderedFinalImage(includeAnnotations: Bool = true) -> CGImage? {
         commitActiveTextEditor()
         guard let rect = selectionRect?.standardized else { return nil }
+        let wmActive = includeAnnotations && shouldShowWatermarkInOverlay
         return AnnotationRenderer.renderCroppedImage(
             baseImage: captured.cgImage,
             viewSize: bounds.size,
@@ -1060,7 +1725,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             selectionRect: rect,
             annotations: annotations,
             pixelatedCache: pixelatedCache,
-            includeAnnotations: includeAnnotations
+            includeAnnotations: includeAnnotations,
+            watermarkConfig: wmActive ? AppSettings.shared.watermarkConfig : nil,
+            watermarkOverride: wmActive ? watermarkOverride : nil
         )
     }
 
@@ -1070,13 +1737,17 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         commitActiveTextEditor()
         if tool != .none {
             clearLiveTextSelection()
+            if isWatermarkEditMode {
+                isWatermarkEditMode = false
+                toolbar.setWatermarkEditEnabled(false)
+            }
         }
         activeTool = tool
         if tool == .mosaic {
             ensureMosaicCache(for: style.mosaicBlockSize)
         }
         positionAndShowToolbar()
-        needsDisplay = true
+        invalidateInteractiveOverlay()
     }
 
     func toolbarDidUpdateStyle(_ style: AnnotationStyle) {
@@ -1088,6 +1759,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             tv.font = NSFont.systemFont(ofSize: style.fontSize, weight: .semibold)
             tv.textColor = style.color
             tv.insertionPointColor = style.color
+            applyTextEditorContrastBackground(to: tv, textColor: style.color)
+            resizeActiveTextViewToFit()
         }
     }
 
@@ -1097,36 +1770,114 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         if !enabled {
             hoveredAnnotationIndex = nil
             if case .movingAnnotation = dragMode {
+                movingAnnotationIndex = nil
+                rebuildCommittedAnnotationsLayer()
                 dragMode = .none
             }
         }
         if let rect = selectionRect {
             updateCursorForSelection(at: currentMousePoint, in: rect)
         }
-        needsDisplay = true
+        invalidateInteractiveOverlay()
         ToastHUD.show(enabled ? "已开启拖动标注" : "已关闭拖动标注", duration: 1.1)
+    }
+
+    func toolbarDidToggleWatermarkEdit(_ enabled: Bool) {
+        isWatermarkEditMode = enabled
+        toolbar.setWatermarkEditEnabled(enabled)
+        if enabled {
+            watermarkOverride.forceEnabledForSession = true
+            if activeTool != .none {
+                toolbar.selectTool(.none)
+            }
+            ToastHUD.show("拖拽水印调整位置，拖拽四角缩放（仅本次生效，不影响默认）", duration: 2.0)
+        }
+        syncWatermarkLayer(allowRasterize: true)
+        if let rect = selectionRect {
+            updateCursorForSelection(at: currentMousePoint, in: rect)
+        }
+        invalidateInteractiveOverlay()
+    }
+
+    func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
+        commitActiveTextEditor()
+        guard let rect = selectionRect?.standardized, rect.width >= 16, rect.height >= 16 else { return }
+
+        let maskRegions = CaptureOverlayGeometry.buildRecordingMaskRegions(
+            from: annotations,
+            selectionRect: rect,
+            solidMosaicMode: AppSettings.shared.solidMosaicMode
+        )
+
+        let options = RecordingOptions(
+            format: format,
+            captureSystemAudio: captureAudio,
+            maskRegions: maskRegions,
+            watermarkConfig: AppSettings.shared.watermarkConfig,
+            watermarkOverride: watermarkOverride
+        )
+        let displayID = captured.displayID
+        let screenFrame = captured.screenFrame
+        let scaleFactor = captured.scaleFactor
+        onFinish?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            ScreenRecordingController.start(
+                displayID: displayID,
+                screenFrame: screenFrame,
+                selectionRectLocal: rect,
+                scaleFactor: scaleFactor,
+                options: options
+            )
+        }
     }
 
     func toolbarDidTapUndo() {
         commitActiveTextEditor()
-        guard let last = annotations.popLast() else { return }
-        if !annotationBoundsCache.isEmpty { annotationBoundsCache.removeLast() }
-        redoStack.append(last)
+        guard let cmd = undoStack.popLast() else { return }
+        switch cmd {
+        case .add:
+            guard !annotations.isEmpty else { return }
+            annotations.removeLast()
+            if !annotationBoundsCache.isEmpty { annotationBoundsCache.removeLast() }
+        case .move(let index, let from, _):
+            if annotations.indices.contains(index) {
+                annotations[index] = from
+                if annotationBoundsCache.indices.contains(index) {
+                    annotationBoundsCache[index] = from.boundingRect()
+                }
+            }
+        }
+        redoStack.append(cmd)
         hoveredAnnotationIndex = nil
-        toolbar.setUndoRedoEnabled(canUndo: !annotations.isEmpty, canRedo: !redoStack.isEmpty)
-        needsDisplay = true
+        toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+        rebuildCommittedAnnotationsLayer()
+        invalidateInteractiveOverlay()
     }
 
     func toolbarDidTapRedo() {
-        guard let item = redoStack.popLast() else { return }
-        annotations.append(item)
-        annotationBoundsCache.append(item.boundingRect())
+        commitActiveTextEditor()
+        guard let cmd = redoStack.popLast() else { return }
+        switch cmd {
+        case .add(let item):
+            annotations.append(item)
+            annotationBoundsCache.append(item.boundingRect())
+        case .move(let index, _, let to):
+            if annotations.indices.contains(index) {
+                annotations[index] = to
+                if annotationBoundsCache.indices.contains(index) {
+                    annotationBoundsCache[index] = to.boundingRect()
+                }
+            }
+        }
+        undoStack.append(cmd)
         hoveredAnnotationIndex = nil
-        toolbar.setUndoRedoEnabled(canUndo: !annotations.isEmpty, canRedo: !redoStack.isEmpty)
-        needsDisplay = true
+        toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+        rebuildCommittedAnnotationsLayer()
+        invalidateInteractiveOverlay()
     }
 
     func toolbarDidTapOCR() {
+        commitActiveTextEditor()
         guard let rect = selectionRect?.standardized else { return }
         if liveTextCompleted {
             showOCRSidePanel(beside: rect, precomputedLines: liveTextLines, fallbackImage: nil)
@@ -1139,24 +1890,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private func showOCRSidePanel(beside rect: CGRect, precomputedLines: [OCRRecognizedLine]?, fallbackImage: CGImage?) {
         dismissOCRSidePanel()
 
-        let panelW: CGFloat = min(380, max(300, bounds.width * 0.28))
-        let panelH: CGFloat = min(bounds.height - 80, max(280, rect.height))
-        let gap: CGFloat = 10
-
-        let px: CGFloat
-        if rect.maxX + gap + panelW <= bounds.width - 10 {
-            px = rect.maxX + gap // Right side of selection (preferred)
-        } else if rect.minX - gap - panelW >= 10 {
-            px = rect.minX - gap - panelW // Flip to left if near right edge
-        } else {
-            px = max(12, bounds.width - panelW - 16) // Dock cleanly inside right edge
-        }
-
-        // Align top with selection top, clamped within screen bounds
-        var py = rect.maxY - panelH
-        py = max(16, min(py, bounds.height - panelH - 16))
-
-        let panel = OCRSidePanelView(frame: NSRect(x: px, y: py, width: panelW, height: panelH))
+        let frame = CaptureOverlayGeometry.ocrSidePanelFrame(beside: rect, bounds: bounds)
+        let panel = OCRSidePanelView(frame: frame)
         panel.onClose = { [weak self] in
             self?.dismissOCRSidePanel()
         }
@@ -1170,6 +1905,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     private func dismissOCRSidePanel() {
+        ocrSidePanel?.cancelActiveOCR()
         ocrSidePanel?.removeFromSuperview()
         ocrSidePanel = nil
         window?.makeFirstResponder(self)
@@ -1198,7 +1934,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func toolbarDidTapCancel() {
-        commitActiveTextEditor()
+        discardActiveTextEditor()
         onFinish?()
     }
 
@@ -1207,5 +1943,14 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         ImageExportHelper.copyToClipboard(finalImg, scaleFactor: captured.scaleFactor)
         onFinish?()
         ToastHUD.show("已复制到剪贴板")
+    }
+
+    func toolbarDidTapOpenSettings() {
+        commitActiveTextEditor()
+        let openSettings = onOpenPreferences
+        onFinish?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            openSettings?()
+        }
     }
 }

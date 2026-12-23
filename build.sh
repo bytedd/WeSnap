@@ -32,20 +32,36 @@ FRAMEWORKS=(
   -framework Vision
   -framework CoreML
   -framework ServiceManagement
+  -framework ImageIO
   -framework UniformTypeIdentifiers
+  -framework AVFoundation
+  -framework CoreImage
+  -framework CoreMedia
+  -framework CoreVideo
 )
+
+SWIFT_SOURCES=()
+while IFS= read -r src_file; do
+  SWIFT_SOURCES+=("${src_file}")
+done < <(find "${PROJECT_DIR}/Sources" -name '*.swift' | sort)
+
+if [[ ${#SWIFT_SOURCES[@]} -eq 0 ]]; then
+  echo "错误：未在 ${PROJECT_DIR}/Sources 下找到任何 Swift 源文件" >&2
+  exit 1
+fi
 
 compile_arch() {
   local target_arch="$1"
   local out_bin="$2"
-  echo "==> 编译 ${target_arch} 二进制..."
+  echo "==> 编译 ${target_arch} 二进制 (${#SWIFT_SOURCES[@]} 个源文件)..."
   swiftc \
     -swift-version 5 \
+    -strict-concurrency=complete \
     -O \
     -warnings-as-errors \
     -target "${target_arch}-apple-macosx${MIN_MACOS}" \
     "${FRAMEWORKS[@]}" \
-    "${PROJECT_DIR}/Sources/"*.swift \
+    "${SWIFT_SOURCES[@]}" \
     -o "${out_bin}"
 }
 

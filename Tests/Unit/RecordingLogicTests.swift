@@ -1,0 +1,211 @@
+import Cocoa
+import CoreMedia
+import CoreVideo
+
+enum RecordingLogicTests {
+    @MainActor
+    static func registerAll() {
+        let r = TestRunner.shared
+
+        r.register(.unit, "FastFrameHash: distinguishes changed frames & handles zero dimensions") {
+            let w = 160, h = 120
+            let bufA = [UInt8](repeating: 120, count: w * h * 4)
+            var bufB = bufA
+            for y in 20..<70 {
+                for x in 30..<100 {
+                    let off = (y * w + x) * 4
+                    bufB[off] = 240; bufB[off + 1] = 40; bufB[off + 2] = 60; bufB[off + 3] = 255
+                }
+            }
+            let hA = bufA.withUnsafeBufferPointer { FastFrameHash.bgraStrideHash64($0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) }
+            let hB = bufB.withUnsafeBufferPointer { FastFrameHash.bgraStrideHash64($0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) }
+            expectNotEqual(hA, hB, "Stride hash must distinguish visibly different frames")
+
+            let hZero = bufA.withUnsafeBufferPointer { FastFrameHash.bgraStrideHash64($0.baseAddress!, width: 0, height: h, bytesPerRow: 0) }
+            expectEqual(hZero, 0, "Zero width must safely return 0")
+        }
+
+        r.register(.unit, "RecordingFrameProcessor: memset_pattern4 BGRA exactness, Z-order & anti-Depix ROI isolation") {
+            let w = 137, h = 91 // intentionally odd dimensions
+            let bpr = w * 4 + 16 // non-trivial row padding
+            var buf = [UInt8](repeating: 0xAA, count: h * bpr)
+            let targetBGRA: (UInt8, UInt8, UInt8, UInt8) = (0x12, 0x34, 0x56, 0xFF)
+            let opts = RecordingOptions(
+                format: .mp4,
+                captureSystemAudio: false,
+                maskRegions: [RecordingMaskRegion(rectNormalized: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5), isSolid: true, solidBGRA: targetBGRA)],
+                watermarkConfig: .default,
+                watermarkOverride: nil
+            )
+            let proc = RecordingFrameProcessor(options: opts, scaleFactor: 1.0)
+            buf.withUnsafeMutableBufferPointer { proc.processInPlaceBGRA($0.baseAddress!, width: w, height: h, bytesPerRow: bpr) }
+
+            expect(buf[0] == 0xAA && buf[1] == 0xAA && buf[2] == 0xAA && buf[3] == 0xAA, "Pixels outside solid ROI must remain untouched")
+            let cx = w / 2, cy = h / 2
+            let off = cy * bpr + cx * 4
+            expect(
+                buf[off] == 0x12 && buf[off + 1] == 0x34 && buf[off + 2] == 0x56 && buf[off + 3] == 0xFF,
+                "memset_pattern4 solid mask must write exact BGRA bytes"
+            )
+
+            // Z-order: mosaic drawn first, solid blue drawn on top -> overlapping center must be exact solid blue.
+            let rw = 160, rh = 120
+            var zBuf1 = [UInt8](repeating: 200, count: rw * rh * 4)
+            var zBuf2 = zBuf1
+            let zRegions: [RecordingMaskRegion] = [
+                RecordingMaskRegion(rectNormalized: CGRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8), isSolid: false, blockSize: 16),
+                RecordingMaskRegion(rectNormalized: CGRect(x: 0.3, y: 0.3, width: 0.4, height: 0.4), isSolid: true, solidBGRA: (242, 150, 33, 255))
+            ]
+            let zOpts = RecordingOptions(format: .gif, captureSystemAudio: false, maskRegions: zRegions, watermarkConfig: .default, watermarkOverride: nil)
+            let p1 = RecordingFrameProcessor(options: zOpts, scaleFactor: 1.0)
+            let p2 = RecordingFrameProcessor(options: zOpts, scaleFactor: 1.0)
+            zBuf1.withUnsafeMutableBufferPointer { p1.processInPlaceBGRA($0.baseAddress!, width: rw, height: rh, bytesPerRow: rw * 4) }
+            zBuf2.withUnsafeMutableBufferPointer { p2.processInPlaceBGRA($0.baseAddress!, width: rw, height: rh, bytesPerRow: rw * 4) }
+
+            let zCenterOff = ((rh / 2) * rw + (rw / 2)) * 4
+            expect(
+                zBuf1[zCenterOff] == 242 && zBuf1[zCenterOff + 1] == 150 && zBuf1[zCenterOff + 2] == 33 && zBuf1[zCenterOff + 3] == 255,
+                "Top solid region must win over underlying pixel mosaic in overlapping center"
+            )
+            expectNotEqual(zBuf1, zBuf2, "Surrounding pixel mosaic must remain non-deterministic anti-Depix across passes")
+        }
+
+        r.register(.unit, "RecordingFrameProcessor: mosaic-before-watermark ordering & copyAndProcess(CVPixelBuffer)") {
+            let w = 240, h = 160
+            var wmCfg = WatermarkConfig.default
+            wmCfg.enabledForMP4OrGIFTest(format: .mp4)
+            wmCfg.kind = .text
+            wmCfg.text = "TOP"
+            wmCfg.textColorHex = "#FFFFFF"
+            wmCfg.strokeEnabled = true
+            wmCfg.strokeColorHex = "#000000"
+            wmCfg.opacity = 1.0
+            wmCfg.defaultPosition = .center
+
+            // Cover ENTIRE frame with solid pure green mask; watermark MUST still render cleanly on top of the mask!
+            let fullGreenMask = RecordingMaskRegion(
+                rectNormalized: CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0),
+                isSolid: true,
+                solidBGRA: (0, 220, 0, 255)
+            )
+            let opts = RecordingOptions(
+                format: .mp4,
+                captureSystemAudio: false,
+                maskRegions: [fullGreenMask],
+                watermarkConfig: wmCfg,
+                watermarkOverride: nil
+            )
+            let proc = RecordingFrameProcessor(options: opts, scaleFactor: 1.0)
+            proc.prepareWatermarkOverlay(pixelSize: CGSize(width: w, height: h))
+
+            let srcPB = try require(makeCVPixelBuffer(width: w, height: h, bytesPerRowAlignment: 64, fillBGRA: (255, 255, 255, 255)))
+            let dstPB = try require(makeCVPixelBuffer(width: w, height: h, bytesPerRowAlignment: 128, fillBGRA: (0, 0, 0, 255)))
+            expect(proc.copyAndProcess(from: srcPB, to: dstPB), "copyAndProcess with mismatched bytesPerRow alignments must succeed")
+
+            CVPixelBufferLockBaseAddress(dstPB, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(dstPB, .readOnly) }
+            let base = try require(CVPixelBufferGetBaseAddress(dstPB)?.assumingMemoryBound(to: UInt8.self))
+            let bpr = CVPixelBufferGetBytesPerRow(dstPB)
+
+            // Corner pixel (0,0) must be solid green mask (0, 220, 0, 255).
+            expect(base[0] == 0 && base[1] == 220 && base[2] == 0 && base[3] == 255, "Corner pixel must receive solid green mask")
+
+            // Center region must contain non-green watermark pixels (proving watermark blends AFTER mask).
+            var watermarkPixels = 0
+            for y in (h / 4)..<(3 * h / 4) {
+                let row = base + y * bpr
+                for x in (w / 4)..<(3 * w / 4) {
+                    let off = x * 4
+                    if row[off] != 0 || row[off + 1] != 220 || row[off + 2] != 0 {
+                        watermarkPixels += 1
+                    }
+                }
+            }
+            expect(watermarkPixels > 40, "Watermark must render ON TOP of full-frame solid mask (got \(watermarkPixels) blended pixels)")
+        }
+
+        r.register(.unit, "RecordingOptions & RecordingCaptureGeometry: format activation, SCK coords & even H.264 sizing") {
+            var cfg = WatermarkConfig.default
+            cfg.enabledForGIF = true
+            let gifOpts = RecordingOptions(format: .gif, captureSystemAudio: false, maskRegions: [], watermarkConfig: cfg, watermarkOverride: nil)
+            let mp4Opts = RecordingOptions(format: .mp4, captureSystemAudio: false, maskRegions: [], watermarkConfig: cfg, watermarkOverride: nil)
+            expect(gifOpts.watermarkActiveForFormat, "GIF format must activate when enabledForGIF == true")
+            expect(!mp4Opts.watermarkActiveForFormat, "MP4 format must remain off when only enabledForGIF == true")
+
+            let forcedOverride = WatermarkSessionOverride(forceEnabledForSession: true)
+            let forcedMP4 = RecordingOptions(format: .mp4, captureSystemAudio: false, maskRegions: [], watermarkConfig: cfg, watermarkOverride: forcedOverride)
+            expect(forcedMP4.watermarkActiveForFormat, "forceEnabledForSession must override format default")
+
+            // AppKit bottom-left (x=100, y=50, w=301, h=201) on 1440x900 display -> SCK top-left y = 900 - 251 = 649
+            let gifGeom = RecordingCaptureGeometry.compute(
+                displaySize: CGSize(width: 1440, height: 900),
+                screenFrameHeight: 900,
+                selectionRectLocal: CGRect(x: 100, y: 50, width: 301, height: 201),
+                format: .gif,
+                scaleFactor: 2.0
+            )
+            expectEqual(gifGeom.sourceRect, CGRect(x: 100, y: 649, width: 301, height: 201))
+            expectEqual(gifGeom.pixelWidth, 300, "GIF 1x odd width 301 must round down to even 300")
+            expectEqual(gifGeom.pixelHeight, 200, "GIF 1x odd height 201 must round down to even 200")
+
+            let mp4Geom = RecordingCaptureGeometry.compute(
+                displaySize: CGSize(width: 1440, height: 900),
+                screenFrameHeight: 900,
+                selectionRectLocal: CGRect(x: 100, y: 50, width: 301, height: 201),
+                format: .mp4,
+                scaleFactor: 2.0
+            )
+            expectEqual(mp4Geom.pixelWidth, 602, "MP4 Retina 2x width must preserve 2x even pixel dimensions")
+            expectEqual(mp4Geom.pixelHeight, 402)
+            expect(mp4Geom.pixelWidth % 2 == 0 && mp4Geom.pixelHeight % 2 == 0, "H.264 dimensions must always be even")
+
+            // Out-of-bounds tiny selection must clamp safely to >= 16x16 within display bounds.
+            let clampedGeom = RecordingCaptureGeometry.compute(
+                displaySize: CGSize(width: 1440, height: 900),
+                screenFrameHeight: 900,
+                selectionRectLocal: CGRect(x: 1435, y: -20, width: 5, height: 5),
+                format: .mp4,
+                scaleFactor: 1.0
+            )
+            expect(clampedGeom.pixelWidth >= 16 && clampedGeom.pixelHeight >= 16)
+            expect(clampedGeom.sourceRect.maxX <= 1440 && clampedGeom.sourceRect.maxY <= 900)
+        }
+
+        r.register(.unit, "MP4TimestampGate: monotonic PTS enforcement, VFR static skip & 1.0s heartbeat") {
+            var gate = MP4TimestampGate(heartbeatIntervalSeconds: 1.0)
+            let t0 = CMTime(seconds: 10.0, preferredTimescale: 600)
+            let t02 = CMTime(seconds: 10.2, preferredTimescale: 600)
+            let t11 = CMTime(seconds: 11.1, preferredTimescale: 600)
+            let tBack = CMTime(seconds: 9.5, preferredTimescale: 600)
+
+            expect(!gate.shouldAcceptVideo(pts: .invalid, isBitIdentical: { false }), "Invalid video PTS must be rejected")
+            expect(gate.shouldAcceptVideo(pts: t0, isBitIdentical: { true }), "First valid video frame must always be accepted")
+            gate.beginSession(at: t0)
+            gate.recordAppendedVideo(pts: t0)
+
+            expect(!gate.shouldAcceptVideo(pts: t0, isBitIdentical: { false }), "Duplicate video PTS must be rejected")
+            expect(!gate.shouldAcceptVideo(pts: tBack, isBitIdentical: { false }), "Regressing video PTS must be rejected")
+            expect(!gate.shouldAcceptVideo(pts: t02, isBitIdentical: { true }), "Bit-identical static frame within 1.0s must be skipped")
+            expect(gate.shouldAcceptVideo(pts: t02, isBitIdentical: { false }), "Changed frame within 1.0s must be accepted")
+            expect(gate.shouldAcceptVideo(pts: t11, isBitIdentical: { true }), "Bit-identical frame >= 1.0s must pass as VFR heartbeat")
+            gate.recordAppendedVideo(pts: t11)
+
+            // Audio PTS gating: must be >= sessionStartPTS and strictly increasing.
+            expect(!gate.shouldAcceptAudio(pts: tBack), "Audio PTS before sessionStartPTS must be dropped")
+            expect(gate.shouldAcceptAudio(pts: t0), "Audio PTS == sessionStartPTS must be accepted")
+            gate.recordAppendedAudio(pts: t0)
+            expect(!gate.shouldAcceptAudio(pts: t0), "Duplicate audio PTS must be dropped")
+            let tAudioEnd = CMTime(seconds: 11.5, preferredTimescale: 600)
+            expect(gate.shouldAcceptAudio(pts: tAudioEnd))
+            gate.recordAppendedAudio(pts: tAudioEnd)
+
+            expectEqual(CMTimeCompare(gate.finalEndPTS, tAudioEnd), 0, "finalEndPTS must be max(lastVideoPTS, lastAudioPTS)")
+        }
+    }
+}
+
+private extension WatermarkConfig {
+    mutating func enabledForMP4OrGIFTest(format: RecordingFormat) {
+        if format == .gif { enabledForGIF = true } else { enabledForVideo = true }
+    }
+}

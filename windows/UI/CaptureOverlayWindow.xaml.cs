@@ -1,0 +1,721 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using WeSnap.Models;
+using WeSnap.Services;
+using WpfPoint = System.Windows.Point;
+using WpfRect = System.Windows.Rect;
+
+namespace WeSnap.UI;
+
+public partial class CaptureOverlayWindow : Window
+{
+    private sealed record MaskMark(WpfRect Rect, bool IsSolid, System.Drawing.Color Color);
+
+    private readonly Bitmap _frozenBitmap;
+    private readonly int _physVirtualLeft;
+    private readonly int _physVirtualTop;
+    private readonly double _scaleX;
+    private readonly double _scaleY;
+    private readonly Action? _onOpenPreferences;
+
+    private WpfPoint _dragStart;
+    private WpfRect _selection = WpfRect.Empty;
+    private bool _isSelecting;
+    private bool _isDrawingMask;
+    private bool _isMovingWatermark;
+    private bool _isResizingWatermark;
+    private System.Drawing.PointF _wmInitialCenterNorm;
+    private float _wmInitialScale = 1.0f;
+    private WpfPoint _wmResizeCenter;
+    private double _wmInitialDist = 20.0;
+
+    private readonly List<MaskMark> _maskMarks = new();
+    private System.Drawing.Color _solidMaskColor = System.Drawing.Color.FromArgb(255, 245, 66, 54);
+    private readonly WatermarkSessionOverride _wmOverride = new();
+
+    public CaptureOverlayWindow(Action? onOpenPreferences = null)
+    {
+        _onOpenPreferences = onOpenPreferences;
+        InitializeComponent();
+
+        // Capture physical virtual desktop in true Win32 device pixels (PerMonitorV2 safe)
+        // while sizing the WPF overlay window in logical WPF DIPs and mapping explicitly between them.
+        var physBounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+        _physVirtualLeft = physBounds.Left;
+        _physVirtualTop = physBounds.Top;
+        int physW = Math.Max(1, physBounds.Width);
+        int physH = Math.Max(1, physBounds.Height);
+
+        Left = SystemParameters.VirtualScreenLeft;
+        Top = SystemParameters.VirtualScreenTop;
+        Width = Math.Max(1, SystemParameters.VirtualScreenWidth);
+        Height = Math.Max(1, SystemParameters.VirtualScreenHeight);
+
+        _scaleX = physW / Width;
+        _scaleY = physH / Height;
+
+        _frozenBitmap = new Bitmap(physW, physH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(_frozenBitmap))
+        {
+            g.CopyFromScreen(_physVirtualLeft, _physVirtualTop, 0, 0, new System.Drawing.Size(physW, physH), CopyPixelOperation.SourceCopy);
+        }
+
+        var hBmp = _frozenBitmap.GetHbitmap();
+        try
+        {
+            FrozenImage.Source = Imaging.CreateBitmapSourceFromHBitmap(
+                hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+        }
+        finally
+        {
+            DeleteObject(hBmp);
+        }
+        FrozenImage.Width = Width;
+        FrozenImage.Height = Height;
+        UpdateDimOverlay();
+    }
+
+    private WpfPoint ClampToCanvas(WpfPoint pt) => new(
+        Math.Clamp(pt.X, 0, Math.Max(0, Width)),
+        Math.Clamp(pt.Y, 0, Math.Max(0, Height)));
+
+    private System.Drawing.Rectangle ViewRectToBitmapRect(WpfRect viewRect)
+    {
+        int x = Math.Clamp((int)Math.Round(viewRect.X * _scaleX), 0, Math.Max(0, _frozenBitmap.Width - 1));
+        int y = Math.Clamp((int)Math.Round(viewRect.Y * _scaleY), 0, Math.Max(0, _frozenBitmap.Height - 1));
+        int maxW = Math.Max(1, _frozenBitmap.Width - x);
+        int maxH = Math.Max(1, _frozenBitmap.Height - y);
+        int w = Math.Clamp((int)Math.Round(viewRect.Width * _scaleX), 1, maxW);
+        int h = Math.Clamp((int)Math.Round(viewRect.Height * _scaleY), 1, maxH);
+        return new System.Drawing.Rectangle(x, y, w, h);
+    }
+
+    private System.Drawing.Rectangle ViewRectToPhysicalScreenRect(WpfRect viewRect)
+    {
+        var bmpRect = ViewRectToBitmapRect(viewRect);
+        return new System.Drawing.Rectangle(
+            _physVirtualLeft + bmpRect.X,
+            _physVirtualTop + bmpRect.Y,
+            Math.Max(16, bmpRect.Width),
+            Math.Max(16, bmpRect.Height));
+    }
+
+    private bool ShouldShowWatermark =>
+        AppSettings.Shared.Watermark.EnabledForScreenshot || _wmOverride.ForceEnabledForSession;
+
+    private void Window_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            Close();
+        }
+    }
+
+    private void Canvas_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        var pt = e.GetPosition(RootCanvas);
+        if (FloatingToolbar.Visibility == Visibility.Visible)
+        {
+            var tbRect = new WpfRect(Canvas.GetLeft(FloatingToolbar), Canvas.GetTop(FloatingToolbar),
+                FloatingToolbar.ActualWidth, FloatingToolbar.ActualHeight);
+            if (tbRect.Contains(pt)) return;
+        }
+
+        if (!_selection.IsEmpty && WatermarkEditToggle.IsChecked == true && ShouldShowWatermark)
+        {
+            var wmRect = CurrentWatermarkRectInView();
+            if (!wmRect.IsEmpty)
+            {
+                // Corner handle check for drag-resizing (supports Emoji / Image / Text)
+                var corners = new[]
+                {
+                    wmRect.TopLeft, wmRect.TopRight, wmRect.BottomRight, wmRect.BottomLeft
+                };
+                foreach (var c in corners)
+                {
+                    if ((pt - c).Length <= 10.0)
+                    {
+                        _isResizingWatermark = true;
+                        _wmInitialScale = _wmOverride.ScaleMultiplier;
+                        _wmResizeCenter = new WpfPoint(wmRect.X + wmRect.Width / 2, wmRect.Y + wmRect.Height / 2);
+                        _wmInitialDist = Math.Max(8.0, (pt - _wmResizeCenter).Length);
+                        RootCanvas.CaptureMouse();
+                        return;
+                    }
+                }
+                if (wmRect.Contains(pt))
+                {
+                    _isMovingWatermark = true;
+                    _dragStart = pt;
+                    _wmInitialCenterNorm = new System.Drawing.PointF(
+                        (float)((wmRect.X + wmRect.Width / 2 - _selection.X) / Math.Max(1, _selection.Width)),
+                        (float)((wmRect.Y + wmRect.Height / 2 - _selection.Y) / Math.Max(1, _selection.Height)));
+                    RootCanvas.CaptureMouse();
+                    return;
+                }
+            }
+        }
+
+        if (!_selection.IsEmpty && (MosaicToggle.IsChecked == true || SolidMaskToggle.IsChecked == true) && _selection.Contains(pt))
+        {
+            _isDrawingMask = true;
+            _dragStart = pt;
+            bool isSolid = SolidMaskToggle.IsChecked == true;
+            _maskMarks.Add(new MaskMark(new WpfRect(pt, new System.Windows.Size(2, 2)), isSolid, _solidMaskColor));
+            RootCanvas.CaptureMouse();
+            RedrawMarks();
+            return;
+        }
+
+        _isSelecting = true;
+        _dragStart = pt;
+        _selection = new WpfRect(pt, new System.Windows.Size(0, 0));
+        _maskMarks.Clear();
+        FloatingToolbar.Visibility = Visibility.Collapsed;
+        RootCanvas.CaptureMouse();
+    }
+
+    private void Canvas_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        var pt = e.GetPosition(RootCanvas);
+
+        if (_isMovingWatermark && !_selection.IsEmpty)
+        {
+            float dx = (float)((pt.X - _dragStart.X) / Math.Max(1, _selection.Width));
+            float dy = (float)((pt.Y - _dragStart.Y) / Math.Max(1, _selection.Height));
+            _wmOverride.CustomCenterNormalized = new System.Drawing.PointF(
+                Math.Clamp(_wmInitialCenterNorm.X + dx, 0.02f, 0.98f),
+                Math.Clamp(_wmInitialCenterNorm.Y + dy, 0.02f, 0.98f));
+            RedrawMarks();
+            return;
+        }
+
+        if (_isResizingWatermark)
+        {
+            double dist = Math.Max(6.0, (pt - _wmResizeCenter).Length);
+            _wmOverride.ScaleMultiplier = (float)(_wmInitialScale * (dist / _wmInitialDist));
+            _wmOverride.ClampScale();
+            RedrawMarks();
+            return;
+        }
+
+        if (_isDrawingMask && _maskMarks.Count > 0)
+        {
+            var clamped = ClampToCanvas(pt);
+            var r = new WpfRect(
+                Math.Min(_dragStart.X, clamped.X),
+                Math.Min(_dragStart.Y, clamped.Y),
+                Math.Abs(clamped.X - _dragStart.X),
+                Math.Abs(clamped.Y - _dragStart.Y));
+            r.Intersect(_selection);
+            if (!r.IsEmpty)
+            {
+                var prev = _maskMarks[^1];
+                _maskMarks[^1] = prev with { Rect = r };
+                RedrawMarks();
+            }
+            return;
+        }
+
+        if (_isSelecting)
+        {
+            var clamped = ClampToCanvas(pt);
+            _selection = new WpfRect(
+                Math.Min(_dragStart.X, clamped.X),
+                Math.Min(_dragStart.Y, clamped.Y),
+                Math.Abs(clamped.X - _dragStart.X),
+                Math.Abs(clamped.Y - _dragStart.Y));
+            UpdateSelectionChrome();
+        }
+    }
+
+    private void Canvas_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_isMovingWatermark || _isResizingWatermark || _isDrawingMask)
+        {
+            _isMovingWatermark = false;
+            _isResizingWatermark = false;
+            _isDrawingMask = false;
+            RootCanvas.ReleaseMouseCapture();
+            RedrawMarks();
+            return;
+        }
+
+        if (_isSelecting)
+        {
+            _isSelecting = false;
+            RootCanvas.ReleaseMouseCapture();
+            if (_selection.Width >= 10 && _selection.Height >= 10)
+            {
+                ShowToolbarBelowSelection();
+                RedrawMarks();
+            }
+            else
+            {
+                _selection = WpfRect.Empty;
+                UpdateSelectionChrome();
+            }
+        }
+    }
+
+    private void UpdateDimOverlay()
+    {
+        var full = new RectangleGeometry(new WpfRect(0, 0, Width, Height));
+        if (_selection.IsEmpty || _selection.Width < 2 || _selection.Height < 2)
+        {
+            DimOverlay.Data = full;
+        }
+        else
+        {
+            DimOverlay.Data = new CombinedGeometry(GeometryCombineMode.Exclude, full, new RectangleGeometry(_selection));
+        }
+    }
+
+    private void UpdateSelectionChrome()
+    {
+        UpdateDimOverlay();
+        if (_selection.IsEmpty || _selection.Width < 2 || _selection.Height < 2)
+        {
+            SelectionBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+        SelectionBorder.Visibility = Visibility.Visible;
+        Canvas.SetLeft(SelectionBorder, _selection.X);
+        Canvas.SetTop(SelectionBorder, _selection.Y);
+        SelectionBorder.Width = _selection.Width;
+        SelectionBorder.Height = _selection.Height;
+    }
+
+    private void ShowToolbarBelowSelection()
+    {
+        FloatingToolbar.Visibility = Visibility.Visible;
+        FloatingToolbar.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+        double tw = FloatingToolbar.DesiredSize.Width;
+        double th = FloatingToolbar.DesiredSize.Height;
+        double tx = Math.Clamp(_selection.Right - tw, 10, Math.Max(10, Width - tw - 10));
+        double ty = _selection.Bottom + 10;
+        if (ty + th > Height - 10) ty = Math.Max(10, _selection.Top - th - 10);
+        Canvas.SetLeft(FloatingToolbar, tx);
+        Canvas.SetTop(FloatingToolbar, ty);
+    }
+
+    private WpfRect CurrentWatermarkRectInView()
+    {
+        if (_selection.IsEmpty) return WpfRect.Empty;
+        using var g = Graphics.FromImage(_frozenBitmap);
+        var rf = WatermarkRenderer.ResolveRect(
+            AppSettings.Shared.Watermark,
+            _wmOverride,
+            new RectangleF((float)_selection.X, (float)_selection.Y, (float)_selection.Width, (float)_selection.Height),
+            g);
+        return new WpfRect(rf.X, rf.Y, rf.Width, rf.Height);
+    }
+
+    private void RedrawMarks()
+    {
+        OverlayMarksCanvas.Children.Clear();
+        if (_selection.IsEmpty) return;
+
+        foreach (var mark in _maskMarks)
+        {
+            var mr = mark.Rect;
+            if (mr.Width < 2 || mr.Height < 2) continue;
+
+            bool effectiveSolid = mark.IsSolid || AppSettings.Shared.SolidMosaicMode;
+            if (effectiveSolid)
+            {
+                var fillCol = mark.IsSolid ? mark.Color : System.Drawing.Color.FromArgb(255, 28, 28, 30);
+                var rect = new System.Windows.Shapes.Rectangle
+                {
+                    Width = mr.Width,
+                    Height = mr.Height,
+                    Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(fillCol.R, fillCol.G, fillCol.B))
+                };
+                Canvas.SetLeft(rect, mr.X);
+                Canvas.SetTop(rect, mr.Y);
+                OverlayMarksCanvas.Children.Add(rect);
+            }
+            else
+            {
+                // Render live pixel-mosaic preview using exact physical-pixel mapping (safe at right/bottom edges)
+                var srcRect = ViewRectToBitmapRect(mr);
+                if (srcRect.Width >= 2 && srcRect.Height >= 2)
+                {
+                    using var patch = _frozenBitmap.Clone(srcRect, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    MosaicProcessor.ApplyToRegions(patch, new[] { new System.Drawing.Rectangle(0, 0, patch.Width, patch.Height) }, blockSize: 16, solidRedaction: false);
+                    var hBmp = patch.GetHbitmap();
+                    try
+                    {
+                        var img = new System.Windows.Controls.Image
+                        {
+                            Width = mr.Width,
+                            Height = mr.Height,
+                            Stretch = Stretch.Fill,
+                            Source = Imaging.CreateBitmapSourceFromHBitmap(
+                                hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions())
+                        };
+                        Canvas.SetLeft(img, mr.X);
+                        Canvas.SetTop(img, mr.Y);
+                        OverlayMarksCanvas.Children.Add(img);
+                    }
+                    finally
+                    {
+                        DeleteObject(hBmp);
+                    }
+                }
+            }
+        }
+
+        if (ShouldShowWatermark)
+        {
+            var wmRect = CurrentWatermarkRectInView();
+            if (!wmRect.IsEmpty)
+            {
+                var wm = AppSettings.Shared.Watermark;
+                var label = wm.Kind == WatermarkKind.Emoji ? wm.Emoji
+                    : (wm.Kind == WatermarkKind.Image ? "[图片水印]" : wm.Text);
+                var tb = new TextBlock
+                {
+                    Text = label,
+                    Foreground = System.Windows.Media.Brushes.White,
+                    FontSize = Math.Clamp((wm.Kind == WatermarkKind.Emoji ? wm.EmojiSize : wm.FontSize) * _wmOverride.ScaleMultiplier, 12, 180),
+                    Opacity = Math.Clamp(wm.Opacity, 0.1, 1.0)
+                };
+                Canvas.SetLeft(tb, wmRect.X);
+                Canvas.SetTop(tb, wmRect.Y);
+                OverlayMarksCanvas.Children.Add(tb);
+
+                if (WatermarkEditToggle.IsChecked == true)
+                {
+                    var box = new System.Windows.Shapes.Rectangle
+                    {
+                        Width = wmRect.Width,
+                        Height = wmRect.Height,
+                        Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(7, 193, 96)),
+                        StrokeThickness = 1.5,
+                        StrokeDashArray = new DoubleCollection { 4, 3 }
+                    };
+                    Canvas.SetLeft(box, wmRect.X);
+                    Canvas.SetTop(box, wmRect.Y);
+                    OverlayMarksCanvas.Children.Add(box);
+
+                    foreach (var c in new[] { wmRect.TopLeft, wmRect.TopRight, wmRect.BottomRight, wmRect.BottomLeft })
+                    {
+                        var dot = new Ellipse
+                        {
+                            Width = 9,
+                            Height = 9,
+                            Fill = System.Windows.Media.Brushes.White,
+                            Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(7, 193, 96)),
+                            StrokeThickness = 1.5
+                        };
+                        Canvas.SetLeft(dot, c.X - 4.5);
+                        Canvas.SetTop(dot, c.Y - 4.5);
+                        OverlayMarksCanvas.Children.Add(dot);
+                    }
+                }
+            }
+        }
+    }
+
+    private Bitmap RenderFinalCroppedBitmap(bool includeMarks)
+    {
+        var crop = ViewRectToBitmapRect(_selection);
+        var result = _frozenBitmap.Clone(crop, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        if (includeMarks)
+        {
+            if (_maskMarks.Count > 0)
+            {
+                bool forceSolid = AppSettings.Shared.SolidMosaicMode;
+                var defaultSolidColor = System.Drawing.Color.FromArgb(255, 28, 28, 30);
+                var relRegions = _maskMarks.Select(m =>
+                {
+                    var bmpMark = ViewRectToBitmapRect(m.Rect);
+                    return new MosaicProcessor.MaskRegion(
+                        new System.Drawing.Rectangle(
+                            bmpMark.X - crop.X,
+                            bmpMark.Y - crop.Y,
+                            bmpMark.Width,
+                            bmpMark.Height),
+                        m.IsSolid || forceSolid,
+                        m.IsSolid ? m.Color : defaultSolidColor,
+                        BlockSize: 16);
+                });
+                MosaicProcessor.ApplyMaskRegions(result, relRegions);
+            }
+            if (ShouldShowWatermark)
+            {
+                using var g = Graphics.FromImage(result);
+                WatermarkRenderer.Draw(g, AppSettings.Shared.Watermark, _wmOverride, new RectangleF(0, 0, result.Width, result.Height));
+            }
+        }
+        return result;
+    }
+
+    private void MosaicToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (MosaicToggle.IsChecked == true)
+        {
+            SolidMaskToggle.IsChecked = false;
+            WatermarkEditToggle.IsChecked = false;
+        }
+        SolidMaskColorBar.Visibility = Visibility.Collapsed;
+        ShowToolbarBelowSelection();
+        RedrawMarks();
+    }
+
+    private void SolidMaskToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (SolidMaskToggle.IsChecked == true)
+        {
+            MosaicToggle.IsChecked = false;
+            WatermarkEditToggle.IsChecked = false;
+            SolidMaskColorBar.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SolidMaskColorBar.Visibility = Visibility.Collapsed;
+        }
+        ShowToolbarBelowSelection();
+        RedrawMarks();
+    }
+
+    private void SolidColorSwatch_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string hex) return;
+        try
+        {
+            _solidMaskColor = ColorTranslator.FromHtml(hex);
+            foreach (var child in SolidMaskColorBar.Children)
+            {
+                if (child is System.Windows.Controls.Button sw)
+                {
+                    bool selected = ReferenceEquals(sw, btn);
+                    sw.BorderBrush = selected
+                        ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(7, 193, 96))
+                        : new SolidColorBrush(System.Windows.Media.Color.FromArgb(51, 0, 0, 0));
+                    sw.BorderThickness = new Thickness(selected ? 2 : 1);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void WatermarkEditToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (WatermarkEditToggle.IsChecked == true)
+        {
+            MosaicToggle.IsChecked = false;
+            SolidMaskToggle.IsChecked = false;
+            SolidMaskColorBar.Visibility = Visibility.Collapsed;
+            _wmOverride.ForceEnabledForSession = true;
+            ShowToolbarBelowSelection();
+        }
+        RedrawMarks();
+    }
+
+    private async void RecordGif_Click(object sender, RoutedEventArgs e)
+    {
+        try { await StartRegionalRecordingAsync(RecordingFormat.Gif); }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"GIF 录制失败：{ex.Message}", "WeSnap 录制错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            Close();
+        }
+    }
+
+    private async void RecordMp4_Click(object sender, RoutedEventArgs e)
+    {
+        try { await StartRegionalRecordingAsync(RecordingFormat.Mp4); }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"MP4 录制失败：{ex.Message}", "WeSnap 录制错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            Close();
+        }
+    }
+
+    private async Task StartRegionalRecordingAsync(RecordingFormat format)
+    {
+        if (_selection.IsEmpty) return;
+
+        var screenRect = ViewRectToPhysicalScreenRect(_selection);
+        bool forceSolid = AppSettings.Shared.SolidMosaicMode;
+        var defaultSolidColor = System.Drawing.Color.FromArgb(255, 28, 28, 30);
+
+        var maskRegions = _maskMarks
+            .Where(m => m.Rect.Width >= 4 && m.Rect.Height >= 4)
+            .Select(m => new RecordingMaskRegion(
+                new RectangleF(
+                    (float)((m.Rect.X - _selection.X) / Math.Max(1.0, _selection.Width)),
+                    (float)((m.Rect.Y - _selection.Y) / Math.Max(1.0, _selection.Height)),
+                    (float)(m.Rect.Width / Math.Max(1.0, _selection.Width)),
+                    (float)(m.Rect.Height / Math.Max(1.0, _selection.Height))),
+                m.IsSolid || forceSolid,
+                m.IsSolid ? m.Color : defaultSolidColor,
+                BlockSize: 16))
+            .ToList();
+
+        var options = new RecordingOptions
+        {
+            Format = format,
+            CaptureSystemAudio = false,
+            CaptureBoundsScreen = screenRect,
+            MaskRegions = maskRegions,
+            SolidRedaction = forceSolid,
+            Watermark = AppSettings.Shared.Watermark.Clone(),
+            WatermarkOverride = _wmOverride
+        };
+
+        Hide();
+        try
+        {
+            using var recorder = new RecordingService(options);
+            recorder.Start();
+
+            var selGlobalDips = new WpfRect(Left + _selection.X, Top + _selection.Y, _selection.Width, _selection.Height);
+            var virtDips = new WpfRect(Left, Top, Width, Height);
+            var hud = new RecordingHudWindow(format, selGlobalDips, virtDips);
+            hud.Show();
+            bool shouldSave = await hud.Completion;
+
+            await recorder.StopAsync();
+            if (shouldSave && recorder.FrameCount > 0)
+            {
+                var preset = AskCompressionPreset();
+                if (preset.HasValue)
+                {
+                    var ext = format == RecordingFormat.Gif ? "gif" : "mp4";
+                    var dlg = new Microsoft.Win32.SaveFileDialog
+                    {
+                        FileName = $"WeSnap_{DateTime.Now:yyyyMMdd_HHmmss}.{ext}",
+                        Filter = format == RecordingFormat.Gif ? "GIF 动图|*.gif" : "MP4 视频|*.mp4"
+                    };
+                    if (dlg.ShowDialog() == true)
+                    {
+                        bool exported = await recorder.ExportAsync(dlg.FileName, preset.Value);
+                        if (!exported)
+                        {
+                            System.Windows.MessageBox.Show("导出失败，请检查目标目录写入权限或磁盘空间。", "WeSnap 导出失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Close();
+        }
+    }
+
+    private static ExportCompressionPreset? AskCompressionPreset()
+    {
+        var choice = System.Windows.MessageBox.Show(
+            "请选择导出压缩比例：\n• 是(Y)：原画 100%\n• 否(N)：均衡 70%\n• 取消：放弃保存",
+            "选择压缩比例",
+            MessageBoxButton.YesNoCancel,
+            MessageBoxImage.Question);
+        return choice switch
+        {
+            MessageBoxResult.Yes => ExportCompressionPreset.Original,
+            MessageBoxResult.No => ExportCompressionPreset.Balanced,
+            _ => null
+        };
+    }
+
+    private async void Ocr_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selection.IsEmpty) return;
+        try
+        {
+            using var clean = RenderFinalCroppedBitmap(includeMarks: false);
+            var text = await OcrService.RecognizeTextAsync(clean);
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                try { System.Windows.Clipboard.SetText(text); } catch { }
+                System.Windows.MessageBox.Show(text, "WeSnap 离线 OCR（已复制到剪贴板）");
+            }
+            else
+            {
+                System.Windows.MessageBox.Show("未识别到文字内容。", "WeSnap OCR");
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"离线文字识别失败：{ex.Message}", "WeSnap OCR", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void SavePng_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selection.IsEmpty) return;
+        try
+        {
+            using var bmp = RenderFinalCroppedBitmap(includeMarks: true);
+            var dlg = new Microsoft.Win32.SaveFileDialog
+            {
+                FileName = $"WeSnap_{DateTime.Now:yyyyMMdd_HHmmss}.png",
+                Filter = "PNG 图片|*.png"
+            };
+            if (dlg.ShowDialog() == true)
+            {
+                bmp.Save(dlg.FileName, ImageFormat.Png);
+                Close();
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"保存图片失败：{ex.Message}", "WeSnap 保存错误", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void Done_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selection.IsEmpty) return;
+        try
+        {
+            using var bmp = RenderFinalCroppedBitmap(includeMarks: true);
+            var hBmp = bmp.GetHbitmap();
+            try
+            {
+                var src = Imaging.CreateBitmapSourceFromHBitmap(
+                    hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                System.Windows.Clipboard.SetImage(src);
+            }
+            finally
+            {
+                DeleteObject(hBmp);
+            }
+            Close();
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"复制到剪贴板失败：{ex.Message}", "WeSnap 错误", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void Cancel_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void OpenSettings_Click(object sender, RoutedEventArgs e)
+    {
+        Close();
+        _onOpenPreferences?.Invoke();
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _frozenBitmap.Dispose();
+        base.OnClosed(e);
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
+}

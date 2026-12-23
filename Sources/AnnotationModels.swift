@@ -9,6 +9,7 @@ enum AnnotationTool: Equatable {
     case arrow
     case brush
     case mosaic
+    case solidMask
     case text
 }
 
@@ -45,6 +46,7 @@ enum AnnotationItem {
     case arrow(start: CGPoint, end: CGPoint, color: NSColor, lineWidth: CGFloat)
     case brush(points: [CGPoint], color: NSColor, lineWidth: CGFloat)
     case mosaic(points: [CGPoint], brushWidth: CGFloat, blockSize: CGFloat)
+    case solidMask(points: [CGPoint], brushWidth: CGFloat, color: NSColor)
     case text(origin: CGPoint, text: String, color: NSColor, fontSize: CGFloat)
 
     /// Returns a copy of this annotation shifted by `(dx, dy)` in view points.
@@ -73,6 +75,12 @@ enum AnnotationItem {
                 brushWidth: brushWidth,
                 blockSize: blockSize
             )
+        case .solidMask(let points, let brushWidth, let color):
+            return .solidMask(
+                points: points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
+                brushWidth: brushWidth,
+                color: color
+            )
         case .text(let origin, let text, let color, let fontSize):
             return .text(
                 origin: CGPoint(x: origin.x + dx, y: origin.y + dy),
@@ -83,23 +91,38 @@ enum AnnotationItem {
         }
     }
 
-    private struct TextMeasureKey: Hashable {
+    private struct TextMeasureKey: Hashable, Sendable {
         let text: String
         let fontSizeTenths: Int
     }
 
-    /// Bounded main-thread cache for CoreText string measurement so 120Hz hover hit-testing never re-layouts text.
-    private static var textSizeCache: [TextMeasureKey: CGSize] = [:]
+    private final class TextSizeCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [TextMeasureKey: CGSize] = [:]
+
+        func get(_ key: TextMeasureKey) -> CGSize? {
+            lock.withLock { cache[key] }
+        }
+
+        func set(_ value: CGSize, for key: TextMeasureKey) {
+            lock.withLock {
+                if cache.count >= 256 {
+                    cache.removeAll(keepingCapacity: true)
+                }
+                cache[key] = value
+            }
+        }
+    }
+
+    /// Bounded thread-safe cache for CoreText string measurement so 120Hz hover hit-testing never re-layouts text.
+    private static let textSizeCache = TextSizeCacheBox()
 
     private static func cachedTextSize(for text: String, fontSize: CGFloat) -> CGSize {
         guard !text.isEmpty else { return .zero }
         let key = TextMeasureKey(text: text, fontSizeTenths: Int((fontSize * 10).rounded()))
-        if let cached = textSizeCache[key] { return cached }
+        if let cached = textSizeCache.get(key) { return cached }
         let sz = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)])
-        if textSizeCache.count >= 256 {
-            textSizeCache.removeAll(keepingCapacity: true)
-        }
-        textSizeCache[key] = sz
+        textSizeCache.set(sz, for: key)
         return sz
     }
 
@@ -115,7 +138,7 @@ enum AnnotationItem {
                 width: abs(end.x - start.x),
                 height: abs(end.y - start.y)
             )
-        case .brush(let points, _, _), .mosaic(let points, _, _):
+        case .brush(let points, _, _), .mosaic(let points, _, _), .solidMask(let points, _, _):
             guard let first = points.first else { return .zero }
             var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
             for p in points.dropFirst() {
@@ -151,10 +174,18 @@ enum AnnotationItem {
             guard r.insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
             let rx = max(1, r.width * 0.5)
             let ry = max(1, r.height * 0.5)
-            let nx = (point.x - r.midX) / rx
-            let ny = (point.y - r.midY) / ry
-            let normDist = hypot(nx, ny)
-            let approxPxDist = abs(normDist - 1.0) * min(rx, ry)
+            let dx = point.x - r.midX
+            let dy = point.y - r.midY
+            let nx = dx / rx
+            let ny = dy / ry
+            // Gradient distance approximation: |f(x,y)| / |∇f(x,y)| stays accurate even on eccentric ellipses
+            // (where min(rx, ry) would falsely inflate horizontal hit width).
+            let f = nx * nx + ny * ny - 1.0
+            let gx = 2.0 * dx / (rx * rx)
+            let gy = 2.0 * dy / (ry * ry)
+            let gradNorm = hypot(gx, gy)
+            guard gradNorm > 1e-6 else { return false }
+            let approxPxDist = abs(f) / gradNorm
             return approxPxDist <= tol
 
         case .arrow(let start, let end, _, let lineWidth):
@@ -180,7 +211,7 @@ enum AnnotationItem {
             }
             return false
 
-        case .mosaic(let points, let brushWidth, _):
+        case .mosaic(let points, let brushWidth, _), .solidMask(let points, let brushWidth, _):
             guard !points.isEmpty else { return false }
             let tol = max(tolerance, brushWidth * 0.5 + 2.0)
             guard boundingRect().insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
@@ -223,9 +254,10 @@ enum AnnotationItem {
             ]
         case .arrow(let start, let end, _, _):
             return [start, end]
-        case .brush(let points, _, _), .mosaic(let points, _, _):
+        case .brush(let points, _, _), .mosaic(let points, _, _), .solidMask(let points, _, _):
             guard let first = points.first else { return [] }
             if points.count == 1 { return [first] }
+            if points.count == 2 { return [first, points[1]] }
             return [first, points[points.count / 2], points[points.count - 1]]
         case .text:
             let r = boundingRect().insetBy(dx: -4, dy: -2)
@@ -257,29 +289,57 @@ final class AnnotationRenderer {
     private static let bitmapInfo: UInt32 =
         CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    /// Generates a compact downscaled mosaic source image (`~30-80 KB` instead of a full-screen 35 MB buffer).
-    /// Drawn with `interpolationQuality = .none` during rendering for crisp nearest-neighbor pixel blocks
-    /// while reducing peak RAM by >99% and generation latency by ~10x.
-    static func makePixelatedImage(from baseImage: CGImage, blockSize: CGFloat, scaleFactor: CGFloat) -> CGImage? {
+    /// Generates a compact downscaled anti-Depix mosaic source image (`~30-80 KB` instead of a full-screen 35 MB buffer).
+    /// Applies per-block cryptographic random color jitter (destroying deterministic RGB averages targeted by Depix attacks)
+    /// or 100% opaque solid redaction (zero entropy, mathematically irreversible) when `solidRedaction` is enabled.
+    static func makePixelatedImage(
+        from baseImage: CGImage,
+        blockSize: CGFloat,
+        scaleFactor: CGFloat,
+        solidRedaction: Bool = false
+    ) -> CGImage? {
         let w = baseImage.width
         let h = baseImage.height
         guard w > 0, h > 0 else { return nil }
-        let step = max(4, Int((blockSize * scaleFactor).rounded()))
+        let effectiveBlock = max(12.0, blockSize)
+        let step = max(6, Int((effectiveBlock * scaleFactor).rounded()))
         let smallW = max(1, (w + step - 1) / step)
         let smallH = max(1, (h + step - 1) / step)
 
+        var pixels = [UInt8](repeating: 0, count: smallW * smallH * 4)
         guard let smallCtx = CGContext(
-            data: nil,
+            data: &pixels,
             width: smallW,
             height: smallH,
             bitsPerComponent: 8,
-            bytesPerRow: 0,
+            bytesPerRow: smallW * 4,
             space: WeSnapTheme.sRGBColorSpace,
             bitmapInfo: bitmapInfo
         ) else { return nil }
 
+        if solidRedaction {
+            smallCtx.setFillColor(NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.12, alpha: 1.0).cgColor)
+            smallCtx.fill(CGRect(x: 0, y: 0, width: smallW, height: smallH))
+            return smallCtx.makeImage()
+        }
+
         smallCtx.interpolationQuality = .medium
         smallCtx.draw(baseImage, in: CGRect(x: 0, y: 0, width: smallW, height: smallH))
+
+        // Anti-Depix hardening: perturb each mosaic block's RGB channels independently with cryptographic random jitter (±22)
+        // so deterministic pixel-average dictionary attacks cannot invert obscured text and tiles stay visibly distinct.
+        var rng = SystemRandomNumberGenerator()
+        let count = smallW * smallH
+        for idx in 0..<count {
+            let base = idx * 4
+            let jB = Int.random(in: -22...22, using: &rng)
+            let jG = Int.random(in: -22...22, using: &rng)
+            let jR = Int.random(in: -22...22, using: &rng)
+            pixels[base] = UInt8(max(0, min(255, Int(pixels[base]) + jB)))
+            pixels[base + 1] = UInt8(max(0, min(255, Int(pixels[base + 1]) + jG)))
+            pixels[base + 2] = UInt8(max(0, min(255, Int(pixels[base + 2]) + jR)))
+            pixels[base + 3] = 255
+        }
         return smallCtx.makeImage()
     }
 
@@ -336,7 +396,6 @@ final class AnnotationRenderer {
         case .mosaic(let points, let brushWidth, let blockSize):
             guard !points.isEmpty else { return }
             let key = Int(blockSize.rounded())
-            guard let pixImage = pixelatedCache[key] ?? pixelatedCache.values.first else { return }
 
             let path = CGMutablePath()
             if points.count == 1 {
@@ -353,8 +412,33 @@ final class AnnotationRenderer {
                 : path.copy(strokingWithWidth: brushWidth, lineCap: .round, lineJoin: .round, miterLimit: 2)
             ctx.addPath(stroked)
             ctx.clip()
-            ctx.interpolationQuality = .none
-            ctx.draw(pixImage, in: viewBounds)
+            if let pixImage = pixelatedCache[key] ?? pixelatedCache.values.first {
+                ctx.interpolationQuality = .none
+                ctx.draw(pixImage, in: viewBounds)
+            } else {
+                // Fail-closed privacy fallback: never leak unredacted pixels if mosaic cache is missing.
+                ctx.setFillColor(CGColor(colorSpace: WeSnapTheme.sRGBColorSpace, components: [30.0 / 255.0, 28.0 / 255.0, 28.0 / 255.0, 1.0])!)
+                ctx.fill(viewBounds)
+            }
+
+        case .solidMask(let points, let brushWidth, let color):
+            guard !points.isEmpty else { return }
+            if points.count == 1 {
+                let p = points[0]
+                ctx.setFillColor(color.cgColor)
+                ctx.fillEllipse(in: CGRect(x: p.x - brushWidth / 2, y: p.y - brushWidth / 2, width: brushWidth, height: brushWidth))
+            } else {
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(brushWidth)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.beginPath()
+                ctx.move(to: points[0])
+                for p in points.dropFirst() {
+                    ctx.addLine(to: p)
+                }
+                ctx.strokePath()
+            }
 
         case .text(let origin, let text, let color, let fontSize):
             guard !text.isEmpty else { return }
@@ -399,8 +483,8 @@ final class AnnotationRenderer {
         ctx.fillPath()
     }
 
-    /// Renders the final cropped Retina CGImage, optionally with annotations composited.
-    /// Uses an O(1) zero-copy `CGImage.cropping(to:)` fast path whenever no annotations need compositing.
+    /// Renders the final cropped Retina CGImage, optionally with annotations and watermark composited.
+    /// Uses an O(1) zero-copy `CGImage.cropping(to:)` fast path whenever no annotations or watermark need compositing.
     static func renderCroppedImage(
         baseImage: CGImage,
         viewSize: CGSize,
@@ -408,17 +492,20 @@ final class AnnotationRenderer {
         selectionRect: CGRect,
         annotations: [AnnotationItem],
         pixelatedCache: [Int: CGImage],
-        includeAnnotations: Bool = true
+        includeAnnotations: Bool = true,
+        watermarkConfig: WatermarkConfig? = nil,
+        watermarkOverride: WatermarkSessionOverride? = nil
     ) -> CGImage? {
         let rect = selectionRect.standardized.intersection(CGRect(origin: .zero, size: viewSize))
         guard rect.width >= 1, rect.height >= 1 else { return nil }
 
         let pixelW = max(1, Int((rect.width * scaleFactor).rounded()))
         let pixelH = max(1, Int((rect.height * scaleFactor).rounded()))
+        let shouldDrawWatermark = (watermarkConfig != nil)
 
-        // Zero-copy fast path: when no annotations are drawn and baseImage matches viewSize * scaleFactor,
+        // Zero-copy fast path: when no annotations and no watermark are drawn and baseImage matches viewSize * scaleFactor,
         // crop directly from the immutable CGImage backing store (0 extra bitmap allocation, ~100x faster).
-        if (!includeAnnotations || annotations.isEmpty),
+        if (!includeAnnotations || annotations.isEmpty) && !shouldDrawWatermark,
            viewSize.width > 0, viewSize.height > 0 {
             let scaleX = CGFloat(baseImage.width) / viewSize.width
             let scaleY = CGFloat(baseImage.height) / viewSize.height
@@ -452,69 +539,16 @@ final class AnnotationRenderer {
         let fullBounds = CGRect(origin: .zero, size: viewSize)
         ctx.draw(baseImage, in: fullBounds)
 
+        ctx.clip(to: rect)
         if includeAnnotations {
-            ctx.clip(to: rect)
             for item in annotations {
                 draw(item: item, in: ctx, viewBounds: fullBounds, pixelatedCache: pixelatedCache)
             }
         }
+        if let wmConfig = watermarkConfig {
+            WatermarkRenderer.draw(config: wmConfig, override: watermarkOverride, in: ctx, canvasRect: rect)
+        }
 
         return ctx.makeImage()
-    }
-}
-
-enum ImageExportHelper {
-    private static let fileTimestampFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd_HHmmss"
-        return f
-    }()
-
-    static func copyToClipboard(_ cgImage: CGImage, scaleFactor: CGFloat = 2.0) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        if let pngData = pngData(from: cgImage) {
-            pb.setData(pngData, forType: .png)
-        } else {
-            let size = NSSize(
-                width: CGFloat(cgImage.width) / scaleFactor,
-                height: CGFloat(cgImage.height) / scaleFactor
-            )
-            pb.writeObjects([NSImage(cgImage: cgImage, size: size)])
-        }
-    }
-
-    /// Direct ImageIO PNG encoding (avoids intermediate `NSBitmapImageRep` allocation/copy).
-    static func pngData(from cgImage: CGImage) -> Data? {
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return data as Data
-    }
-
-    static func saveWithPanel(_ cgImage: CGImage, defaultPrefix: String = "WeSnap") {
-        let defaultName = "\(defaultPrefix)_\(fileTimestampFormatter.string(from: Date())).png"
-
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = defaultName
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.level = .floating
-
-        NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK, let url = panel.url {
-            if let data = pngData(from: cgImage) {
-                do {
-                    try data.write(to: url)
-                    ToastHUD.show("已保存到 \(url.lastPathComponent)")
-                } catch {
-                    ToastHUD.show("保存失败：\(error.localizedDescription)")
-                }
-            }
-        }
     }
 }
