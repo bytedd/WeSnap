@@ -47,11 +47,12 @@ jobs:
           fi
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
-      - name: Run macOS Automated Test Suite
+      - name: Run macOS Automated Test Suite (Shuffled Stability + Benchmarks)
         shell: bash
         run: |
           chmod +x scripts/run-tests.sh
-          ./scripts/run-tests.sh
+          ./scripts/run-tests.sh --shuffle --repeat 2
+          ./scripts/run-tests.sh --perf
 
       - name: Build Universal .app & Package .dmg (macOS Scripts)
         shell: bash

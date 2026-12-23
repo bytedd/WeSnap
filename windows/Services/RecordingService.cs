@@ -103,31 +103,7 @@ public sealed class RecordingService : IDisposable
         _captureGraphics = Graphics.FromImage(_captureBmp);
         _workBgra = new byte[capW * capH * 4];
 
-        if (_options.MaskRegions.Count > 0)
-        {
-            _cachedMaskRegions = _options.MaskRegions.Select(m => new MosaicProcessor.MaskRegion(
-                new Rectangle(
-                    (int)Math.Round(m.RectNormalized.X * capW),
-                    (int)Math.Round(m.RectNormalized.Y * capH),
-                    (int)Math.Round(m.RectNormalized.Width * capW),
-                    (int)Math.Round(m.RectNormalized.Height * capH)),
-                m.IsSolid,
-                m.SolidColor,
-                m.BlockSize)).ToList();
-        }
-        else if (_options.MosaicNormalizedRects.Count > 0)
-        {
-            var defaultSolid = Color.FromArgb(255, 28, 28, 30);
-            _cachedMaskRegions = _options.MosaicNormalizedRects.Select(n => new MosaicProcessor.MaskRegion(
-                new Rectangle(
-                    (int)Math.Round(n.X * capW),
-                    (int)Math.Round(n.Y * capH),
-                    (int)Math.Round(n.Width * capW),
-                    (int)Math.Round(n.Height * capH)),
-                _options.SolidRedaction,
-                defaultSolid,
-                18)).ToList();
-        }
+        _cachedMaskRegions = ComputePixelMaskRegions(capW, capH, _options);
 
         if (_options.IsWatermarkActive)
         {
@@ -248,9 +224,7 @@ public sealed class RecordingService : IDisposable
             long tsMs = _mp4ElapsedMs;
             _mp4ElapsedMs += delayMs;
             if (_prevMp4Bgra != null
-                && _workBgra.AsSpan().SequenceEqual(_prevMp4Bgra)
-                && (tsMs - _lastMp4EncodedMs) < 1000
-                && _mp4Frames.Count > 0)
+                && ShouldSkipStaticMp4Frame(_workBgra, _prevMp4Bgra, tsMs - _lastMp4EncodedMs, _mp4Frames.Count))
             {
                 var prev = _mp4Frames[^1];
                 _mp4Frames[^1] = prev with { DurationMs = prev.DurationMs + delayMs };
@@ -278,39 +252,128 @@ public sealed class RecordingService : IDisposable
         // 2. Compact tight-ROI premultiplied alpha blend for watermark (stores only non-empty ROI bytes)
         if (_cachedWatermarkRoiBgra != null && _cachedWatermarkRoi.Width > 0 && _cachedWatermarkRoi.Height > 0)
         {
-            int dstStride = width * 4;
-            int rx0 = _cachedWatermarkRoi.Left;
-            int ry0 = _cachedWatermarkRoi.Top;
-            int roiW = _cachedWatermarkRoi.Width;
-            int roiH = _cachedWatermarkRoi.Height;
-            int srcStride = roiW * 4;
-            var wm = _cachedWatermarkRoiBgra;
+            BlendPremultipliedRoiBgra(bgra, width, height, _cachedWatermarkRoiBgra, _cachedWatermarkRoi);
+        }
+    }
 
-            for (int dy = 0; dy < roiH; dy++)
+    public static List<MosaicProcessor.MaskRegion>? ComputePixelMaskRegions(int capW, int capH, RecordingOptions options)
+    {
+        if (options.MaskRegions.Count > 0)
+        {
+            return options.MaskRegions.Select(m => new MosaicProcessor.MaskRegion(
+                new Rectangle(
+                    (int)Math.Round(m.RectNormalized.X * capW),
+                    (int)Math.Round(m.RectNormalized.Y * capH),
+                    (int)Math.Round(m.RectNormalized.Width * capW),
+                    (int)Math.Round(m.RectNormalized.Height * capH)),
+                m.IsSolid,
+                m.SolidColor,
+                m.BlockSize)).ToList();
+        }
+        if (options.MosaicNormalizedRects.Count > 0)
+        {
+            var defaultSolid = Color.FromArgb(255, 28, 28, 30);
+            return options.MosaicNormalizedRects.Select(n => new MosaicProcessor.MaskRegion(
+                new Rectangle(
+                    (int)Math.Round(n.X * capW),
+                    (int)Math.Round(n.Y * capH),
+                    (int)Math.Round(n.Width * capW),
+                    (int)Math.Round(n.Height * capH)),
+                options.SolidRedaction,
+                defaultSolid,
+                18)).ToList();
+        }
+        return null;
+    }
+
+    public static bool ShouldSkipStaticMp4Frame(
+        ReadOnlySpan<byte> current,
+        ReadOnlySpan<byte> previous,
+        long elapsedSinceLastEncodedMs,
+        int existingFrameCount)
+    {
+        return existingFrameCount > 0
+            && elapsedSinceLastEncodedMs < 1000
+            && current.SequenceEqual(previous);
+    }
+
+    public static (uint Width, uint Height) ComputeMp4TargetDimensions(
+        int srcWidth,
+        int srcHeight,
+        ExportCompressionPreset preset)
+    {
+        float scale = preset switch
+        {
+            ExportCompressionPreset.Balanced => 0.75f,
+            ExportCompressionPreset.Compact => 0.55f,
+            _ => 1.0f
+        };
+        int maxDim = preset switch
+        {
+            ExportCompressionPreset.Balanced => 1080,
+            ExportCompressionPreset.Compact => 720,
+            _ => 4096
+        };
+
+        double tw = srcWidth * scale;
+        double th = srcHeight * scale;
+        double longest = Math.Max(tw, th);
+        if (longest > maxDim && longest > 0)
+        {
+            double r = maxDim / longest;
+            tw *= r; th *= r;
+        }
+        uint outW = (uint)Math.Max(16, ((int)Math.Round(tw)) & ~1);
+        uint outH = (uint)Math.Max(16, ((int)Math.Round(th)) & ~1);
+        return (outW, outH);
+    }
+
+    public static void BlendPremultipliedRoiBgra(
+        byte[] dstBgra,
+        int width,
+        int height,
+        byte[] roiBgra,
+        Rectangle roi)
+    {
+        if (width <= 0 || height <= 0 || roi.Width <= 0 || roi.Height <= 0) return;
+        if ((long)width * height * 4 > dstBgra.Length) return;
+        if ((long)roi.Width * roi.Height * 4 > roiBgra.Length) return;
+
+        int dstStride = width * 4;
+        int rx0 = roi.Left;
+        int ry0 = roi.Top;
+        int roiW = roi.Width;
+        int roiH = roi.Height;
+        int srcStride = roiW * 4;
+
+        for (int dy = 0; dy < roiH; dy++)
+        {
+            int dstY = ry0 + dy;
+            if (dstY < 0 || dstY >= height) continue;
+            int dstRow = dstY * dstStride;
+            int srcRow = dy * srcStride;
+            for (int dx = 0; dx < roiW; dx++)
             {
-                int dstRow = (ry0 + dy) * dstStride + rx0 * 4;
-                int srcRow = dy * srcStride;
-                for (int dx = 0; dx < roiW; dx++)
+                int dstX = rx0 + dx;
+                if (dstX < 0 || dstX >= width) continue;
+                int sOff = srcRow + dx * 4;
+                int srcA = roiBgra[sOff + 3];
+                if (srcA == 0) continue;
+                int dOff = dstRow + dstX * 4;
+                if (srcA == 255)
                 {
-                    int sOff = srcRow + dx * 4;
-                    int srcA = wm[sOff + 3];
-                    if (srcA == 0) continue;
-                    int dOff = dstRow + dx * 4;
-                    if (srcA == 255)
-                    {
-                        bgra[dOff] = wm[sOff];
-                        bgra[dOff + 1] = wm[sOff + 1];
-                        bgra[dOff + 2] = wm[sOff + 2];
-                        bgra[dOff + 3] = 255;
-                    }
-                    else
-                    {
-                        int invA = 255 - srcA;
-                        bgra[dOff] = (byte)Math.Min(255, wm[sOff] + (bgra[dOff] * invA + 127) / 255);
-                        bgra[dOff + 1] = (byte)Math.Min(255, wm[sOff + 1] + (bgra[dOff + 1] * invA + 127) / 255);
-                        bgra[dOff + 2] = (byte)Math.Min(255, wm[sOff + 2] + (bgra[dOff + 2] * invA + 127) / 255);
-                        bgra[dOff + 3] = 255;
-                    }
+                    dstBgra[dOff] = roiBgra[sOff];
+                    dstBgra[dOff + 1] = roiBgra[sOff + 1];
+                    dstBgra[dOff + 2] = roiBgra[sOff + 2];
+                    dstBgra[dOff + 3] = 255;
+                }
+                else
+                {
+                    int invA = 255 - srcA;
+                    dstBgra[dOff] = (byte)Math.Min(255, roiBgra[sOff] + (dstBgra[dOff] * invA + 127) / 255);
+                    dstBgra[dOff + 1] = (byte)Math.Min(255, roiBgra[sOff + 1] + (dstBgra[dOff + 1] * invA + 127) / 255);
+                    dstBgra[dOff + 2] = (byte)Math.Min(255, roiBgra[sOff + 2] + (dstBgra[dOff + 2] * invA + 127) / 255);
+                    dstBgra[dOff + 3] = 255;
                 }
             }
         }
@@ -418,29 +481,7 @@ public sealed class RecordingService : IDisposable
         }
         if (snapshot.Count == 0) return false;
 
-        float scale = preset switch
-        {
-            ExportCompressionPreset.Balanced => 0.75f,
-            ExportCompressionPreset.Compact => 0.55f,
-            _ => 1.0f
-        };
-        int maxDim = preset switch
-        {
-            ExportCompressionPreset.Balanced => 1080,
-            ExportCompressionPreset.Compact => 720,
-            _ => 4096
-        };
-
-        double tw = _mp4Width * scale;
-        double th = _mp4Height * scale;
-        double longest = Math.Max(tw, th);
-        if (longest > maxDim && longest > 0)
-        {
-            double r = maxDim / longest;
-            tw *= r; th *= r;
-        }
-        uint outW = (uint)Math.Max(16, ((int)Math.Round(tw)) & ~1);
-        uint outH = (uint)Math.Max(16, ((int)Math.Round(th)) & ~1);
+        var (outW, outH) = ComputeMp4TargetDimensions(_mp4Width, _mp4Height, preset);
 
         var videoProps = VideoEncodingProperties.CreateUncompressed(MediaEncodingSubtypes.Bgra8, (uint)_mp4Width, (uint)_mp4Height);
         var videoDesc = new VideoStreamDescriptor(videoProps);

@@ -122,3 +122,38 @@ public sealed class WatermarkSessionOverride
         ScaleMultiplier = Math.Clamp(ScaleMultiplier, 0.35f, 4.0f);
     }
 }
+
+/// <summary>
+/// Pure state policy remembering granular per-format watermark toggles across tray OFF/ON cycles.
+/// Mirrors macOS WatermarkTogglePolicy so both platforms behave identically.
+/// </summary>
+public sealed class WatermarkTogglePolicy
+{
+    public (bool Screenshot, bool Gif, bool Video)? SavedMask { get; private set; }
+
+    public void ApplyToggle(bool enabled, WatermarkConfig config)
+    {
+        if (!enabled)
+        {
+            if (config.EnabledForScreenshot || config.EnabledForGif || config.EnabledForVideo)
+            {
+                SavedMask = (config.EnabledForScreenshot, config.EnabledForGif, config.EnabledForVideo);
+            }
+            config.EnabledForScreenshot = false;
+            config.EnabledForGif = false;
+            config.EnabledForVideo = false;
+        }
+        else if (SavedMask is { } mask && (mask.Screenshot || mask.Gif || mask.Video))
+        {
+            config.EnabledForScreenshot = mask.Screenshot;
+            config.EnabledForGif = mask.Gif;
+            config.EnabledForVideo = mask.Video;
+        }
+        else
+        {
+            config.EnabledForScreenshot = true;
+            config.EnabledForGif = true;
+            config.EnabledForVideo = true;
+        }
+    }
+}

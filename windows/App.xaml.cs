@@ -17,7 +17,7 @@ public partial class App : System.Windows.Application
     private HotKeyService? _hotKeyService;
     private PreferencesWindow? _prefsWindow;
     private CaptureOverlayWindow? _activeOverlay;
-    private (bool Screenshot, bool Gif, bool Video)? _savedWatermarkMask;
+    private readonly WatermarkTogglePolicy _watermarkTogglePolicy = new();
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -84,28 +84,7 @@ public partial class App : System.Windows.Application
         {
             bool enabled = wmToggleItem.Checked;
             var wm = AppSettings.Shared.Watermark;
-            if (!enabled)
-            {
-                if (wm.EnabledForScreenshot || wm.EnabledForGif || wm.EnabledForVideo)
-                {
-                    _savedWatermarkMask = (wm.EnabledForScreenshot, wm.EnabledForGif, wm.EnabledForVideo);
-                }
-                wm.EnabledForScreenshot = false;
-                wm.EnabledForGif = false;
-                wm.EnabledForVideo = false;
-            }
-            else if (_savedWatermarkMask is { } mask && (mask.Screenshot || mask.Gif || mask.Video))
-            {
-                wm.EnabledForScreenshot = mask.Screenshot;
-                wm.EnabledForGif = mask.Gif;
-                wm.EnabledForVideo = mask.Video;
-            }
-            else
-            {
-                wm.EnabledForScreenshot = true;
-                wm.EnabledForGif = true;
-                wm.EnabledForVideo = true;
-            }
+            _watermarkTogglePolicy.ApplyToggle(enabled, wm);
             AppSettings.Shared.NotifyWatermarkChanged();
             wmToggleItem.Text = enabled ? "水印已开启" : "开启水印";
         });

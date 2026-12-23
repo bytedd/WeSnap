@@ -126,10 +126,21 @@ enum GIFEncoderTests {
         }
 
         r.register(.integration, "GIFRecordingEncoder: high-entropy LZW >4096 clearCode reset, odd-width diff, append-after-export & failure recovery") {
-            // 1. High-entropy 160x120 = 19,200 distinct pixel patterns guarantees >4096 LZW table clear/reset.
+            // 1. High-entropy 160x120 = 19,200 pixels forces multiple >4096 LZW clearCode resets.
+            // Place a known marker block in the bottom-right AFTER the high-entropy rows so any LZW
+            // clear-code / bit-width desync corrupts the marker and fails pixel-fidelity verification.
             let hiW = 160, hiH = 120
-            let hiBytes1 = makeHighEntropyBGRA(width: hiW, height: hiH, seed: 101)
-            let hiBytes2 = makeHighEntropyBGRA(width: hiW, height: hiH, seed: 202)
+            var hiBytes1 = makeHighEntropyBGRA(width: hiW, height: hiH, seed: 101)
+            var hiBytes2 = makeHighEntropyBGRA(width: hiW, height: hiH, seed: 202)
+            for y in (hiH - 16)..<hiH {
+                for x in (hiW - 20)..<hiW {
+                    let off = (y * hiW + x) * 4
+                    // Frame 0 marker: pure red (BGRA = 0, 0, 255, 255)
+                    hiBytes1[off] = 0; hiBytes1[off + 1] = 0; hiBytes1[off + 2] = 255; hiBytes1[off + 3] = 255
+                    // Frame 1 marker: pure green (BGRA = 0, 255, 0, 255)
+                    hiBytes2[off] = 0; hiBytes2[off + 1] = 255; hiBytes2[off + 2] = 0; hiBytes2[off + 3] = 255
+                }
+            }
             let hiImg1 = try require(makeCGImage(fromBGRA: hiBytes1, width: hiW, height: hiH))
             let hiImg2 = try require(makeCGImage(fromBGRA: hiBytes2, width: hiW, height: hiH))
 
@@ -152,6 +163,9 @@ enum GIFEncoderTests {
                     let f0 = try require(CGImageSourceCreateImageAtIndex(src, 0, nil))
                     let f1 = try require(CGImageSourceCreateImageAtIndex(src, 1, nil))
                     expect(imagesDiffer(f0, f1), "High-entropy decoded frames must remain distinct")
+                    // Post-LZW-reset bottom-right marker MUST decode to exact red (frame 0) and green (frame 1)!
+                    expectPixelClose(f0, x: f0.width - 6, yTop: f0.height - 6, r: 255, g: 0, b: 0, tolerance: 25, "Frame 0 post-4096-reset marker must stay red in \(url.lastPathComponent)")
+                    expectPixelClose(f1, x: f1.width - 6, yTop: f1.height - 6, r: 0, g: 255, b: 0, tolerance: 25, "Frame 1 post-4096-reset marker must stay green in \(url.lastPathComponent)")
                 }
             }
 
