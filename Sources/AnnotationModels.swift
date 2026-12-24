@@ -343,6 +343,30 @@ final class AnnotationRenderer {
         return smallCtx.makeImage()
     }
 
+    static func drawAnnotations(
+        _ items: [AnnotationItem], in ctx: CGContext,
+        viewBounds: CGRect, pixelatedCache: [Int: CGImage]
+    ) {
+        // Privacy masks must not be weakened by later mosaic strokes.
+        // Keep the relative order of each class; ordinary annotation may safely cover masks.
+        for item in items {
+            if case .mosaic = item {
+                draw(item: item, in: ctx, viewBounds: viewBounds, pixelatedCache: pixelatedCache)
+            }
+        }
+        for item in items {
+            if case .solidMask = item {
+                draw(item: item, in: ctx, viewBounds: viewBounds, pixelatedCache: pixelatedCache)
+            }
+        }
+        for item in items {
+            switch item {
+            case .mosaic, .solidMask: continue
+            default: draw(item: item, in: ctx, viewBounds: viewBounds, pixelatedCache: pixelatedCache)
+            }
+        }
+    }
+
     /// Draws an annotation item inside a CGContext whose coordinate space matches view points (origin bottom-left).
     static func draw(
         item: AnnotationItem,
@@ -541,9 +565,7 @@ final class AnnotationRenderer {
 
         ctx.clip(to: rect)
         if includeAnnotations {
-            for item in annotations {
-                draw(item: item, in: ctx, viewBounds: fullBounds, pixelatedCache: pixelatedCache)
-            }
+            drawAnnotations(annotations, in: ctx, viewBounds: fullBounds, pixelatedCache: pixelatedCache)
         }
         if let wmConfig = watermarkConfig {
             WatermarkRenderer.draw(config: wmConfig, override: watermarkOverride, in: ctx, canvasRect: rect)

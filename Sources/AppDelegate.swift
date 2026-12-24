@@ -209,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var overlayWindow: CaptureOverlayWindow?
     private var captureTask: Task<Void, Never>?
     private var isCapturing = false
+    private var captureRequestID = UUID()
     private var watermarkTogglePolicy = WatermarkTogglePolicy()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -286,10 +287,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleEnvironmentInvalidation() {
+        captureRequestID = UUID()
         captureTask?.cancel()
         captureTask = nil
         isCapturing = false
-        ScreenRecordingController.stopIfActive()
+        ScreenRecordingController.finishIfActive()
         if let overlay = overlayWindow {
             overlay.dismissOverlay()
             overlayWindow = nil
@@ -422,18 +424,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         isCapturing = true
+        captureRequestID = UUID()
+        let requestID = captureRequestID
         captureTask?.cancel()
         captureTask = Task {
             do {
                 let captured = try await ScreenCaptureEngine.shared.captureActiveDisplay()
                 if Task.isCancelled {
                     await MainActor.run {
+                        guard self.captureRequestID == requestID else { return }
                         self.isCapturing = false
                         self.captureTask = nil
                     }
                     return
                 }
                 await MainActor.run {
+                    guard self.captureRequestID == requestID else { return }
                     self.isCapturing = false
                     self.captureTask = nil
                     guard self.overlayWindow == nil else { return }
@@ -449,6 +455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             } catch {
                 await MainActor.run {
+                    guard self.captureRequestID == requestID, !Task.isCancelled else { return }
                     self.isCapturing = false
                     self.captureTask = nil
                     if case ScreenCaptureError.permissionDenied = error {

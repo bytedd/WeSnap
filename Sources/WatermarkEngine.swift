@@ -178,7 +178,7 @@ struct WatermarkSessionOverride: Equatable {
     var customCenterNormalized: CGPoint? = nil
     /// Multiplier applied on top of configured size (0.35...4.0), used for drag-resizing emoji/image/text in-session.
     var scaleMultiplier: CGFloat = 1.0
-    /// Optional one-shot session enable when the user toggles watermark edit mode on a screenshot whose default is OFF.
+    /// Legacy session flag retained for tests/callers; output always obeys the configured format switch.
     var forceEnabledForSession: Bool = false
 
     mutating func clampScale() {
@@ -316,11 +316,11 @@ final class WatermarkRenderer {
         var size = intrinsicSize(for: config, scaleMultiplier: scale)
 
         // Never exceed 90% of the canvas
-        let maxW = max(20, canvasRect.width * 0.9)
-        let maxH = max(20, canvasRect.height * 0.9)
+        let maxW = max(1, min(canvasRect.width, canvasRect.width * 0.9))
+        let maxH = max(1, min(canvasRect.height, canvasRect.height * 0.9))
         if size.width > maxW || size.height > maxH {
             let ratio = min(maxW / max(1, size.width), maxH / max(1, size.height))
-            size = CGSize(width: max(16, size.width * ratio), height: max(16, size.height * ratio))
+            size = CGSize(width: max(1, size.width * ratio), height: max(1, size.height * ratio))
         }
 
         let margin: CGFloat = min(14, max(6, min(canvasRect.width, canvasRect.height) * 0.03))
@@ -346,8 +346,8 @@ final class WatermarkRenderer {
         }
 
         // Clamp strictly inside canvasRect
-        let clampedX = max(canvasRect.minX + 2, min(canvasRect.maxX - size.width - 2, origin.x))
-        let clampedY = max(canvasRect.minY + 2, min(canvasRect.maxY - size.height - 2, origin.y))
+        let clampedX = max(canvasRect.minX, min(canvasRect.maxX - size.width, origin.x))
+        let clampedY = max(canvasRect.minY, min(canvasRect.maxY - size.height, origin.y))
         return CGRect(origin: CGPoint(x: clampedX, y: clampedY), size: size)
     }
 

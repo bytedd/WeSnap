@@ -322,19 +322,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     func append(pixelBuffer: CVPixelBuffer, pts: CMTime = .invalid, processor: RecordingFrameProcessor?) {
         guard !streamFailed, frameMetas.count < maxFrames else { return }
 
-        let frameDelay: Double
-        if pts.isValid && pts.isNumeric {
-            if lastFramePTS.isValid {
-                let delta = CMTimeGetSeconds(CMTimeSubtract(pts, lastFramePTS))
-                frameDelay = max(0.02, min(10.0, delta.isFinite ? delta : baseDelay))
-            } else {
-                frameDelay = baseDelay
-            }
-            lastFramePTS = pts
-        } else {
-            frameDelay = baseDelay
-        }
-
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
@@ -342,6 +329,23 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer), w >= 2, h >= 2 else {
             CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
             return
+        }
+
+        guard frameMetas.isEmpty || (w == canvasWidth && h == canvasHeight) else {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+            return
+        }
+        if pts.isNumeric {
+            if lastFramePTS.isValid {
+                let delta = CMTimeGetSeconds(CMTimeSubtract(pts, lastFramePTS))
+                guard delta.isFinite, delta > 0 else {
+                    CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+                    return
+                }
+                // Replace the preceding frame's estimated base duration with its true hold time.
+                mergeDelayIntoLastFrame(addSeconds: max(0.02, min(45, delta)) - baseDelay)
+            }
+            lastFramePTS = pts
         }
 
         ensureWorkBuffer(width: w, height: h)
@@ -368,7 +372,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             }
         }
 
-        appendProcessedWorkBGRA(width: w, height: h, delaySeconds: frameDelay)
+        appendProcessedWorkBGRA(width: w, height: h, delaySeconds: baseDelay)
     }
 
     /// Compatibility path for CGImage inputs (used by tests and standalone callers).
@@ -670,7 +674,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
     private func mergeDelayIntoLastFrame(addSeconds: Double) {
         guard !streamFailed, let lastIdx = frameMetas.indices.last, let fh = fileHandle else { return }
-        let updatedDelay = frameMetas[lastIdx].delaySeconds + addSeconds
+        let updatedDelay = max(0.02, min(650, frameMetas[lastIdx].delaySeconds + addSeconds))
         let delayCS = UInt16(max(2, min(65535, Int((updatedDelay * 100.0).rounded()))))
         let bytes: [UInt8] = [UInt8(delayCS & 0xFF), UInt8((delayCS >> 8) & 0xFF)]
         do {
@@ -680,6 +684,14 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             frameMetas[lastIdx].delaySeconds = updatedDelay
         } catch {
             markStreamFailure(error)
+        }
+    }
+
+    func finishTiming(elapsedSeconds: Double) {
+        guard elapsedSeconds.isFinite, elapsedSeconds > 0 else { return }
+        let encodedDuration = frameMetas.reduce(0.0) { $0 + $1.delaySeconds }
+        if elapsedSeconds > encodedDuration {
+            mergeDelayIntoLastFrame(addSeconds: elapsedSeconds - encodedDuration)
         }
     }
 
@@ -717,7 +729,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                 .appendingPathComponent(".WeSnap_gif_stage_\(UUID().uuidString).gif")
             do {
                 try FileManager.default.copyItem(at: streamURL, to: stagingURL)
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: stagingURL)
+                try ImageExportHelper.installStagedFile(stagingURL, at: url)
                 return true
             } catch {
                 try? FileManager.default.removeItem(at: stagingURL)
@@ -891,7 +903,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             try outFH.write(contentsOf: [0x3B]) // Trailer
             try outFH.close()
             outClosed = true
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: stagingURL)
+            try ImageExportHelper.installStagedFile(stagingURL, at: url)
             return true
         } catch {
             try? FileManager.default.removeItem(at: stagingURL)

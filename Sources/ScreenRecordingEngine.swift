@@ -23,9 +23,9 @@ enum ExportCompressionPreset: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .original: return "原画 100%"
-        case .balanced: return "均衡 70%"
-        case .compact: return "高压缩 45%"
+        case .original: return "原画"
+        case .balanced: return "均衡"
+        case .compact: return "高压缩"
         }
     }
 
@@ -133,8 +133,8 @@ struct RecordingOptions {
 
     var watermarkActiveForFormat: Bool {
         switch format {
-        case .gif: return watermarkConfig.enabledForGIF || (watermarkOverride?.forceEnabledForSession == true)
-        case .mp4: return watermarkConfig.enabledForVideo || (watermarkOverride?.forceEnabledForSession == true)
+        case .gif: return watermarkConfig.enabledForGIF
+        case .mp4: return watermarkConfig.enabledForVideo
         }
     }
 }
@@ -197,7 +197,7 @@ final class RecordingFrameProcessor {
     private var rngState: UInt64
 
     init(options: RecordingOptions, scaleFactor: CGFloat) {
-        self.maskRegions = options.maskRegions
+        self.maskRegions = options.maskRegions.filter { !$0.isSolid } + options.maskRegions.filter { $0.isSolid }
         self.watermarkConfig = options.watermarkConfig
         self.watermarkOverride = options.watermarkOverride
         self.watermarkEnabled = options.watermarkActiveForFormat
@@ -255,7 +255,7 @@ final class RecordingFrameProcessor {
                 let x1 = max(x0, min(width, Int((norm.maxX * CGFloat(width)).rounded(.up))))
                 let y0 = max(0, min(height, Int(((1.0 - norm.maxY) * CGFloat(height)).rounded(.down))))
                 let y1 = max(y0, min(height, Int(((1.0 - norm.minY) * CGFloat(height)).rounded(.up))))
-                guard (x1 - x0) >= 2, (y1 - y0) >= 2 else { continue }
+                guard x1 > x0, y1 > y0 else { continue }
 
                 if region.isSolid {
                     let (sb, sg, sr, sa) = region.solidBGRA
@@ -450,6 +450,7 @@ struct MP4TimestampGate {
     private(set) var sessionStartPTS: CMTime = .invalid
     private(set) var lastVideoPTS: CMTime = .invalid
     private(set) var lastAudioPTS: CMTime = .invalid
+    private var lastAudioDuration: CMTime = .zero
     let heartbeatIntervalSeconds: Double
 
     init(heartbeatIntervalSeconds: Double = 1.0) {
@@ -489,15 +490,24 @@ struct MP4TimestampGate {
         return true
     }
 
-    mutating func recordAppendedAudio(pts: CMTime) {
+    mutating func recordAppendedAudio(pts: CMTime, duration: CMTime = .zero) {
         lastAudioPTS = pts
+        lastAudioDuration = duration.isNumeric && duration.seconds > 0 ? duration : .zero
     }
 
     var finalEndPTS: CMTime {
-        if lastAudioPTS.isValid && lastVideoPTS.isValid {
-            return CMTimeMaximum(lastVideoPTS, lastAudioPTS)
+        guard lastVideoPTS.isValid else { return .invalid }
+        let videoEnd = CMTimeAdd(lastVideoPTS, CMTime(value: 1, timescale: 30))
+        if lastAudioPTS.isValid {
+            return CMTimeMaximum(videoEnd, CMTimeAdd(lastAudioPTS, lastAudioDuration))
         }
-        return lastVideoPTS
+        return videoEnd
+    }
+
+    func finalEndPTS(elapsedSeconds: Double) -> CMTime {
+        let tail = finalEndPTS
+        guard tail.isValid, sessionStartPTS.isValid, elapsedSeconds.isFinite, elapsedSeconds > 0 else { return tail }
+        return CMTimeMaximum(tail, CMTimeAdd(sessionStartPTS, CMTime(seconds: elapsedSeconds, preferredTimescale: 600)))
     }
 }
 
@@ -531,8 +541,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         get { stateLock.withLock { _isStopping } }
         set { stateLock.withLock { _isStopping = newValue } }
     }
-    private var startTime: Date = Date()
+    private var startTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var durationTimer: Timer?
+    @MainActor private var captureStarted = false
 
     // Exact full-frame VFR static-frame detection for MP4 (zero missed cursor/typing updates)
     private var prevVideoBGRA: [UInt8] = []
@@ -549,6 +560,11 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     static func stopIfActive() {
         activeController?.cancelRecording()
+    }
+
+    @MainActor
+    static func finishIfActive() {
+        activeController?.stopAndSaveClicked()
     }
 
     @MainActor
@@ -717,7 +733,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
                 await MainActor.run {
                     guard !self.isStopping else { return }
-                    self.startTime = Date()
+                    self.captureStarted = true
+                    self.startTime = ProcessInfo.processInfo.systemUptime
                     self.startTimer()
                 }
             } catch {
@@ -771,6 +788,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("WeSnap_rec_\(UUID().uuidString).mp4")
         let writer = try AVAssetWriter(outputURL: tmp, fileType: .mp4)
+        self.tempMP4URL = tmp
 
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -810,10 +828,11 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             ]
             let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             aInput.expectsMediaDataInRealTime = true
-            if writer.canAdd(aInput) {
-                writer.add(aInput)
-                self.audioInput = aInput
+            guard writer.canAdd(aInput) else {
+                throw NSError(domain: "WeSnap.Recording", code: -11, userInfo: [NSLocalizedDescriptionKey: "无法添加系统音频轨道"])
             }
+            writer.add(aInput)
+            self.audioInput = aInput
         }
 
         self.tempMP4URL = tmp
@@ -834,7 +853,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard timestampGate.shouldAcceptAudio(pts: pts) else { return }
             if aInput.append(sampleBuffer) {
-                timestampGate.recordAppendedAudio(pts: pts)
+                timestampGate.recordAppendedAudio(pts: pts, duration: CMSampleBufferGetDuration(sampleBuffer))
             } else if writer.status == .failed {
                 mp4WriterFailed = true
             }
@@ -962,7 +981,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         Task { @MainActor [weak self] in
             guard let self = self, !self.isStopping else { return }
             ToastHUD.show("录制已中断：\(error.localizedDescription)", duration: 2.5)
-            self.cancelRecording()
+            self.stopAndSaveClicked()
         }
     }
 
@@ -1094,7 +1113,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                let elapsed = Int(Date().timeIntervalSince(self.startTime))
+                let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - self.startTime))
                 self.timerLabel?.stringValue = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
                 if self.options.format == .gif && elapsed >= 45 {
                     self.stopAndSaveClicked()
@@ -1108,10 +1127,15 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     @objc private func stopAndSaveClicked() {
         guard !isStopping else { return }
+        guard captureStarted else {
+            cancelRecording()
+            return
+        }
         isStopping = true
         durationTimer?.invalidate()
         durationTimer = nil
         teardownWindows()
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startTime)
 
         Task {
             if let s = stream {
@@ -1125,6 +1149,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             sampleQueue.async { [weak self] in
                 guard let self = self else { return }
                 if self.options.format == .gif {
+                    self.gifEncoder?.finishTiming(elapsedSeconds: min(45, elapsed))
                     Task { @MainActor in
                         self.presentSavePanelForGIF()
                     }
@@ -1134,7 +1159,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 if self.sessionStarted, let writer = self.assetWriter, writer.status == .writing {
                     self.videoInput?.markAsFinished()
                     self.audioInput?.markAsFinished()
-                    let endPTS = self.timestampGate.finalEndPTS
+                    let endPTS = self.timestampGate.finalEndPTS(elapsedSeconds: elapsed)
                     if endPTS.isValid {
                         writer.endSession(atSourceTime: endPTS)
                     }
@@ -1229,8 +1254,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     if ok {
                         encoder.clear()
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.writeObjects([url as NSURL])
-                        ToastHUD.show("GIF 已保存并复制到剪贴板：\(url.lastPathComponent)", duration: 2.4)
+                        let copied = NSPasteboard.general.writeObjects([url as NSURL])
+                        ToastHUD.show(copied ? "GIF 已保存并复制到剪贴板：\(url.lastPathComponent)" : "GIF 已保存，但复制到剪贴板失败", duration: 2.4)
                         if Self.activeController === self { Self.activeController = nil }
                     } else {
                         // Preserve recorded source so user can retry saving to another location
@@ -1268,8 +1293,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 if ok {
                     self.cleanupTempFiles()
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.writeObjects([dstURL as NSURL])
-                    ToastHUD.show("视频已保存并复制到剪贴板：\(dstURL.lastPathComponent)", duration: 2.4)
+                    let copied = NSPasteboard.general.writeObjects([dstURL as NSURL])
+                    ToastHUD.show(copied ? "视频已保存并复制到剪贴板：\(dstURL.lastPathComponent)" : "视频已保存，但复制到剪贴板失败", duration: 2.4)
                     if Self.activeController === self { Self.activeController = nil }
                 } else {
                     if self.askRetrySaveAfterFailure(title: "视频导出失败", detail: err ?? "请检查目标磁盘空间或目录写入权限。") {
