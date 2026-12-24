@@ -1,4 +1,5 @@
 import Cocoa
+import SwiftUI
 
 private final class SpyToolbarDelegate: ToolbarViewDelegate {
     var openedSettingsCount = 0
@@ -83,7 +84,7 @@ enum ToolbarAndOCRUITests {
             expectEqual(spy.startedGIFCount, 1)
         }
 
-        r.register(.ui, "ShortcutRecorderView & MenuBarWatermarkToggleView: layout audits & state transitions") {
+        r.register(.ui, "ShortcutRecorderView & SwiftUI menu panel: layout and global watermark state transitions") {
             let recorder = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 126, height: 30))
             recorder.layoutSubtreeIfNeeded()
             auditViewHierarchy(recorder, context: "ShortcutRecorderView.unset")
@@ -97,13 +98,27 @@ enum ToolbarAndOCRUITests {
             recorder.layoutSubtreeIfNeeded()
             auditViewHierarchy(recorder, context: "ShortcutRecorderView.cleared")
 
-            let menuToggle = MenuBarWatermarkToggleView(frame: NSRect(x: 0, y: 0, width: 224, height: 30))
-            menuToggle.layoutSubtreeIfNeeded()
-            expect(!menuToggle.isOn, "MenuBarWatermarkToggleView must default OFF")
-            menuToggle.setOn(true, animated: true)
-            expect(menuToggle.isOn)
-            menuToggle.setOn(false, animated: true)
-            expect(!menuToggle.isOn)
+            let menu = MenuBarPanelModel()
+            menu.refresh()
+            expect(!menu.watermarkEnabled, "Menu watermark starts off")
+            var stored = AppSettings.shared.watermarkConfig
+            stored.enabledForGIF = true
+            AppSettings.shared.watermarkConfig = stored
+            menu.refresh()
+            expectEqual(menu.enabledFormatCount, 1)
+            menu.setWatermarkEnabled(false)
+            expect(!menu.watermarkEnabled)
+            expectEqual(menu.enabledFormatCount, 0)
+            menu.setWatermarkEnabled(true)
+            expect(menu.watermarkEnabled)
+            expectEqual(menu.enabledFormatCount, 1)
+            expect(AppSettings.shared.watermarkConfig.enabledForGIF)
+            expect(!AppSettings.shared.watermarkConfig.enabledForScreenshot)
+            let host = NSHostingView(rootView: MenuBarPanelView(model: menu))
+            host.layoutSubtreeIfNeeded()
+            let size = host.fittingSize
+            expect(size.width >= 240 && size.width <= 280, "Menu popover must remain compact")
+            expect(size.height >= 220 && size.height <= 410, "All menu actions must fit native popover")
         }
 
         r.register(.ui, "OCRSidePanelView: auto-wrap (0 horizontal clip) & instant precomputed line display") {
