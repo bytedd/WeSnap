@@ -51,6 +51,7 @@ swiftc \
   ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"} \
   -target "arm64-apple-macosx14.0" \
   -framework Cocoa \
+  -framework SwiftUI \
   -framework Carbon \
   -framework ScreenCaptureKit \
   -framework Vision \
