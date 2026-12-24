@@ -237,6 +237,17 @@ func findView(in root: NSView, identifier: String) -> NSView? {
     return nil
 }
 
+/// AppKit Auto Layout positions native controls by their alignment rect, not the
+/// frame that may include decorative padding or shadows. Keep full frame checks
+/// for containers and custom views so genuinely clipped content still fails.
+@MainActor
+func layoutAuditRect(_ view: NSView) -> NSRect {
+    if view is NSControl {
+        return view.alignmentRect(forFrame: view.frame)
+    }
+    return view.frame
+}
+
 /// Collects all clipping or ambiguous Auto Layout violations in one pass and emits a single high-signal assertion.
 @MainActor
 func auditViewHierarchy(
@@ -251,12 +262,12 @@ func auditViewHierarchy(
     @MainActor
     func visit(_ parent: NSView) {
         for sub in parent.subviews where !sub.isHidden {
-            let f = sub.frame
+            let f = layoutAuditRect(sub)
             let b = parent.bounds
             let tol: CGFloat = 0.75
             let inside = f.minX >= b.minX - tol && f.minY >= b.minY - tol && f.maxX <= b.maxX + tol && f.maxY <= b.maxY + tol
             if !inside {
-                violations.append("Subview \(type(of: sub)) frame \(f) overflows superview \(type(of: parent)) bounds \(b)")
+                violations.append("Subview \(type(of: sub)) layout rect \(f) overflows superview \(type(of: parent)) bounds \(b)")
             }
             if checkAmbiguity && sub.hasAmbiguousLayout {
                 violations.append("Subview \(type(of: sub)) has ambiguous Auto Layout")
