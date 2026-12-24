@@ -590,13 +590,19 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         super.init()
     }
 
+    // Transfer the freshly fetched snapshot into the main-actor startup task.
+    // It is not retained or used by the fetching context after the return.
+    private nonisolated static func fetchShareableContent() async throws -> sending SCShareableContent {
+        return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    }
+
     @MainActor
     private func begin() {
         setupBorderAndHUD()
 
         Task {
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try await Self.fetchShareableContent()
                 if self.isStopping {
                     await self.finalizeCancelledStartup(streamToStop: nil)
                     return
