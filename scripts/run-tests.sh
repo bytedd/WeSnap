@@ -2,6 +2,10 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "$(uname -m)" != "arm64" ]]; then
+  echo "错误：WeSnap macOS 测试须在 Apple Silicon 原生环境运行（不要使用 Rosetta）。" >&2
+  exit 1
+fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
@@ -45,7 +49,7 @@ swiftc \
   -strict-concurrency=complete \
   -warnings-as-errors \
   ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"} \
-  -target "$(uname -m)-apple-macosx14.0" \
+  -target "arm64-apple-macosx14.0" \
   -framework Cocoa \
   -framework Carbon \
   -framework ScreenCaptureKit \
