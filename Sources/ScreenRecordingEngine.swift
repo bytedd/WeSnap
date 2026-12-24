@@ -596,6 +596,34 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     }
 
+    // Invoke the callback-based APIs on the main actor so the non-Sendable
+    // stream never crosses an actor boundary. Only the completion result is sent.
+    @MainActor
+    private static func startStream(_ stream: SCStream) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            stream.startCapture(completionHandler: { @Sendable error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            })
+        }
+    }
+
+    @MainActor
+    private static func stopStream(_ stream: SCStream) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            stream.stopCapture(completionHandler: { @Sendable error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            })
+        }
+    }
+
     @MainActor
     private func begin() {
         setupBorderAndHUD()
@@ -673,7 +701,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     return
                 }
                 self.stream = scStream
-                try await scStream.startCapture()
+                try await Self.startStream(scStream)
 
                 if self.isStopping {
                     await self.finalizeCancelledStartup(streamToStop: scStream)
@@ -713,7 +741,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     private func finalizeCancelledStartup(streamToStop: SCStream?) async {
         if let s = streamToStop {
-            try? await s.stopCapture()
+            try? await Self.stopStream(s)
             try? s.removeStreamOutput(self, type: .screen)
             try? s.removeStreamOutput(self, type: .audio)
         }
@@ -1080,7 +1108,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
         Task {
             if let s = stream {
-                try? await s.stopCapture()
+                try? await Self.stopStream(s)
                 try? s.removeStreamOutput(self, type: .screen)
                 try? s.removeStreamOutput(self, type: .audio)
             }
@@ -1152,7 +1180,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
         Task {
             if let s = stream {
-                try? await s.stopCapture()
+                try? await Self.stopStream(s)
                 try? s.removeStreamOutput(self, type: .screen)
                 try? s.removeStreamOutput(self, type: .audio)
             }
