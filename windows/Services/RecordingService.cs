@@ -86,7 +86,21 @@ public sealed class RecordingService : IDisposable
     public Task CaptureCompletion => _captureTask ?? Task.CompletedTask;
     public string? StopReason { get; private set; }
 
-    public static int MaxFramesFor(RecordingFormat format) => format == RecordingFormat.Gif ? 540 : 1200;
+    public const int GifMaxDurationSeconds = 60;
+    public const long MinimumFreeBytes = 256L * 1024 * 1024;
+
+    public static bool HasRecordingDiskSpace(int width, int height)
+    {
+        string? root = Path.GetPathRoot(Path.GetTempPath());
+        if (string.IsNullOrEmpty(root)) return true;
+        // Reserve enough space for several worst-case raw frames as well as finalization.
+        long reserve = Math.Max(MinimumFreeBytes, (long)width * height * 4 * 8);
+        try { return new DriveInfo(root).AvailableFreeSpace >= reserve; }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return true; }
+    }
+
+    public static bool ShouldStopForDuration(RecordingFormat format, long elapsedMs) =>
+        format == RecordingFormat.Gif && elapsedMs >= GifMaxDurationSeconds * 1000L;
 
     public RecordingService(RecordingOptions options)
     {
@@ -103,6 +117,9 @@ public sealed class RecordingService : IDisposable
         int capW = Math.Max(16, rect.Width & ~1);
         int capH = Math.Max(16, rect.Height & ~1);
 
+        if (!HasRecordingDiskSpace(capW, capH))
+            throw new IOException("临时目录磁盘空间不足，无法开始录制。");
+
         _captureBmp = new Bitmap(capW, capH, PixelFormat.Format32bppArgb);
         _captureGraphics = Graphics.FromImage(_captureBmp);
         _workBgra = new byte[capW * capH * 4];
@@ -116,7 +133,7 @@ public sealed class RecordingService : IDisposable
 
         if (_options.Format == RecordingFormat.Gif)
         {
-            _gifEncoder = new FastGif89aEncoder(maxFrames: MaxFramesFor(_options.Format));
+            _gifEncoder = new FastGif89aEncoder(maxFrames: (GifMaxDurationSeconds + 1) * 12);
         }
         else
         {
@@ -132,7 +149,6 @@ public sealed class RecordingService : IDisposable
 
         int fps = _options.Format == RecordingFormat.Gif ? 12 : 24;
         int intervalMs = Math.Max(33, 1000 / fps);
-        int maxFrames = MaxFramesFor(_options.Format);
 
         _captureTask = Task.Run(async () =>
         {
@@ -140,12 +156,22 @@ public sealed class RecordingService : IDisposable
             long lastCaptureMs = 0;
             bool hasCaptured = false;
             long lastSuccessMs = 0;
+            long nextDiskCheckMs = 0;
             while (!token.IsCancellationRequested)
             {
-                if (FrameCount >= maxFrames || (_options.Format == RecordingFormat.Gif && wallClock.ElapsedMilliseconds >= 45_000))
+                if (ShouldStopForDuration(_options.Format, wallClock.ElapsedMilliseconds))
                 {
-                    StopReason = "已达到录制上限，自动停止并保存。";
+                    StopReason = "GIF 已录制 60 秒，自动停止并保存。";
                     break;
+                }
+                if (wallClock.ElapsedMilliseconds >= nextDiskCheckMs)
+                {
+                    nextDiskCheckMs = wallClock.ElapsedMilliseconds + 1000;
+                    if (!HasRecordingDiskSpace(capW, capH))
+                    {
+                        StopReason = "临时目录磁盘空间不足，自动停止；请保存已录制内容。";
+                        break;
+                    }
                 }
                 long frameStartMs = wallClock.ElapsedMilliseconds;
                 int actualDelayMs = hasCaptured
