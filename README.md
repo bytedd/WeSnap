@@ -13,7 +13,7 @@
   </p>
 </div>
 
-WeSnap 是一款免费开源、致敬微信截图交互的桌面工具。macOS 使用 Swift、AppKit、ScreenCaptureKit 和 Vision；Windows 使用 .NET 8、WPF、GDI+ 和 Windows 原生媒体/OCR API。截图、标注、录屏、OCR 与水印处理均在本机完成，不依赖云端识别服务或 Electron。
+WeSnap 是一款免费开源、致敬微信截图交互的桌面工具。macOS 使用 Swift、SwiftUI（主界面与菜单栏面板）、AppKit（截图及系统交互）、ScreenCaptureKit 和 Vision；Windows 使用 .NET 8、WPF、GDI+ 和 Windows 原生媒体/OCR API。截图、标注、录屏、OCR 与水印处理均在本机完成，不依赖云端识别服务或 Electron。
 
 > **English:** WeSnap is a free, open-source, native screenshot and screen recording utility for Apple Silicon Macs (macOS 14+) and Windows 10/11 x64. It supports regional capture, privacy masks, GIF and MP4 recording, offline OCR, and customizable watermarks. macOS also supports advanced annotation, in-image text selection and pinned screenshots. WeSnap is not affiliated with Tencent or WeChat.
 
@@ -188,7 +188,7 @@ dotnet test windows/Tests/WeSnap.Windows.Tests.csproj -c Release
 
 ```text
 WeSnap/
-├── Sources/                  # macOS Swift / AppKit
+├── Sources/                  # macOS SwiftUI / AppKit
 │   ├── ScreenCaptureEngine.swift
 │   ├── ScreenRecordingEngine.swift
 │   ├── OverlayWindow.swift
@@ -198,7 +198,10 @@ WeSnap/
 │   ├── GIFRecordingEncoder.swift
 │   ├── MP4ExportCompressor.swift
 │   ├── OCREngine.swift
-│   └── PreferencesWindow.swift
+│   ├── PreferencesWindow.swift   # SwiftUI 窗口桥接与生命周期
+│   ├── PreferencesRootView.swift # SwiftUI 主设置界面
+│   ├── MediaSettingsView.swift   # 水印与录制
+│   └── MenuBarPanelView.swift    # SwiftUI 菜单栏面板
 ├── Tests/                    # macOS 测试与性能基准
 ├── windows/                  # Windows .NET 8 / WPF
 │   ├── UI/                   # 截图、设置、录屏控制栏

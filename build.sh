@@ -31,6 +31,7 @@ mkdir -p "${MACOS_DIR}" "${RES_DIR}"
 
 FRAMEWORKS=(
   -framework Cocoa
+  -framework SwiftUI
   -framework Carbon
   -framework ScreenCaptureKit
   -framework Vision
