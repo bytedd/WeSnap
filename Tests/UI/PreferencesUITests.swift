@@ -72,6 +72,33 @@ enum PreferencesUITests {
             }
         }
 
+        r.register(.ui, "PreferencesWindow: rapid tab switching keeps window and native preview instances stable") {
+            let win = PreferencesWindow(onStartCapture: {}, visibleFrame: fixedScreen)
+            defer { win.close() }
+            win.orderFront(nil)
+            win.settingsModel.selectTab(.media)
+            waitForLayout(win, keys: ["page", "watermarkPreview", "watermarkCard", "footer"])
+            let root = try require(win.contentView)
+            let preview = try require(findView(in: root, identifier: "prefs.wmPreviewView") as? WatermarkPreviewView,
+                                      "Native preview must be mounted")
+            let originalFrame = win.frame
+            let originalBounds = root.bounds
+            for _ in 0..<6 {
+                win.settingsModel.selectTab(.general)
+                root.layoutSubtreeIfNeeded()
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                expectEqual(win.frame, originalFrame, "Switching to General must not resize the native window")
+                expectEqual(root.bounds, originalBounds)
+                win.settingsModel.selectTab(.media)
+                root.layoutSubtreeIfNeeded()
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                expectEqual(win.frame, originalFrame, "Switching to Media must not resize the native window")
+                expect(findView(in: root, identifier: "prefs.wmPreviewView") === preview,
+                       "Watermark preview must be retained rather than re-created on tab change")
+            }
+            try assertShell(win)
+        }
+
         r.register(.ui, "PreferencesWindow: compact display scrolls content, keeps footer on screen") {
             let screen = NSRect(x: 0, y: 0, width: 520, height: 580)
             let win = PreferencesWindow(onStartCapture: {}, visibleFrame: screen)
