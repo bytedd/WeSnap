@@ -138,10 +138,12 @@ enum GIFEncoderTests {
                 expect(enc.writeGIF(to: url, preset: .original))
                 let src = try require(CGImageSourceCreateWithURL(url as CFURL, nil))
                 expectEqual(CGImageSourceGetCount(src), 2)
+                @MainActor
                 func delay(_ index: Int) throws -> Double {
                     let props = try require(CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [String: Any])
                     let gif = try require(props[kCGImagePropertyGIFDictionary as String] as? [String: Any])
-                    return try require(gif[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double)
+                    return try require((gif[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double)
+                        ?? (gif[kCGImagePropertyGIFDelayTime as String] as? Double))
                 }
                 expectClose(try delay(0), 5, accuracy: 0.02)
                 expectClose(try delay(1), 2, accuracy: 0.02)
