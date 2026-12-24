@@ -13,6 +13,8 @@ public partial class App : System.Windows.Application
     public static bool IsShuttingDown { get; private set; }
 
     private Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _reopenEvent;
+    private RegisteredWaitHandle? _reopenWait;
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ContextMenuStrip? _trayMenu;
     private HotKeyService? _hotKeyService;
@@ -29,14 +31,22 @@ public partial class App : System.Windows.Application
         {
             _singleInstanceMutex.Dispose();
             _singleInstanceMutex = null;
-            System.Windows.MessageBox.Show(
-                "WeSnap 已在后台运行，请点击系统托盘图标或按 Ctrl + Alt + A 开始截图。",
-                "WeSnap 已运行",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+            try
+            {
+                using var reopen = EventWaitHandle.OpenExisting(@"Local\WeSnap.Windows.Reopen");
+                reopen.Set();
+            }
+            catch (WaitHandleCannotBeOpenedException)
+            {
+                System.Windows.MessageBox.Show("WeSnap 已在后台运行。", "WeSnap 已运行");
+            }
             Shutdown();
             return;
         }
+
+        _reopenEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WeSnap.Windows.Reopen");
+        _reopenWait = ThreadPool.RegisterWaitForSingleObject(_reopenEvent, (_, _) =>
+            Dispatcher.BeginInvoke(new Action(ShowPreferences)), null, Timeout.Infinite, false);
 
         SessionEnding += (_, _) => IsShuttingDown = true;
 
@@ -47,6 +57,17 @@ public partial class App : System.Windows.Application
         };
 
         SetupTrayIcon(settings.ShowTrayIcon);
+        bool warnedPersistence = false;
+        settings.PersistenceFailed += () =>
+        {
+            if (warnedPersistence) return;
+            warnedPersistence = true;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                System.Windows.MessageBox.Show("设置无法写入磁盘，本次运行有效但重启后可能丢失。", "WeSnap 设置保存失败");
+                warnedPersistence = false;
+            }));
+        };
 
         _hotKeyService = new HotKeyService();
         _hotKeyService.HotKeyPressed += () => Dispatcher.Invoke(StartCapture);
@@ -125,12 +146,19 @@ public partial class App : System.Windows.Application
     {
         if (_activeOverlay != null) return;
         _prefsWindow?.Hide();
-
-        var overlay = new CaptureOverlayWindow(() => Dispatcher.BeginInvoke(ShowPreferences));
-        overlay.Closed += (_, _) => _activeOverlay = null;
-        _activeOverlay = overlay;
-        overlay.Show();
-        overlay.Activate();
+        try
+        {
+            var overlay = new CaptureOverlayWindow(() => Dispatcher.BeginInvoke(ShowPreferences));
+            overlay.Closed += (_, _) => _activeOverlay = null;
+            _activeOverlay = overlay;
+            overlay.Show();
+            overlay.Activate();
+        }
+        catch (Exception ex)
+        {
+            _activeOverlay = null;
+            System.Windows.MessageBox.Show($"截图失败：{ex.Message}", "WeSnap");
+        }
     }
 
     public void RequestShutdown()
@@ -144,6 +172,8 @@ public partial class App : System.Windows.Application
         IsShuttingDown = true;
         try { _activeOverlay?.Close(); } catch { }
         _activeOverlay = null;
+        _reopenWait?.Unregister(null);
+        _reopenEvent?.Dispose();
         _hotKeyService?.Dispose();
         _hotKeyService = null;
         if (_trayIcon != null)
