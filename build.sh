@@ -10,7 +10,11 @@ RES_DIR="${CONTENTS}/Resources"
 
 VERSION_STR="${VERSION:-$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION")}"
 BUILD_NUM="${BUILD_NUMBER:-1}"
-ARCH_MODE="${ARCH:-universal}" # universal | arm64 | x86_64
+ARCH_MODE="${ARCH:-arm64}"
+if [[ "${ARCH_MODE}" != "arm64" ]]; then
+  echo "错误：WeSnap macOS 仅支持 Apple Silicon (arm64)，不再支持 ARCH=${ARCH_MODE}" >&2
+  exit 1
+fi
 MIN_MACOS="14.0"
 
 echo "==> 构建 ${APP_NAME} v${VERSION_STR} (build ${BUILD_NUM}, arch=${ARCH_MODE}, macOS ${MIN_MACOS}+)"
@@ -65,19 +69,7 @@ compile_arch() {
     -o "${out_bin}"
 }
 
-if [[ "${ARCH_MODE}" == "universal" ]]; then
-  TMP_BIN_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_BIN_DIR}"' EXIT
-  compile_arch "arm64" "${TMP_BIN_DIR}/${APP_NAME}-arm64"
-  compile_arch "x86_64" "${TMP_BIN_DIR}/${APP_NAME}-x86_64"
-  echo "==> 合并 Universal Binary (arm64 + x86_64)..."
-  lipo -create \
-    "${TMP_BIN_DIR}/${APP_NAME}-arm64" \
-    "${TMP_BIN_DIR}/${APP_NAME}-x86_64" \
-    -output "${MACOS_DIR}/${APP_NAME}"
-else
-  compile_arch "${ARCH_MODE}" "${MACOS_DIR}/${APP_NAME}"
-fi
+compile_arch "arm64" "${MACOS_DIR}/${APP_NAME}"
 
 echo "==> 写入 Info.plist 与图标资源..."
 cp "${PROJECT_DIR}/Resources/Info.plist" "${CONTENTS}/Info.plist"

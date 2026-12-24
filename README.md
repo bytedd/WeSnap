@@ -16,13 +16,13 @@
 
 WeSnap 是一款使用 **纯原生 Swift + AppKit** 开发的 macOS 系统级截图工具，复刻了微信截图的核心交互体验，并内置**离线 OCR 提取文字（自动换行且保留原排版）**、**悬浮贴图置顶**与**现代化设置控制面板**。无需联网、不依赖云端 AI、仅需单一「屏幕录制」权限，无第三方框架臃肿体积，开箱即用。
 
-> **English:** WeSnap is a lightweight, fully offline screenshot, annotation, and OCR utility for macOS 14+, built with native Swift and AppKit. No cloud, no Electron, no third-party frameworks. If you find it useful, a ⭐ helps others discover it.
+> **English:** WeSnap is a lightweight, fully offline screenshot, annotation, and OCR utility for Apple Silicon Macs running macOS 14+, built with native Swift and AppKit. No cloud, no Electron, no third-party frameworks. If you find it useful, a ⭐ helps others discover it.
 >
 > **WeSnap** 是一款开源免费、纯原生、完全离线的 macOS 截图与标注工具：支持微信风格框选截图、马赛克、箭头与文字标注、离线 OCR 文字识别、贴图置顶，适合注重隐私与效率的 macOS 用户。与腾讯 / 微信官方无关，仅致敬其交互体验。
 
 ## 为什么选择 WeSnap
 
-- **原生轻量**：纯 Swift + AppKit，单个 Universal Binary 同时支持 Apple Silicon 与 Intel，无 Electron、无第三方运行时。
+- **原生轻量**：纯 Swift + AppKit，仅面向 Apple Silicon 的原生 arm64 二进制，无 Electron、无第三方运行时。
 - **隐私优先**：截屏、马赛克、OCR 全部在本机完成，不上传截图、不调用云端 AI，断网也能用。
 - **顺手高效**：微信风格选区与标注、放大镜取色、离线 OCR 自动换行、贴图置顶对照，截图后的每一步都不用切换应用。
 - **开源免费**：MIT License，源码完整开放，一行命令即可自行编译，欢迎 Issue 与 PR。
@@ -32,7 +32,7 @@ WeSnap 是一款使用 **纯原生 Swift + AppKit** 开发的 macOS 系统级截
 | 项目 | 要求 |
 | :--- | :--- |
 | **最低系统版本** | **macOS 14.0 (Sonoma) 及以上**（基于苹果原生 `ScreenCaptureKit` 截屏接口与 `Vision` 离线文字识别框架） |
-| **支持芯片架构** | **Universal Binary**（原生同时支持 Apple Silicon M1–M4 与 Intel Mac） |
+| **支持芯片架构** | **Apple Silicon（arm64，M 系列）**，不支持 Intel Mac |
 | **系统权限** | **仅需「屏幕录制」权限**（无需辅助功能权限） |
 | **网络要求** | **完全离线运行**（所有截屏、马赛克与 OCR 均在本机完成） |
 
@@ -71,7 +71,7 @@ xattr -cr /Applications/WeSnap.app
 
 ### 方式二：本地源码编译与打包 DMG
 
-需要已安装 Xcode 或 Xcode Command Line Tools（`xcode-select --install`）：
+需要 Apple Silicon Mac，并安装 Xcode 或 Xcode Command Line Tools（`xcode-select --install`）。目标兼容基线为 Swift 5.10（Xcode 15.4）及以上。安装 DMG 无需安装开发工具。
 
 ```bash
 git clone https://github.com/bytedd/WeSnap.git
@@ -80,14 +80,14 @@ cd WeSnap
 # 运行自动化单元测试
 ./scripts/run-tests.sh
 
-# 仅编译 WeSnap.app（默认 Universal Binary）
+# 仅编译 WeSnap.app（Apple Silicon arm64）
 ./build.sh
 
 # 编译并打包为可分发的 .dmg（输出至 dist/ 目录）
 ./scripts/package-dmg.sh
 ```
 
-> 仅编译当前本机架构（更快）：`ARCH=arm64 ./build.sh`
+> 仅构建 arm64，已不再生成 Intel 或 Universal Binary。
 
 ## 首次使用权限配置
 
@@ -111,7 +111,7 @@ macOS 会将权限绑定到应用签名指纹。使用临时签名（`-`）重�
 
 本仓库内置 [`.github/workflows/build-dmg.yml`](.github/workflows/build-dmg.yml)，所有版本号统一由根目录 [`VERSION`](VERSION) 文件维护：
 
-- **每次推送到 `main` 分支**：GitHub Actions 自动在 macOS runner 上编译 Universal Binary、运行测试、打包 `.dmg` 与 `.sha256` 校验文件，既上传为 **Actions Artifact**，也自动更新 `nightly` 预发布版本中的最新 DMG。
+- **每次推送到 `main` 分支**：GitHub Actions 自动在 macOS arm64 runner 上编译 Apple Silicon 二进制、运行测试、打包 `.dmg` 与 `.sha256` 校验文件，既上传为 **Actions Artifact**，也自动更新 `nightly` 预发布版本中的最新 DMG。
 - **推送版本标签（如 `v1.0.0`）**：自动创建正式 **GitHub Release** 并附上对应版本号的 `.dmg` 安装包与 SHA-256 校验值。
 
 发布新版本只需三步：
@@ -156,4 +156,4 @@ WeSnap/
 
 ## 关键词 / Keywords
 
-`macOS 截图工具` · `微信截图` · `截屏软件` · `离线 OCR` · `文字识别` · `屏幕标注` · `马赛克` · `贴图置顶` · `Swift` · `AppKit` · `ScreenCaptureKit` · `Vision` · `Universal Binary` · `开源免费` · `隐私安全` · `macOS screenshot tool` · `offline OCR` · `annotation` · `open source`
+`macOS 截图工具` · `微信截图` · `截屏软件` · `离线 OCR` · `文字识别` · `屏幕标注` · `马赛克` · `贴图置顶` · `Swift` · `AppKit` · `ScreenCaptureKit` · `Vision` · `Apple Silicon` · `开源免费` · `隐私安全` · `macOS screenshot tool` · `offline OCR` · `annotation` · `open source`
