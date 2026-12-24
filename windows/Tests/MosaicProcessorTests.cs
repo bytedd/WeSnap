@@ -23,7 +23,8 @@ public sealed class MosaicProcessorTests
             new MosaicProcessor.MaskRegion(new Rectangle(10, 10, 80, 80), IsSolid: false, Color.Black, BlockSize: 16),
             new MosaicProcessor.MaskRegion(new Rectangle(30, 30, 40, 40), IsSolid: true, solidRed, BlockSize: 16)
         };
-        MosaicProcessor.ApplyMaskRegions(bmp, regions);
+        // Even if the user draws a pixel mosaic after a solid mask, solid must win.
+        MosaicProcessor.ApplyMaskRegions(bmp, regions.Reverse());
 
         var center = bmp.GetPixel(50, 50);
         Assert.Equal(solidRed.R, center.R);
@@ -44,7 +45,7 @@ public sealed class MosaicProcessorTests
 
         var mixedRegions = new[]
         {
-            new MosaicProcessor.MaskRegion(new Rectangle(-20, -20, 21, 21), IsSolid: false, Color.Black, BlockSize: 16), // clips to 1x1 -> skipped
+            new MosaicProcessor.MaskRegion(new Rectangle(-20, -20, 21, 21), IsSolid: false, Color.Black, BlockSize: 16), // clips to 1x1 -> opaque fallback
             new MosaicProcessor.MaskRegion(new Rectangle(16, 16, 64, 64), IsSolid: false, Color.Black, BlockSize: 16),
             new MosaicProcessor.MaskRegion(new Rectangle(32, 32, 32, 32), IsSolid: true, Color.FromArgb(255, 33, 150, 242), BlockSize: 16)
         };
@@ -52,9 +53,12 @@ public sealed class MosaicProcessorTests
         MosaicProcessor.ApplyMaskRegionsInPlaceBgra(b, w, h, mixedRegions);
 
         // Outside ROI untouched
-        Assert.Equal(120, a[0]);
-        Assert.Equal(120, a[1]);
-        Assert.Equal(120, a[2]);
+        Assert.Equal(0, a[0]);
+        Assert.Equal(0, a[1]);
+        Assert.Equal(0, a[2]);
+        Assert.Equal(120, a[4]);
+        Assert.Equal(120, a[5]);
+        Assert.Equal(120, a[6]);
 
         // Center covered by top solid mask has exact BGRA (242, 150, 33, 255)
         int cOff = (48 * w + 48) * 4;

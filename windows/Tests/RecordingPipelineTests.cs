@@ -22,7 +22,22 @@ public sealed class RecordingPipelineTests
 
         Assert.True(gifOpts.IsWatermarkActive);
         Assert.False(mp4Opts.IsWatermarkActive);
-        Assert.True(forcedMp4.IsWatermarkActive);
+        Assert.False(forcedMp4.IsWatermarkActive);
+        Assert.False(RecordingService.ShouldStopForDuration(RecordingFormat.Gif, 59_999));
+        Assert.True(RecordingService.ShouldStopForDuration(RecordingFormat.Gif, 60_000));
+        Assert.False(RecordingService.ShouldStopForDuration(RecordingFormat.Mp4, long.MaxValue));
+    }
+
+    [Fact]
+    public void ThinMask_IsRoundedOutward()
+    {
+        var opts = new RecordingOptions
+        {
+            MaskRegions = { new RecordingMaskRegion(new RectangleF(0.96f, 0.96f, 0.04f, 0.04f), true, Color.Black) }
+        };
+        var regions = RecordingService.ComputePixelMaskRegions(16, 16, opts);
+        Assert.NotNull(regions);
+        Assert.Equal(new Rectangle(15, 15, 1, 1), Assert.Single(regions).Bounds);
     }
 
     [Theory]
