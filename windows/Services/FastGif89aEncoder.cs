@@ -68,9 +68,9 @@ public sealed class FastGif89aEncoder : IDisposable
             {
                 int x = Math.Min(width - 1, gx * stepX + (stepX >> 1));
                 int off = rowOff + x * 4;
-                ulong packed = (ulong)(bgra[off] >> 3)
-                    | ((ulong)(bgra[off + 1] >> 3) << 5)
-                    | ((ulong)(bgra[off + 2] >> 3) << 10);
+                ulong packed = ((ulong)bgra[off] >> 3)
+                    | (((ulong)bgra[off + 1] >> 3) << 5)
+                    | (((ulong)bgra[off + 2] >> 3) << 10);
                 hash ^= packed;
                 hash *= 1099511628211UL;
             }
