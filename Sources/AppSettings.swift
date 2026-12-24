@@ -16,7 +16,13 @@ final class AppSettings: @unchecked Sendable {
 
     static let watermarkConfigDidChangeNotification = Notification.Name("WeSnap.WatermarkConfigDidChange")
 
-    var onMenuBarVisibilityChanged: (@MainActor (Bool) -> Void)?
+    // The callback is registered/read under the settings lock and invoked on MainActor.
+    // Explicit @Sendable is required by Swift 5 compilers when captured by Task.
+    private var menuBarVisibilityCallback: (@MainActor @Sendable (Bool) -> Void)?
+    var onMenuBarVisibilityChanged: (@MainActor @Sendable (Bool) -> Void)? {
+        get { lock.withLock { menuBarVisibilityCallback } }
+        set { lock.withLock { menuBarVisibilityCallback = newValue } }
+    }
 
     private let lock = NSLock()
     private var defaults: UserDefaults = .standard
@@ -130,11 +136,12 @@ final class AppSettings: @unchecked Sendable {
     var showMenuBarIcon: Bool {
         get { lock.withLock { cachedShowMenuBarIcon } }
         set {
-            lock.withLock {
+            let callback = lock.withLock {
                 cachedShowMenuBarIcon = newValue
                 defaults.set(newValue, forKey: Self.showMenuBarIconKey)
+                return menuBarVisibilityCallback
             }
-            if let callback = onMenuBarVisibilityChanged {
+            if let callback = callback {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated { callback(newValue) }
                 } else {
