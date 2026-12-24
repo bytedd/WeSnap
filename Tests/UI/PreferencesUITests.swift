@@ -20,14 +20,15 @@ enum PreferencesUITests {
             auditViewHierarchy(root, context: "PreferencesWindow.General")
             assertNoSiblingOverlap(in: root, context: "PreferencesWindow.General.root")
 
-            let lowestY = root.subviews.filter { !$0.isHidden }.map(\.frame.minY).min() ?? -1
+            let lowestY = root.subviews.filter { !$0.isHidden }.map { layoutAuditRect($0).minY }.min() ?? -1
             expect(lowestY >= 14.0, "Bottom-most control must keep >= 14pt margin (got \(lowestY)pt)")
 
             // Quit button located semantically by accessibilityIdentifier
             let quitBtn = try require(findView(in: root, identifier: "prefs.quitButton") as? NSButton, "Quit button must exist")
             expect(!quitBtn.isHidden, "Main window Quit button must be visible")
-            expect(quitBtn.frame.minX > root.bounds.midX, "Quit button must sit in the right half")
-            expect(quitBtn.frame.minY >= 10 && quitBtn.frame.maxY < root.bounds.midY, "Quit button must sit in bottom footer")
+            let quitRect = layoutAuditRect(quitBtn)
+            expect(quitRect.minX > root.bounds.midX, "Quit button must sit in the right half")
+            expect(quitRect.minY >= 10 && quitRect.maxY < root.bounds.midY, "Quit button must sit in bottom footer")
 
             // 2. Switch to Media tab via accessibilityIdentifier & audit all 3 watermark kinds
             let tabControl = try require(findView(in: root, identifier: "prefs.tabControl") as? NSSegmentedControl, "Tab switcher must exist")
