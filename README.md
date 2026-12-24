@@ -1,159 +1,220 @@
 <div align="center">
-  <img src="assets/icon.png" width="128" height="128" alt="WeSnap Logo" />
+  <img src="assets/icon.png" width="112" height="112" alt="WeSnap Logo" />
   <h1>WeSnap</h1>
-  <p><strong>轻量、纯粹、完全离线的 macOS 微信风格原生截图工具</strong></p>
-  <p>截屏 · 标注 · 马赛克 · 离线 OCR · 悬浮贴图</p>
+  <p><strong>轻量、原生、离线的 macOS 与 Windows 截图录屏工具</strong></p>
+  <p>截图 · 标注 · 隐私遮罩 · GIF / MP4 录屏 · 离线 OCR · 水印</p>
   <p>
     <a href="https://github.com/bytedd/WeSnap/releases"><img src="https://img.shields.io/github/v/release/bytedd/WeSnap?display_name=tag&label=release&color=2ea44f" alt="Release" /></a>
     <a href="https://github.com/bytedd/WeSnap/actions/workflows/build-dmg.yml"><img src="https://img.shields.io/github/actions/workflow/status/bytedd/WeSnap/build-dmg.yml?branch=main&label=build" alt="Build" /></a>
-    <a href="https://github.com/bytedd/WeSnap/blob/main/LICENSE"><img src="https://img.shields.io/github/license/bytedd/WeSnap?color=blue" alt="MIT License" /></a>
-    <img src="https://img.shields.io/badge/macOS-14.0%2B-black?logo=apple" alt="macOS 14.0+" />
+    <img src="https://img.shields.io/badge/macOS-14%2B%20arm64-black?logo=apple" alt="macOS 14+ arm64" />
+    <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows" alt="Windows 10/11 x64" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT License" /></a>
     <a href="https://github.com/bytedd/WeSnap/stargazers"><img src="https://img.shields.io/github/stars/bytedd/WeSnap?style=social" alt="GitHub Stars" /></a>
   </p>
 </div>
 
----
+WeSnap 是一款免费开源、致敬微信截图交互的桌面工具。macOS 使用 Swift、AppKit、ScreenCaptureKit 和 Vision；Windows 使用 .NET 8、WPF、GDI+ 和 Windows 原生媒体/OCR API。截图、标注、录屏、OCR 与水印处理均在本机完成，不依赖云端识别服务或 Electron。
 
-WeSnap 是一款使用 **纯原生 Swift + AppKit** 开发的 macOS 系统级截图工具，复刻了微信截图的核心交互体验，并内置**离线 OCR 提取文字（自动换行且保留原排版）**、**悬浮贴图置顶**与**现代化设置控制面板**。无需联网、不依赖云端 AI、仅需单一「屏幕录制」权限，无第三方框架臃肿体积，开箱即用。
+> **English:** WeSnap is a free, open-source, native screenshot and screen recording utility for Apple Silicon Macs (macOS 14+) and Windows 10/11 x64. It supports regional capture, privacy masks, GIF and MP4 recording, offline OCR, and customizable watermarks. macOS also supports advanced annotation, in-image text selection and pinned screenshots. WeSnap is not affiliated with Tencent or WeChat.
 
-> **English:** WeSnap is a lightweight, fully offline screenshot, annotation, and OCR utility for Apple Silicon Macs running macOS 14+, built with native Swift and AppKit. No cloud, no Electron, no third-party frameworks. If you find it useful, a ⭐ helps others discover it.
->
-> **WeSnap** 是一款开源免费、纯原生、完全离线的 macOS 截图与标注工具：支持微信风格框选截图、马赛克、箭头与文字标注、离线 OCR 文字识别、贴图置顶，适合注重隐私与效率的 macOS 用户。与腾讯 / 微信官方无关，仅致敬其交互体验。
+## 下载与安装
 
-## 为什么选择 WeSnap
+前往 [GitHub Releases](https://github.com/bytedd/WeSnap/releases) 下载对应平台的安装包。开发版构建可在 [GitHub Actions](https://github.com/bytedd/WeSnap/actions/workflows/build-dmg.yml) 查看。
 
-- **原生轻量**：纯 Swift + AppKit，仅面向 Apple Silicon 的原生 arm64 二进制，无 Electron、无第三方运行时。
-- **隐私优先**：截屏、马赛克、OCR 全部在本机完成，不上传截图、不调用云端 AI，断网也能用。
-- **顺手高效**：微信风格选区与标注、放大镜取色、离线 OCR 自动换行、贴图置顶对照，截图后的每一步都不用切换应用。
-- **开源免费**：MIT License，源码完整开放，一行命令即可自行编译，欢迎 Issue 与 PR。
-
-## 系统要求
-
-| 项目 | 要求 |
-| :--- | :--- |
-| **最低系统版本** | **macOS 14.0 (Sonoma) 及以上**（基于苹果原生 `ScreenCaptureKit` 截屏接口与 `Vision` 离线文字识别框架） |
-| **支持芯片架构** | **Apple Silicon（arm64，M 系列）**，不支持 Intel Mac |
-| **系统权限** | **仅需「屏幕录制」权限**（无需辅助功能权限） |
-| **网络要求** | **完全离线运行**（所有截屏、马赛克与 OCR 均在本机完成） |
-
-## 核心功能
-
-- **智能选区与零开销像素取色**：鼠标悬停自动识别窗口高亮，单击选中或拖拽自由框选；支持 8 方向精准缩放与拖拽移动；自带 O(1) 像素放大镜实时显示光标处 HEX 色值。
-- **微信风格纯白浅色标注工具栏**：矩形、椭圆、箭头、画笔、按需渲染马赛克（纯 CoreGraphics 像素化）、文字输入；支持 3 档粗细/字号、6 种经典配色与无限步撤销/重做；鼠标悬停按钮 **1 秒**自动弹出中文功能说明气泡。
-- **图片文字直接划选复制（Live Text 风格）+ 离线提取文字面板**：选区完成后自动在后台离线调用 macOS Vision 框架识别中英文文字位置；鼠标移到截图文字上自动切换为编辑光标（I-beam），可直接在图片上拖动高亮划选（支持单行、跨多行、反向拖选及双击选中整行）并点击浮动 **「复制文字」** 一键复制；点击工具栏「提取文字」可瞬间复用结果展开右侧完整面板，**完整自动换行不截断**并保留原段落与缩进。
-- **悬浮贴图置顶**：将截图钉在桌面最上层方便对照，支持拖拽、滚轮缩放（25%–400%）、右键调整透明度/复制/保存/提取文字。
-- **系统级设置面板与无感后台模式**：
-  - **开机自动启动**：基于原生 `SMAppService.mainApp` 注册登录项。
-  - **开机启动时是否展示主界面**：关闭后开机静默驻留后台。
-  - **是否在菜单栏显示图标**：关闭后隐藏菜单栏图标，作为系统级隐形截图工具运行；随时在「应用程序」或 Spotlight 点开 WeSnap 即可唤起设置面板。
-  - **现代 macOS 快捷键录制器**：默认未设置快捷键，点击录制框直接按下任意组合键即可生效；旁边提供 **`设为 ⌃⌘A`** 一键按钮快速设为微信同款快捷键。
-
-## 快捷键一览
-
-为避免与系统或其他应用产生快捷键冲突，WeSnap 全软件仅保留两项快捷键：
-
-| 场景 | 快捷键 | 说明 |
+| 平台 | 系统要求 | 安装方式 |
 | :--- | :--- | :--- |
-| 全局截图 | 自定义（可一键设为 `⌃⌘A`） | 唤起截图（在设置面板中点击录制，默认未设置） |
-| 主界面 | `⌘Q` | 标准 macOS 退出快捷键，彻底退出 WeSnap |
+| macOS | macOS 14.0 Sonoma 及以上，Apple Silicon（M 系列 / arm64） | 下载 `.dmg`，双击后将 `WeSnap.app` 拖入「应用程序」 |
+| Windows | Windows 10 2004（Build 19041）及以上，或 Windows 11；x64 | 下载 `*-win-x64.zip`，完整解压后直接运行 `WeSnap.exe` |
 
-## 安装与使用
+- macOS 不再提供 Intel 版或 Universal Binary。
+- Windows 使用独立发布的单文件程序，不需要额外安装 .NET 8 运行时。离线 OCR 需要系统内已安装可用的识别语言包。
+- Releases 中旧版本的实际功能以对应版本为准。本 README 描述当前源码。
+- 安装包附有 SHA-256 校验文件，可在安装前核对。
 
-### 方式一：下载 DMG 安装包（推荐）
+## 功能一览
 
-1. 前往本仓库右侧的 **Releases** 页面，或进入 **Actions → Build & Package DMG** 下载最新构建的 `WeSnap-v*.dmg`。
-2. 双击打开 `.dmg`，将 **WeSnap.app** 拖入 **Applications（应用程序）** 文件夹。
-3. 首次打开若遇到 macOS 提示“无法验证开发者”（开源项目未购买 Apple 付费公证签名），在终端执行一次以下命令即可正常打开：
+| 功能 | macOS | Windows |
+| :--- | :--- | :--- |
+| 自由框选、PNG 保存、复制到剪贴板 | ✅ | ✅ |
+| 智能窗口识别、8 方向调整选区、放大镜 / HEX 取色 | ✅ | — |
+| 矩形、椭圆、箭头、画笔、文字标注 | ✅ | — |
+| 标注移动、撤销 / 重做 | ✅ | — |
+| 像素马赛克、彩色实心遮罩 | ✅ 画笔涂抹 | ✅ 矩形遮罩 |
+| 离线 OCR | ✅ Vision，支持排版及图片内划选 | ✅ Windows OCR，识别后复制文本 |
+| 悬浮贴图置顶 | ✅ | — |
+| GIF 区域录屏（静音） | ✅ 最长 60 秒 | ✅ 最长 60 秒 |
+| MP4 区域录屏（静音） | ✅ 无固定时长上限 | ✅ 无固定时长上限 |
+| MP4 系统音频 | ✅ 可选 | 暂不支持 |
+| 文字 / Emoji / 图片水印 | ✅ | ✅ |
+| 系统托盘 / 菜单栏、开机自启、后台运行 | ✅ | ✅ |
+
+两端针对系统特点使用不同的原生实现，不要求功能完全一致。
+
+## 使用指南
+
+### 1. 截图与标注
+
+1. 通过菜单栏 / 系统托盘、设置中的「立即截图」或全局快捷键唤起截图。
+2. 拖动鼠标选择区域。macOS 也支持悬停高亮窗口、单击锁定窗口，选区可继续移动或缩放。
+3. 在工具栏选择标注、马赛克、实心遮罩或其他功能。
+4. 点击「完成」复制截图，或点击「保存」导出 PNG；取消保存可返回截图编辑。按 Esc 退出本次截图。
+
+macOS 支持 3 档粗细或字号、6 种配色、撤销和重做、已有标注拖动，以及截图后悬浮贴图（拖拽、滚轮缩放、透明度、复制、保存和 OCR）。
+
+### 2. GIF 与 MP4 区域录屏
+
+在截图界面框选区域后，点击「GIF」或「MP4」。录制时可通过浮动控制栏停止保存或取消。
+
+| 配置 | GIF | MP4 |
+| :--- | :--- | :--- |
+| 最长时长 | 两端均为 **60 秒**，到达上限自动停止 | 两端均**无固定时长或帧数上限** |
+| 目标采集帧率 | 12 fps | macOS 30 fps / Windows 24 fps |
+| 音频 | 静音 | macOS 可选系统音频；Windows 静音 |
+| 导出质量 | 原画 / 均衡 / 高压缩 | 原画 / 均衡 / 高压缩 |
+
+- 实际采集帧率受屏幕变化、系统负载和编码能力影响；导出采用差异帧及时间戳处理，不代表固定播放帧率。
+- MP4 长时间录制受可用磁盘空间、系统稳定性等实际资源限制，不代表无限存储。临时目录空间不足时会尝试安全停止并保存可恢复的内容。
+- 原画、均衡和高压缩为质量档位，不是固定的文件体积百分比；尺寸、码率及帧数策略因格式而异。
+- 导出失败时可重新选择目标路径；不要关闭程序或主动取消尚未保存的录制。异常断电、进程崩溃或写入失败时无法保证所有帧可恢复。
+- 录制会根据截图中配置的马赛克、实心遮罩和水印处理区域；普通矩形、箭头、文字等截图标注不随录屏输出。
+
+### 3. 隐私遮罩和离线 OCR
+
+- **像素马赛克**：采用像素化和随机色彩扰动降低视觉辨识度，不保证敏感内容绝对不可推断。
+- **实心遮罩**：选择纯色彻底覆盖敏感区域；同时启用「高安全实心遮罩模式」可让普通马赛克使用实心遮挡。处理密码、密钥、证件号码或个人信息时，建议使用实心遮罩。
+- 预览中遮罩覆盖的敏感区域不应该被后续马赛克重新采样；导出前确认遮挡范围及最终文件。
+- OCR 在本地执行。macOS 支持在未遮罩的图片内直接划选文字，也可打开提取文字面板；存在隐私遮罩时通过遮罩后的图像识别。Windows 则通过系统 OCR 提取并复制选区文字。
+
+### 4. 水印
+
+在「水印与录制」设置中分别为截图、GIF、MP4 开启水印，再选择一种内容类型：
+
+- 文字：内容、字体、字号、颜色、描边；
+- Emoji：表情和大小；
+- 图片：本地图片文件及尺寸。
+
+三类均可调整透明度和默认位置。截图工具栏中的「调整水印」仅影响本次位置和大小，不会修改默认配置，也不会绕过各格式的开启状态。未开启任何格式、内容为空或图片不可用时，调整按钮不可用，实际输出不会绘制占位符。菜单栏 / 托盘还提供总开关。
+
+### 5. 快捷键与后台运行
+
+| 场景 | macOS | Windows |
+| :--- | :--- | :--- |
+| 全局截图 | 默认未设置，可自定义或一键设为 `⌃⌘A` | `Ctrl + Alt + A` |
+| 取消截图 | `Esc` | `Esc` |
+| 退出应用 | `⌘Q` 或设置 / 菜单栏中的退出按钮 | 设置 / 托盘中的退出按钮 |
+
+支持开机自启、是否在启动时显示设置窗口以及隐藏菜单栏 / 托盘图标。隐藏图标后重新打开应用可唤起设置，不需要重复启动进程。
+
+## macOS 权限与签名
+
+首次使用时，在「系统设置 → 隐私与安全性 → 录屏与系统录音」中允许 WeSnap 屏幕录制；不需要辅助功能权限。若需要录制系统音频，按系统提示授权。
+
+当前构建使用本地或临时签名，不提供 Apple 付费公证。请确认下载来源和校验值，再按 macOS 的安全提示允许打开可信应用。
+
+如果重新编译或升级后录屏权限失效，可在系统权限列表移除并重新添加 WeSnap，或重置该应用的屏幕录制授权后重新授权：
 
 ```bash
-xattr -cr /Applications/WeSnap.app
+tccutil reset ScreenCapture com.wesnap.app
 ```
 
-### 方式二：本地源码编译与打包 DMG
+本地开发建议使用固定开发证书减少重复授权：
 
-需要 Apple Silicon Mac，并安装 Xcode 或 Xcode Command Line Tools（`xcode-select --install`）。目标兼容基线为 Swift 5.10（Xcode 15.4）及以上。安装 DMG 无需安装开发工具。
+```bash
+./scripts/setup-local-cert.sh
+./scripts/package-dmg.sh
+```
+
+## 从源码构建
+
+### macOS（Apple Silicon）
+
+需要 Apple Silicon Mac、macOS 14+、Xcode 或 Command Line Tools。兼容基线为 Swift 5.10（Xcode 15.4）及以上；使用 Swift 5 语言模式、完整严格并发检查和 warnings-as-errors。
 
 ```bash
 git clone https://github.com/bytedd/WeSnap.git
 cd WeSnap
 
-# 运行自动化单元测试
+# 运行测试
 ./scripts/run-tests.sh
 
-# 仅编译 WeSnap.app（Apple Silicon arm64）
+# 随机顺序重复运行及性能测试
+./scripts/run-tests.sh --shuffle --repeat 2
+./scripts/run-tests.sh --perf
+
+# 构建 arm64 WeSnap.app
 ./build.sh
 
-# 编译并打包为可分发的 .dmg（输出至 dist/ 目录）
+# 构建并生成 DMG / SHA-256
 ./scripts/package-dmg.sh
 ```
 
-> 仅构建 arm64，已不再生成 Intel 或 Universal Binary。
+产物位于 `WeSnap.app` 和 `dist/`。
 
-## 首次使用权限配置
+### Windows（x64）
 
-只需开启一项权限：打开「系统设置 → 隐私与安全性 → 录屏与系统录音」，勾选 **WeSnap** 即可。
+需要 Windows 10/11 x64、.NET 8 SDK 和 PowerShell（推荐 PowerShell 7）。
 
-### 升级或重新编译后仍提示无权限怎么办？
+```powershell
+git clone https://github.com/bytedd/WeSnap.git
+cd WeSnap
 
-macOS 会将权限绑定到应用签名指纹。使用临时签名（`-`）重新编译覆盖安装后，系统设置里开关虽仍亮着但指向旧版本，可任选以下方式处理：
+# 运行 Windows 自动化测试
+dotnet test windows/Tests/WeSnap.Windows.Tests.csproj -c Release
 
-- **一次性刷新**：在「录屏与系统录音」中选中 WeSnap 点左下角 **`-`** 删除后再点 **`+`** 重新添加，或在终端执行：
-  ```bash
-  tccutil reset ScreenCapture com.wesnap.app
-  ```
-- **本地开发一劳永逸（推荐）**：执行一次本地证书初始化脚本创建 `WeSnap Dev` 代码签名证书，之后每次运行 `./build.sh` 或 `./scripts/package-dmg.sh` 都会自动使用同一证书签名，**重编译覆盖安装永不丢权限**：
-  ```bash
-  ./scripts/setup-local-cert.sh
-  ./scripts/package-dmg.sh
-  ```
+# 构建独立 EXE
+./scripts/build-windows.ps1 -Runtime win-x64
 
-## 自动化打包与版本管理（CI/CD）
-
-本仓库内置 [`.github/workflows/build-dmg.yml`](.github/workflows/build-dmg.yml)，所有版本号统一由根目录 [`VERSION`](VERSION) 文件维护：
-
-- **每次推送到 `main` 分支**：GitHub Actions 自动在 macOS arm64 runner 上编译 Apple Silicon 二进制、运行测试、打包 `.dmg` 与 `.sha256` 校验文件，既上传为 **Actions Artifact**，也自动更新 `nightly` 预发布版本中的最新 DMG。
-- **推送版本标签（如 `v1.0.0`）**：自动创建正式 **GitHub Release** 并附上对应版本号的 `.dmg` 安装包与 SHA-256 校验值。
-
-发布新版本只需三步：
-
-```bash
-echo "1.1.0" > VERSION
-git commit -am "chore: bump version to 1.1.0"
-git tag v1.1.0 && git push origin main --tags
+# 打包 ZIP / SHA-256
+./scripts/package-windows.ps1 -Runtime win-x64
 ```
+
+独立程序位于 `windows/publish/win-x64/WeSnap.exe`，压缩包位于 `dist/`。
+
+## 自动化测试与发布
+
+[CI 工作流](.github/workflows/build-dmg.yml) 分别在 macOS 和 Windows 原生 runner 上执行自动化测试及打包：
+
+- macOS：模块化单元、集成、UI、系统服务及性能测试，验证 arm64 架构与应用签名。
+- Windows：xUnit 测试覆盖配置、马赛克、水印、GIF 编码及 MP4 处理逻辑，生成独立 x64 ZIP。
+- Pull Request：运行测试与打包，上传 Actions Artifacts，不发布 Release。
+- `main` / `master` 推送：双平台构建成功后更新 `nightly` 预发布。
+- `v*` 版本标签：双平台构建成功后创建正式 Release，附 DMG、ZIP 及各自 SHA-256。
+
+自动化测试不等同于真实桌面验收；屏幕权限、多显示器 / 不同 DPI、休眠、系统音频、长时间录制及磁盘异常仍建议在原生设备上验证。
+
+版本号由根目录 [VERSION](VERSION) 维护，具体发布变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 项目结构
 
 ```text
 WeSnap/
-├── Sources/                      # 纯 Swift + AppKit 源码
-│   ├── main.swift                # 应用入口
-│   ├── AppDelegate.swift         # 菜单栏、权限检测、设置项与生命周期管理
-│   ├── WeSnapTheme.swift         # 统一微信浅色设计系统、共享色彩空间与 O(1) 像素取色器
-│   ├── PreferencesWindow.swift   # 现代化设置控制面板与快捷键录制器
-│   ├── HotKeyManager.swift       # Carbon 全局快捷键管理与持久化
-│   ├── ScreenCaptureEngine.swift # ScreenCaptureKit 截屏、窗口检测与 ToastHUD
-│   ├── OverlayWindow.swift       # 全屏选区、Live Text 直接划选、放大镜取色与标注交互
-│   ├── ToolbarView.swift         # 微信风格浮动工具栏、样式子栏与 1 秒悬停提示气泡
-│   ├── AnnotationModels.swift    # 标注模型、O(1) 零拷贝裁剪、紧凑马赛克与 ImageIO 导出
-│   ├── OCREngine.swift           # Vision 离线字符级 OCR（串行防竞态）与自动换行侧边栏
-│   └── PinnedWindow.swift        # 悬浮置顶贴图窗口
-├── Tests/                        # 自动化单元测试套件
-│   └── WeSnapTests.swift         # 渲染、马赛克、ImageIO、取色器、OCR 排版与快捷键测试
-├── Resources/                    # Info.plist 与生成的 AppIcon.icns
-├── assets/                       # 高清透明源图标 icon.png
-├── scripts/                      # 图标生成、本地证书初始化、测试与 DMG 打包脚本
-├── .github/workflows/            # GitHub Actions 自动编译打包 DMG
-├── VERSION                       # 统一版本号来源
-├── build.sh                      # 一键编译打包 .app
-└── LICENSE                       # MIT License
+├── Sources/                  # macOS Swift / AppKit
+│   ├── ScreenCaptureEngine.swift
+│   ├── ScreenRecordingEngine.swift
+│   ├── OverlayWindow.swift
+│   ├── ToolbarView.swift
+│   ├── AnnotationModels.swift
+│   ├── WatermarkEngine.swift
+│   ├── GIFRecordingEncoder.swift
+│   ├── MP4ExportCompressor.swift
+│   ├── OCREngine.swift
+│   └── PreferencesWindow.swift
+├── Tests/                    # macOS 测试与性能基准
+├── windows/                  # Windows .NET 8 / WPF
+│   ├── UI/                   # 截图、设置、录屏控制栏
+│   ├── Services/             # OCR、录屏、马赛克、水印、快捷键
+│   ├── Models/
+│   └── Tests/                # xUnit 测试
+├── scripts/                  # 两端构建、测试及打包脚本
+├── Resources/                # macOS 应用资源
+├── assets/                   # 应用图标
+├── .github/workflows/        # 双平台 CI/CD
+├── VERSION
+└── LICENSE
 ```
 
-## 参与贡献与开源协议
+## 贡献与开源协议
 
-欢迎提交 Issue 或 Pull Request，详情请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。  
-本项目基于 [MIT License](LICENSE) 开源。
+欢迎在 [Issues](https://github.com/bytedd/WeSnap/issues) 提交问题或功能建议，贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 关键词 / Keywords
-
-`macOS 截图工具` · `微信截图` · `截屏软件` · `离线 OCR` · `文字识别` · `屏幕标注` · `马赛克` · `贴图置顶` · `Swift` · `AppKit` · `ScreenCaptureKit` · `Vision` · `Apple Silicon` · `开源免费` · `隐私安全` · `macOS screenshot tool` · `offline OCR` · `annotation` · `open source`
+本项目使用 [MIT License](LICENSE)，与腾讯或微信官方没有关联。
