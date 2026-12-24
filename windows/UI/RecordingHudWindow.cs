@@ -1,4 +1,6 @@
 using System.Windows;
+using System.Runtime.InteropServices;
+using System.Windows.Interop;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -15,17 +17,28 @@ namespace WeSnap.UI;
 public sealed class RecordingHudWindow : Window
 {
     private readonly DispatcherTimer _timer;
-    private readonly DateTime _startTime;
+    private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
     private readonly TextBlock _timerText;
-    private readonly RecordingFormat _format;
-    private readonly TaskCompletionSource<bool> _tcs = new();
+    private readonly TaskCompletionSource<bool> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public Task<bool> Completion => _tcs.Task;
+    public bool IsSafeForCapture
+    {
+        get
+        {
+            UpdateLayout();
+            return _excludedFromCapture || !new Rect(Left, Top, ActualWidth, ActualHeight).IntersectsWith(_captureSelection);
+        }
+    }
+    private readonly Rect _captureSelection;
+    private bool _excludedFromCapture;
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
 
     public RecordingHudWindow(RecordingFormat format, Rect selectionInVirtualDips, Rect virtualBoundsDips)
     {
-        _format = format;
-        _startTime = DateTime.UtcNow;
+        _captureSelection = selectionInVirtualDips;
 
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
@@ -62,7 +75,7 @@ public sealed class RecordingHudWindow : Window
 
         var badge = new TextBlock
         {
-            Text = format == RecordingFormat.Gif ? "GIF 录制中" : "MP4 录制中",
+            Text = format == RecordingFormat.Gif ? "GIF · 最长60秒" : "MP4 录制中",
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(29, 29, 31)),
@@ -121,28 +134,24 @@ public sealed class RecordingHudWindow : Window
         };
         card.MouseLeftButtonDown += (_, _) =>
         {
-            try { DragMove(); } catch { }
+            if (_excludedFromCapture) { try { DragMove(); } catch { } }
         };
         Content = card;
-
+        SourceInitialized += (_, _) => _excludedFromCapture =
+            SetWindowDisplayAffinity(new WindowInteropHelper(this).Handle, 0x11);
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _timer.Tick += (_, _) =>
         {
-            var elapsed = (int)(DateTime.UtcNow - _startTime).TotalSeconds;
+            var elapsed = (int)_clock.Elapsed.TotalSeconds;
             _timerText.Text = $"{elapsed / 60:D2}:{elapsed % 60:D2}";
-            if (_format == RecordingFormat.Gif && elapsed >= 45)
-            {
-                Finish(save: true);
-            }
         };
         _timer.Start();
     }
 
-    private void Finish(bool save)
+    public void Finish(bool save)
     {
         _timer.Stop();
-        _tcs.TrySetResult(save);
-        Close();
+        if (_tcs.TrySetResult(save)) Close();
     }
 
     protected override void OnClosed(EventArgs e)

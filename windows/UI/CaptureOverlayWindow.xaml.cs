@@ -30,6 +30,7 @@ public partial class CaptureOverlayWindow : Window
     private WpfPoint _dragStart;
     private WpfRect _selection = WpfRect.Empty;
     private bool _isSelecting;
+    private int _ocrGeneration;
     private bool _isDrawingMask;
     private bool _isMovingWatermark;
     private bool _isResizingWatermark;
@@ -40,7 +41,7 @@ public partial class CaptureOverlayWindow : Window
 
     private readonly List<MaskMark> _maskMarks = new();
     private System.Drawing.Color _solidMaskColor = System.Drawing.Color.FromArgb(255, 245, 66, 54);
-    private readonly WatermarkSessionOverride _wmOverride = new();
+    private WatermarkSessionOverride _wmOverride = new();
 
     public CaptureOverlayWindow(Action? onOpenPreferences = null)
     {
@@ -105,12 +106,37 @@ public partial class CaptureOverlayWindow : Window
         return new System.Drawing.Rectangle(
             _physVirtualLeft + bmpRect.X,
             _physVirtualTop + bmpRect.Y,
-            Math.Max(16, bmpRect.Width),
-            Math.Max(16, bmpRect.Height));
+            bmpRect.Width,
+            bmpRect.Height);
     }
 
-    private bool ShouldShowWatermark =>
-        AppSettings.Shared.Watermark.EnabledForScreenshot || _wmOverride.ForceEnabledForSession;
+    private bool WatermarkAvailable => WatermarkRenderer.HasRenderableContent(AppSettings.Shared.Watermark) &&
+        (AppSettings.Shared.Watermark.EnabledForScreenshot || AppSettings.Shared.Watermark.EnabledForGif || AppSettings.Shared.Watermark.EnabledForVideo);
+    private bool ShouldShowWatermark => WatermarkAvailable && AppSettings.Shared.Watermark.EnabledForScreenshot;
+    private bool ShouldPreviewWatermark => ShouldShowWatermark || (WatermarkAvailable && WatermarkEditToggle.IsChecked == true);
+
+    private void ResetSelectionTools()
+    {
+        _ocrGeneration++;
+        _maskMarks.Clear();
+        _wmOverride = new WatermarkSessionOverride();
+        WatermarkEditToggle.IsChecked = false;
+        MosaicToggle.IsChecked = false;
+        SolidMaskToggle.IsChecked = false;
+        SolidMaskColorBar.Visibility = Visibility.Collapsed;
+        OverlayMarksCanvas.Children.Clear();
+    }
+
+    private void RefreshWatermarkAvailability()
+    {
+        WatermarkEditToggle.IsEnabled = WatermarkAvailable;
+        WatermarkEditToggle.ToolTip = WatermarkEditToggle.IsEnabled ? "调整已启用格式的水印位置及大小" : "请先启用并配置有效水印";
+        if (!WatermarkEditToggle.IsEnabled)
+        {
+            WatermarkEditToggle.IsChecked = false;
+            _wmOverride = new WatermarkSessionOverride();
+        }
+    }
 
     private void Window_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
@@ -130,7 +156,7 @@ public partial class CaptureOverlayWindow : Window
             if (tbRect.Contains(pt)) return;
         }
 
-        if (!_selection.IsEmpty && WatermarkEditToggle.IsChecked == true && ShouldShowWatermark)
+        if (!_selection.IsEmpty && WatermarkEditToggle.IsChecked == true && ShouldPreviewWatermark)
         {
             var wmRect = CurrentWatermarkRectInView();
             if (!wmRect.IsEmpty)
@@ -179,7 +205,7 @@ public partial class CaptureOverlayWindow : Window
         _isSelecting = true;
         _dragStart = pt;
         _selection = new WpfRect(pt, new System.Windows.Size(0, 0));
-        _maskMarks.Clear();
+        ResetSelectionTools();
         FloatingToolbar.Visibility = Visibility.Collapsed;
         RootCanvas.CaptureMouse();
     }
@@ -262,6 +288,7 @@ public partial class CaptureOverlayWindow : Window
             else
             {
                 _selection = WpfRect.Empty;
+                ResetSelectionTools();
                 UpdateSelectionChrome();
             }
         }
@@ -297,6 +324,7 @@ public partial class CaptureOverlayWindow : Window
 
     private void ShowToolbarBelowSelection()
     {
+        RefreshWatermarkAvailability();
         FloatingToolbar.Visibility = Visibility.Visible;
         FloatingToolbar.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
         double tw = FloatingToolbar.DesiredSize.Width;
@@ -311,89 +339,44 @@ public partial class CaptureOverlayWindow : Window
     private WpfRect CurrentWatermarkRectInView()
     {
         if (_selection.IsEmpty) return WpfRect.Empty;
+        var crop = ViewRectToBitmapRect(_selection);
         using var g = Graphics.FromImage(_frozenBitmap);
-        var rf = WatermarkRenderer.ResolveRect(
-            AppSettings.Shared.Watermark,
-            _wmOverride,
-            new RectangleF((float)_selection.X, (float)_selection.Y, (float)_selection.Width, (float)_selection.Height),
-            g);
-        return new WpfRect(rf.X, rf.Y, rf.Width, rf.Height);
+        var rf = WatermarkRenderer.ResolveRect(AppSettings.Shared.Watermark, _wmOverride,
+            new RectangleF(0, 0, crop.Width, crop.Height), g);
+        return new WpfRect(_selection.X + rf.X / _scaleX, _selection.Y + rf.Y / _scaleY,
+            rf.Width / _scaleX, rf.Height / _scaleY);
     }
 
     private void RedrawMarks()
     {
+        _ocrGeneration++;
         OverlayMarksCanvas.Children.Clear();
         if (_selection.IsEmpty) return;
 
-        foreach (var mark in _maskMarks)
+        RefreshWatermarkAvailability();
+        // Use the actual screenshot compositor for preview: same colors, image, mask order and pixel geometry.
+        if (_maskMarks.Count > 0 || ShouldPreviewWatermark)
         {
-            var mr = mark.Rect;
-            if (mr.Width < 2 || mr.Height < 2) continue;
-
-            bool effectiveSolid = mark.IsSolid || AppSettings.Shared.SolidMosaicMode;
-            if (effectiveSolid)
+            using var preview = RenderFinalCroppedBitmap(includeMarks: true, previewWatermark: ShouldPreviewWatermark);
+            var hBmp = preview.GetHbitmap();
+            try
             {
-                var fillCol = mark.IsSolid ? mark.Color : System.Drawing.Color.FromArgb(255, 28, 28, 30);
-                var rect = new System.Windows.Shapes.Rectangle
+                var img = new System.Windows.Controls.Image
                 {
-                    Width = mr.Width,
-                    Height = mr.Height,
-                    Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(fillCol.R, fillCol.G, fillCol.B))
+                    Width = _selection.Width, Height = _selection.Height, Stretch = Stretch.Fill,
+                    Source = Imaging.CreateBitmapSourceFromHBitmap(hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions())
                 };
-                Canvas.SetLeft(rect, mr.X);
-                Canvas.SetTop(rect, mr.Y);
-                OverlayMarksCanvas.Children.Add(rect);
+                Canvas.SetLeft(img, _selection.X);
+                Canvas.SetTop(img, _selection.Y);
+                OverlayMarksCanvas.Children.Add(img);
             }
-            else
-            {
-                // Render live pixel-mosaic preview using exact physical-pixel mapping (safe at right/bottom edges)
-                var srcRect = ViewRectToBitmapRect(mr);
-                if (srcRect.Width >= 2 && srcRect.Height >= 2)
-                {
-                    using var patch = _frozenBitmap.Clone(srcRect, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                    MosaicProcessor.ApplyToRegions(patch, new[] { new System.Drawing.Rectangle(0, 0, patch.Width, patch.Height) }, blockSize: 16, solidRedaction: false);
-                    var hBmp = patch.GetHbitmap();
-                    try
-                    {
-                        var img = new System.Windows.Controls.Image
-                        {
-                            Width = mr.Width,
-                            Height = mr.Height,
-                            Stretch = Stretch.Fill,
-                            Source = Imaging.CreateBitmapSourceFromHBitmap(
-                                hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions())
-                        };
-                        Canvas.SetLeft(img, mr.X);
-                        Canvas.SetTop(img, mr.Y);
-                        OverlayMarksCanvas.Children.Add(img);
-                    }
-                    finally
-                    {
-                        DeleteObject(hBmp);
-                    }
-                }
-            }
+            finally { DeleteObject(hBmp); }
         }
-
-        if (ShouldShowWatermark)
+        if (ShouldPreviewWatermark)
         {
             var wmRect = CurrentWatermarkRectInView();
             if (!wmRect.IsEmpty)
             {
-                var wm = AppSettings.Shared.Watermark;
-                var label = wm.Kind == WatermarkKind.Emoji ? wm.Emoji
-                    : (wm.Kind == WatermarkKind.Image ? "[图片水印]" : wm.Text);
-                var tb = new TextBlock
-                {
-                    Text = label,
-                    Foreground = System.Windows.Media.Brushes.White,
-                    FontSize = Math.Clamp((wm.Kind == WatermarkKind.Emoji ? wm.EmojiSize : wm.FontSize) * _wmOverride.ScaleMultiplier, 12, 180),
-                    Opacity = Math.Clamp(wm.Opacity, 0.1, 1.0)
-                };
-                Canvas.SetLeft(tb, wmRect.X);
-                Canvas.SetTop(tb, wmRect.Y);
-                OverlayMarksCanvas.Children.Add(tb);
-
                 if (WatermarkEditToggle.IsChecked == true)
                 {
                     var box = new System.Windows.Shapes.Rectangle
@@ -427,7 +410,7 @@ public partial class CaptureOverlayWindow : Window
         }
     }
 
-    private Bitmap RenderFinalCroppedBitmap(bool includeMarks)
+    private Bitmap RenderFinalCroppedBitmap(bool includeMarks, bool previewWatermark = false, bool includeWatermark = true)
     {
         var crop = ViewRectToBitmapRect(_selection);
         var result = _frozenBitmap.Clone(crop, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -435,7 +418,7 @@ public partial class CaptureOverlayWindow : Window
         {
             if (_maskMarks.Count > 0)
             {
-                bool forceSolid = AppSettings.Shared.SolidMosaicMode;
+                bool forceSolid = AppSettings.Shared.SolidMosaicMode || !includeWatermark;
                 var defaultSolidColor = System.Drawing.Color.FromArgb(255, 28, 28, 30);
                 var relRegions = _maskMarks.Select(m =>
                 {
@@ -452,7 +435,7 @@ public partial class CaptureOverlayWindow : Window
                 });
                 MosaicProcessor.ApplyMaskRegions(result, relRegions);
             }
-            if (ShouldShowWatermark)
+            if (includeWatermark && (ShouldShowWatermark || previewWatermark))
             {
                 using var g = Graphics.FromImage(result);
                 WatermarkRenderer.Draw(g, AppSettings.Shared.Watermark, _wmOverride, new RectangleF(0, 0, result.Width, result.Height));
@@ -512,12 +495,12 @@ public partial class CaptureOverlayWindow : Window
 
     private void WatermarkEditToggle_Click(object sender, RoutedEventArgs e)
     {
+        RefreshWatermarkAvailability();
         if (WatermarkEditToggle.IsChecked == true)
         {
             MosaicToggle.IsChecked = false;
             SolidMaskToggle.IsChecked = false;
             SolidMaskColorBar.Visibility = Visibility.Collapsed;
-            _wmOverride.ForceEnabledForSession = true;
             ShowToolbarBelowSelection();
         }
         RedrawMarks();
@@ -548,11 +531,16 @@ public partial class CaptureOverlayWindow : Window
         if (_selection.IsEmpty) return;
 
         var screenRect = ViewRectToPhysicalScreenRect(_selection);
+        if (screenRect.Width < 16 || screenRect.Height < 16)
+        {
+            System.Windows.MessageBox.Show("录屏选区至少需要 16×16 像素，请重新选择。", "WeSnap");
+            return;
+        }
         bool forceSolid = AppSettings.Shared.SolidMosaicMode;
         var defaultSolidColor = System.Drawing.Color.FromArgb(255, 28, 28, 30);
 
         var maskRegions = _maskMarks
-            .Where(m => m.Rect.Width >= 4 && m.Rect.Height >= 4)
+            .Where(m => m.Rect.Width > 0 && m.Rect.Height > 0)
             .Select(m => new RecordingMaskRegion(
                 new RectangleF(
                     (float)((m.Rect.X - _selection.X) / Math.Max(1.0, _selection.Width)),
@@ -579,16 +567,29 @@ public partial class CaptureOverlayWindow : Window
         try
         {
             using var recorder = new RecordingService(options);
-            recorder.Start();
-
             var selGlobalDips = new WpfRect(Left + _selection.X, Top + _selection.Y, _selection.Width, _selection.Height);
             var virtDips = new WpfRect(Left, Top, Width, Height);
             var hud = new RecordingHudWindow(format, selGlobalDips, virtDips);
             hud.Show();
+            if (!hud.IsSafeForCapture)
+            {
+                hud.Close();
+                System.Windows.MessageBox.Show("无法安全排除录屏控制栏，请缩小录制区域后重试。", "WeSnap");
+                Show();
+                return;
+            }
+            try { recorder.Start(); }
+            catch { hud.Close(); throw; }
+            var completed = await Task.WhenAny(hud.Completion, recorder.CaptureCompletion);
+            if (completed == recorder.CaptureCompletion && !hud.Completion.IsCompleted)
+                hud.Finish(save: true);
             bool shouldSave = await hud.Completion;
-
             await recorder.StopAsync();
-            if (shouldSave && recorder.FrameCount > 0)
+            if (!string.IsNullOrEmpty(recorder.StopReason))
+                System.Windows.MessageBox.Show(recorder.StopReason, "WeSnap 录制结束");
+            if (shouldSave && recorder.FrameCount == 0)
+                System.Windows.MessageBox.Show("未捕获到有效帧。", "WeSnap");
+            while (shouldSave && recorder.FrameCount > 0)
             {
                 var preset = AskCompressionPreset();
                 if (preset.HasValue)
@@ -601,34 +602,48 @@ public partial class CaptureOverlayWindow : Window
                     };
                     if (dlg.ShowDialog() == true)
                     {
-                        bool exported = await recorder.ExportAsync(dlg.FileName, preset.Value);
-                        if (!exported)
-                        {
-                            System.Windows.MessageBox.Show("导出失败，请检查目标目录写入权限或磁盘空间。", "WeSnap 导出失败", MessageBoxButton.OK, MessageBoxImage.Warning);
-                        }
+                        bool exported = false;
+                        string detail = "请检查目标目录权限和磁盘空间。";
+                        try { exported = await recorder.ExportAsync(dlg.FileName, preset.Value); }
+                        catch (Exception ex) { detail = ex.Message; }
+                        if (exported) break;
+                        var retry = System.Windows.MessageBox.Show($"导出失败：{detail}\n原录制内容仍保留，是否重试？", "WeSnap 导出失败", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                        if (retry == MessageBoxResult.Yes) continue;
                     }
                 }
+                break;
             }
         }
         finally
         {
-            Close();
+            if (!IsVisible) Close();
         }
     }
 
     private static ExportCompressionPreset? AskCompressionPreset()
     {
-        var choice = System.Windows.MessageBox.Show(
-            "请选择导出压缩比例：\n• 是(Y)：原画 100%\n• 否(N)：均衡 70%\n• 取消：放弃保存",
-            "选择压缩比例",
-            MessageBoxButton.YesNoCancel,
-            MessageBoxImage.Question);
-        return choice switch
+        var dialog = new Window
         {
-            MessageBoxResult.Yes => ExportCompressionPreset.Original,
-            MessageBoxResult.No => ExportCompressionPreset.Balanced,
-            _ => null
+            Title = "选择导出质量", SizeToContent = SizeToContent.WidthAndHeight,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            ResizeMode = ResizeMode.NoResize, Topmost = true
         };
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        var choices = new System.Windows.Controls.ComboBox { MinWidth = 210, SelectedIndex = 0 };
+        choices.Items.Add("原画");
+        choices.Items.Add("均衡");
+        choices.Items.Add("高压缩");
+        choices.SelectedIndex = 0;
+        panel.Children.Add(choices);
+        var buttons = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
+        var save = new System.Windows.Controls.Button { Content = "继续保存", IsDefault = true, Padding = new Thickness(10, 4, 10, 4) };
+        var cancel = new System.Windows.Controls.Button { Content = "取消", IsCancel = true, Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(8, 0, 0, 0) };
+        save.Click += (_, _) => dialog.DialogResult = true;
+        buttons.Children.Add(save);
+        buttons.Children.Add(cancel);
+        panel.Children.Add(buttons);
+        dialog.Content = panel;
+        return dialog.ShowDialog() == true ? (ExportCompressionPreset)choices.SelectedIndex : null;
     }
 
     private async void Ocr_Click(object sender, RoutedEventArgs e)
@@ -636,12 +651,22 @@ public partial class CaptureOverlayWindow : Window
         if (_selection.IsEmpty) return;
         try
         {
-            using var clean = RenderFinalCroppedBitmap(includeMarks: false);
+            var originalSelection = _selection;
+            int generation = ++_ocrGeneration;
+            using var clean = RenderFinalCroppedBitmap(includeMarks: true, includeWatermark: false);
             var text = await OcrService.RecognizeTextAsync(clean);
+            if (!IsLoaded || !IsVisible || _selection != originalSelection || generation != _ocrGeneration) return;
             if (!string.IsNullOrWhiteSpace(text))
             {
-                try { System.Windows.Clipboard.SetText(text); } catch { }
-                System.Windows.MessageBox.Show(text, "WeSnap 离线 OCR（已复制到剪贴板）");
+                try
+                {
+                    System.Windows.Clipboard.SetText(text);
+                    System.Windows.MessageBox.Show(text, "WeSnap 离线 OCR（已复制到剪贴板）");
+                }
+                catch
+                {
+                    System.Windows.MessageBox.Show(text, "WeSnap 离线 OCR（复制失败，请手动复制）");
+                }
             }
             else
             {
