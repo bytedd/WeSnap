@@ -306,7 +306,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     private(set) var lastErrorMessage: String?
     private var lastFramePTS: CMTime = .invalid
 
-    init(fps: Double = 12.0, maxDurationSeconds: Double = 45.0) {
+    init(fps: Double = 12.0, maxDurationSeconds: Double = 60.0) {
         self.baseDelay = 1.0 / max(4.0, fps)
         self.maxFrames = Int((fps * maxDurationSeconds).rounded())
     }
@@ -343,7 +343,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                     return
                 }
                 // Replace the preceding frame's estimated base duration with its true hold time.
-                mergeDelayIntoLastFrame(addSeconds: max(0.02, min(45, delta)) - baseDelay)
+                mergeDelayIntoLastFrame(addSeconds: max(0.02, min(60, delta)) - baseDelay)
             }
             lastFramePTS = pts
         }

@@ -327,7 +327,7 @@ final class ToolbarView: NSView {
         recordGIFButton = makeIconButton(
             symbol: "record.circle",
             title: "录制 GIF",
-            detail: "点击直接录制选区 GIF（12fps 静音，保存可选压缩比）",
+            detail: "点击录制选区 GIF（12fps 静音，最长60秒，保存可选质量）",
             action: #selector(startGIFRecording)
         )
         recordGIFButton.setAccessibilityIdentifier("toolbar.recordGIF")

@@ -513,6 +513,20 @@ struct MP4TimestampGate {
 
 /// Manages a live ScreenCaptureKit regional recording session (GIF or MP4) with mouse-transparent border and mini control HUD.
 final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    static let gifMaxDurationSeconds = 60
+    static let minimumRecordingFreeBytes: Int64 = 256 * 1024 * 1024
+
+    static func shouldStopForDuration(format: RecordingFormat, elapsed: TimeInterval) -> Bool {
+        format == .gif && elapsed >= Double(gifMaxDurationSeconds)
+    }
+
+    private static func hasRecordingDiskSpace() -> Bool {
+        let path = FileManager.default.temporaryDirectory.path
+        guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path),
+              let free = attributes[.systemFreeSize] as? NSNumber else { return true }
+        return free.int64Value >= minimumRecordingFreeBytes
+    }
+
     @MainActor
     private static var activeController: ScreenRecordingController?
 
@@ -543,6 +557,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     }
     private var startTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var durationTimer: Timer?
+    @MainActor private var nextDiskCheck: TimeInterval = 0
     @MainActor private var captureStarted = false
 
     // Exact full-frame VFR static-frame detection for MP4 (zero missed cursor/typing updates)
@@ -577,6 +592,10 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     ) {
         guard activeController == nil else {
             ToastHUD.show("当前已有录制进行中")
+            return
+        }
+        guard hasRecordingDiskSpace() else {
+            ToastHUD.show("临时目录磁盘空间不足，无法开始录制。", duration: 2.5)
             return
         }
         let controller = ScreenRecordingController(
@@ -707,7 +726,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 }
 
                 if isGIF {
-                    self.gifEncoder = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: 45.0)
+                    self.gifEncoder = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: Double(Self.gifMaxDurationSeconds + 1))
                 } else {
                     try self.setupMP4Writer(width: cfg.width, height: cfg.height, includeAudio: cfg.capturesAudio)
                 }
@@ -1058,7 +1077,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         dot.translatesAutoresizingMaskIntoConstraints = false
 
         let badgeText = options.format == .gif
-            ? "GIF"
+            ? "GIF · 最长60秒"
             : (options.captureSystemAudio ? "MP4 · 有声" : "MP4 · 静音")
         let badge = NSTextField(labelWithString: badgeText)
         badge.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
@@ -1113,10 +1132,19 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - self.startTime))
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsedSeconds = max(0, now - self.startTime)
+                let elapsed = Int(elapsedSeconds)
                 self.timerLabel?.stringValue = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
-                if self.options.format == .gif && elapsed >= 45 {
+                if Self.shouldStopForDuration(format: self.options.format, elapsed: elapsedSeconds) {
+                    ToastHUD.show("GIF 已录制 60 秒，自动停止并保存")
                     self.stopAndSaveClicked()
+                } else if now >= self.nextDiskCheck {
+                    self.nextDiskCheck = now + 1
+                    if !Self.hasRecordingDiskSpace() {
+                        ToastHUD.show("临时目录磁盘空间不足，自动停止录制", duration: 2.6)
+                        self.stopAndSaveClicked()
+                    }
                 }
             }
         }
@@ -1149,7 +1177,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             sampleQueue.async { [weak self] in
                 guard let self = self else { return }
                 if self.options.format == .gif {
-                    self.gifEncoder?.finishTiming(elapsedSeconds: min(45, elapsed))
+                    self.gifEncoder?.finishTiming(elapsedSeconds: min(Double(Self.gifMaxDurationSeconds), elapsed))
                     Task { @MainActor in
                         self.presentSavePanelForGIF()
                     }
