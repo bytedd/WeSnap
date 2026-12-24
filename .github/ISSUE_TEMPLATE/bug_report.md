@@ -15,6 +15,6 @@ labels: bug
 
 ## 环境信息
 - macOS 版本（如 macOS 15.3 / 26.4）：
-- 芯片架构（Apple Silicon / Intel）：
+- Apple Silicon 芯片型号（如 M1 / M2 / M3 / M4）：
 - WeSnap 版本：
 - 是否已授予「屏幕录制」权限：
