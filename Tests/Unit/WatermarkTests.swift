@@ -167,7 +167,7 @@ enum WatermarkTests {
                 let loaded2 = try require(WatermarkRenderer.loadWatermarkCGImage(path: pngURL.path))
                 expectEqual(loaded2.width, 40, "Cache must invalidate when watermark file mtime changes")
 
-                // Corrupt image file must fail gracefully (placeholder rendered without crash).
+                // Corrupt image file must fail gracefully without drawing a placeholder into a real capture.
                 let corruptURL = dir.appendingPathComponent("corrupt.png")
                 try Data("not-a-valid-png".utf8).write(to: corruptURL)
                 expect(WatermarkRenderer.loadWatermarkCGImage(path: corruptURL.path) == nil, "Corrupt image must return nil cleanly")
@@ -178,7 +178,31 @@ enum WatermarkTests {
                     selectionRect: CGRect(x: 0, y: 0, width: 360, height: 180), annotations: [], pixelatedCache: [:],
                     watermarkConfig: imgCfg
                 ))
-                expect(imagesDiffer(whiteCanvas, fallbackRendered), "Missing/corrupt image watermark must draw subtle placeholder without crashing")
+                expect(!WatermarkRenderer.hasRenderableContent(for: imgCfg), "Corrupt image must not enable watermark editing")
+                expect(!imagesDiffer(whiteCanvas, fallbackRendered), "Missing/corrupt image watermark must leave a real screenshot unchanged")
+
+                imgCfg.imagePath = ""
+                expect(!WatermarkRenderer.hasRenderableContent(for: imgCfg), "Missing image path must not enable watermark editing")
+                imgCfg.imagePath = pngURL.path
+                expect(WatermarkRenderer.hasRenderableContent(for: imgCfg), "Valid image must enable watermark editing")
+            }
+        }
+
+        r.register(.unit, "WatermarkRenderer: blank text and emoji do not draw default content into a capture") {
+            let canvas = makeCanvas(width: 360, height: 180, fill: .white)
+            var cfg = WatermarkConfig.default
+            cfg.enabledForScreenshot = true
+            for kind: WatermarkKind in [.text, .emoji] {
+                cfg.kind = kind
+                cfg.text = "   "
+                cfg.emoji = "   "
+                expect(!WatermarkRenderer.hasRenderableContent(for: cfg), "Blank active content must not be editable")
+                let result = try require(AnnotationRenderer.renderCroppedImage(
+                    baseImage: canvas, viewSize: CGSize(width: 360, height: 180), scaleFactor: 1.0,
+                    selectionRect: CGRect(x: 0, y: 0, width: 360, height: 180),
+                    annotations: [], pixelatedCache: [:], watermarkConfig: cfg
+                ))
+                expect(!imagesDiffer(canvas, result), "Blank watermark must not export default content")
             }
         }
 
