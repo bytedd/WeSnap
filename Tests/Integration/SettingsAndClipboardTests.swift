@@ -10,6 +10,7 @@ private final class FakePasteboardClient: PasteboardClient, @unchecked Sendable 
     private let lock = NSLock()
     private var _changeCount = 1
     var declineLazyItem = false
+    var declineData = false
     private(set) var lastWrittenItem: NSPasteboardItem?
     private(set) var storedData: [NSPasteboard.PasteboardType: Data] = [:]
     private(set) var storedImages: [NSImage] = []
@@ -48,6 +49,7 @@ private final class FakePasteboardClient: PasteboardClient, @unchecked Sendable 
     func setData(_ data: Data, forType type: NSPasteboard.PasteboardType) -> Bool {
         lock.withLock {
             _changeCount += 1
+            if declineData { return false }
             storedData[type] = data
             return true
         }
@@ -67,6 +69,16 @@ enum SettingsAndClipboardTests {
     @MainActor
     static func registerAll() {
         let r = TestRunner.shared
+
+        r.register(.integration, "Clipboard: rejected lazy and direct writes report failure") {
+            let fake = FakePasteboardClient()
+            fake.declineLazyItem = true
+            fake.declineData = true
+            ImageExportHelper.configurePasteboardForTesting(fake)
+            defer { ImageExportHelper.configurePasteboardForTesting(nil) }
+            let img = makeCanvas(width: 16, height: 16, fill: .white)
+            expect(!ImageExportHelper.copyToClipboard(img), "Copy must not return success when pasteboard rejects writes")
+        }
 
         r.register(.integration, "AppSettings: defaults, persistence round-trip, corrupt JSON recovery, notifications & thread safety") {
             let suiteName = "com.wesnap.settings.int.\(UUID().uuidString)"
