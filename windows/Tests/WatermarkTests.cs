@@ -136,6 +136,28 @@ public sealed class WatermarkTests
     }
 
     [Fact]
+    public void InvalidWatermark_NeverDrawsPlaceholder_AndTinyGeometryStaysInside()
+    {
+        using var bmp = new Bitmap(64, 64, PixelFormat.Format32bppArgb);
+        using var g = Graphics.FromImage(bmp);
+        g.Clear(Color.White);
+        foreach (var cfg in new[] {
+            new WatermarkConfig { Kind = WatermarkKind.Text, Text = " " },
+            new WatermarkConfig { Kind = WatermarkKind.Emoji, Emoji = "" },
+            new WatermarkConfig { Kind = WatermarkKind.Image, ImagePath = "" }
+        })
+        {
+            Assert.False(WatermarkRenderer.HasRenderableContent(cfg));
+            WatermarkRenderer.Draw(g, cfg, null, new RectangleF(0, 0, 64, 64));
+        }
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++)
+                Assert.Equal(Color.White.ToArgb(), bmp.GetPixel(x, y).ToArgb());
+        var canvas = new RectangleF(0, 0, 8, 8);
+        Assert.True(canvas.Contains(WatermarkRenderer.ResolveRect(new WatermarkConfig(), null, canvas, g)));
+    }
+
+    [Fact]
     public void WatermarkTogglePolicy_RemembersAndRestoresGranularFormatSubset()
     {
         var policy = new WatermarkTogglePolicy();

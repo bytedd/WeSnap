@@ -84,6 +84,11 @@ enum MP4CompressorTests {
                 expect(origRes.ok && origRes.error == nil, "Original atomic copy/replace must succeed")
                 expectEqual(try Data(contentsOf: dstURL), payload, "Replaced destination bytes must match source exactly")
 
+                let newDestination = dir.appendingPathComponent("new_orig.mp4")
+                let newRes = try require(exportMP4Blocking(sourceURL: srcURL, destinationURL: newDestination, preset: .original))
+                expect(newRes.ok, "Original export must also create a new destination")
+                expectEqual(try Data(contentsOf: newDestination), payload)
+
                 // 2. Corrupt MP4 fails cleanly without creating destination or leaking staging files
                 let corruptURL = dir.appendingPathComponent("corrupt.mp4")
                 try Data("not-a-valid-mp4-container".utf8).write(to: corruptURL)

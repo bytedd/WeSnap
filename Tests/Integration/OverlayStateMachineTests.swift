@@ -119,16 +119,49 @@ enum OverlayStateMachineTests {
             overlay.toolbarDidToggleAnnotationDrag(true)
             expectEqual(overlay.hitTestAnnotation(at: edgePt), 0)
 
-            // 3. Tool selection <-> Watermark edit mutual exclusion
+            // 3. No valid configured watermark must disable the button and block the delegate.
+            AppSettings.shared.watermarkConfig = .default
+            overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
+            let watermarkButton = try require(findView(in: overlay, identifier: "toolbar.watermarkEdit") as? NSButton)
+            expect(!watermarkButton.isEnabled, "All formats disabled: watermark button must be disabled")
+            watermarkButton.performClick(nil)
+            overlay.toolbarDidToggleWatermarkEdit(true)
+            expect(!overlay.isWatermarkEditActive)
+            expect(!overlay.hasWatermarkContent, "Disabled watermark must never render a placeholder")
+
+            var invalidWatermark = WatermarkConfig.default
+            invalidWatermark.enabledForScreenshot = true
+            invalidWatermark.kind = .image
+            invalidWatermark.imagePath = ""
+            AppSettings.shared.watermarkConfig = invalidWatermark
+            overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
+            expect(!watermarkButton.isEnabled, "An image watermark without an image is not editable")
+            overlay.toolbarDidToggleWatermarkEdit(true)
+            expect(!overlay.isWatermarkEditActive)
+            expect(!overlay.hasWatermarkContent)
+
+            // Tool selection <-> Watermark edit mutual exclusion with a real enabled watermark.
+            var validWatermark = WatermarkConfig.default
+            validWatermark.enabledForScreenshot = true
+            validWatermark.text = "WeSnap test"
+            AppSettings.shared.watermarkConfig = validWatermark
+            overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
+            expect(watermarkButton.isEnabled, "A valid enabled watermark must enable editing")
+            expect(overlay.hasWatermarkContent, "A valid enabled screenshot watermark must render")
             overlay.toolbarDidSelectTool(.rectangle)
             expectEqual(overlay.currentActiveTool, .rectangle)
-            overlay.toolbarDidToggleWatermarkEdit(true)
+            watermarkButton.performClick(nil)
             expect(overlay.isWatermarkEditActive)
             expectEqual(overlay.currentActiveTool, .none, "Enabling watermark edit must deactivate active annotation tool")
 
             overlay.toolbarDidSelectTool(.brush)
             expectEqual(overlay.currentActiveTool, .brush)
             expect(!overlay.isWatermarkEditActive, "Selecting an annotation tool must turn off watermark edit mode")
+
+            AppSettings.shared.watermarkConfig = .default
+            overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
+            expect(!watermarkButton.isEnabled, "Disabling all watermark formats must reset the edit control")
+            expect(!overlay.hasWatermarkContent, "Disabling the watermark must clear the previous raster")
 
             // 4. Esc vs Cmd+Esc & right-click progressive unwind
             var finishCount = 0

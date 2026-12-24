@@ -36,7 +36,7 @@
                 <StackPanel Orientation="Horizontal">
                     <ToggleButton x:Name="MosaicToggle" Content="像素马赛克" ToolTip="涂抹真实像素格马赛克（防 Depix 还原）" Padding="8,4" Margin="2,0" Click="MosaicToggle_Click"/>
                     <ToggleButton x:Name="SolidMaskToggle" Content="色块遮罩" ToolTip="纯色遮挡敏感信息，支持下方选色" Padding="8,4" Margin="2,0" Click="SolidMaskToggle_Click"/>
-                    <ToggleButton x:Name="WatermarkEditToggle" Content="调整水印" Padding="8,4" Margin="2,0" Click="WatermarkEditToggle_Click"/>
+                    <ToggleButton x:Name="WatermarkEditToggle" IsEnabled="False" ToolTipService.ShowOnDisabled="True" Content="调整水印" Padding="8,4" Margin="2,0" Click="WatermarkEditToggle_Click"/>
                     <Separator Width="1" Margin="6,2"/>
                     <Button Content="录 GIF" Padding="8,4" Margin="2,0" Click="RecordGif_Click"/>
                     <Button Content="录 MP4" Padding="8,4" Margin="2,0" Click="RecordMp4_Click"/>

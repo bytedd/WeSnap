@@ -23,9 +23,9 @@ enum ExportCompressionPreset: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .original: return "原画 100%"
-        case .balanced: return "均衡 70%"
-        case .compact: return "高压缩 45%"
+        case .original: return "原画"
+        case .balanced: return "均衡"
+        case .compact: return "高压缩"
         }
     }
 
@@ -133,8 +133,8 @@ struct RecordingOptions {
 
     var watermarkActiveForFormat: Bool {
         switch format {
-        case .gif: return watermarkConfig.enabledForGIF || (watermarkOverride?.forceEnabledForSession == true)
-        case .mp4: return watermarkConfig.enabledForVideo || (watermarkOverride?.forceEnabledForSession == true)
+        case .gif: return watermarkConfig.enabledForGIF
+        case .mp4: return watermarkConfig.enabledForVideo
         }
     }
 }
@@ -197,7 +197,7 @@ final class RecordingFrameProcessor {
     private var rngState: UInt64
 
     init(options: RecordingOptions, scaleFactor: CGFloat) {
-        self.maskRegions = options.maskRegions
+        self.maskRegions = options.maskRegions.filter { !$0.isSolid } + options.maskRegions.filter { $0.isSolid }
         self.watermarkConfig = options.watermarkConfig
         self.watermarkOverride = options.watermarkOverride
         self.watermarkEnabled = options.watermarkActiveForFormat
@@ -255,7 +255,7 @@ final class RecordingFrameProcessor {
                 let x1 = max(x0, min(width, Int((norm.maxX * CGFloat(width)).rounded(.up))))
                 let y0 = max(0, min(height, Int(((1.0 - norm.maxY) * CGFloat(height)).rounded(.down))))
                 let y1 = max(y0, min(height, Int(((1.0 - norm.minY) * CGFloat(height)).rounded(.up))))
-                guard (x1 - x0) >= 2, (y1 - y0) >= 2 else { continue }
+                guard x1 > x0, y1 > y0 else { continue }
 
                 if region.isSolid {
                     let (sb, sg, sr, sa) = region.solidBGRA
@@ -450,6 +450,7 @@ struct MP4TimestampGate {
     private(set) var sessionStartPTS: CMTime = .invalid
     private(set) var lastVideoPTS: CMTime = .invalid
     private(set) var lastAudioPTS: CMTime = .invalid
+    private var lastAudioDuration: CMTime = .zero
     let heartbeatIntervalSeconds: Double
 
     init(heartbeatIntervalSeconds: Double = 1.0) {
@@ -489,20 +490,43 @@ struct MP4TimestampGate {
         return true
     }
 
-    mutating func recordAppendedAudio(pts: CMTime) {
+    mutating func recordAppendedAudio(pts: CMTime, duration: CMTime = .zero) {
         lastAudioPTS = pts
+        lastAudioDuration = duration.isNumeric && duration.seconds > 0 ? duration : .zero
     }
 
     var finalEndPTS: CMTime {
-        if lastAudioPTS.isValid && lastVideoPTS.isValid {
-            return CMTimeMaximum(lastVideoPTS, lastAudioPTS)
+        guard lastVideoPTS.isValid else { return .invalid }
+        let videoEnd = CMTimeAdd(lastVideoPTS, CMTime(value: 1, timescale: 30))
+        if lastAudioPTS.isValid {
+            return CMTimeMaximum(videoEnd, CMTimeAdd(lastAudioPTS, lastAudioDuration))
         }
-        return lastVideoPTS
+        return videoEnd
+    }
+
+    func finalEndPTS(elapsedSeconds: Double) -> CMTime {
+        let tail = finalEndPTS
+        guard tail.isValid, sessionStartPTS.isValid, elapsedSeconds.isFinite, elapsedSeconds > 0 else { return tail }
+        return CMTimeMaximum(tail, CMTimeAdd(sessionStartPTS, CMTime(seconds: elapsedSeconds, preferredTimescale: 600)))
     }
 }
 
 /// Manages a live ScreenCaptureKit regional recording session (GIF or MP4) with mouse-transparent border and mini control HUD.
 final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    static let gifMaxDurationSeconds = 60
+    static let minimumRecordingFreeBytes: Int64 = 256 * 1024 * 1024
+
+    static func shouldStopForDuration(format: RecordingFormat, elapsed: TimeInterval) -> Bool {
+        format == .gif && elapsed >= Double(gifMaxDurationSeconds)
+    }
+
+    private static func hasRecordingDiskSpace() -> Bool {
+        let path = FileManager.default.temporaryDirectory.path
+        guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path),
+              let free = attributes[.systemFreeSize] as? NSNumber else { return true }
+        return free.int64Value >= minimumRecordingFreeBytes
+    }
+
     @MainActor
     private static var activeController: ScreenRecordingController?
 
@@ -531,8 +555,10 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         get { stateLock.withLock { _isStopping } }
         set { stateLock.withLock { _isStopping = newValue } }
     }
-    private var startTime: Date = Date()
+    private var startTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var durationTimer: Timer?
+    @MainActor private var nextDiskCheck: TimeInterval = 0
+    @MainActor private var captureStarted = false
 
     // Exact full-frame VFR static-frame detection for MP4 (zero missed cursor/typing updates)
     private var prevVideoBGRA: [UInt8] = []
@@ -552,6 +578,11 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     @MainActor
+    static func finishIfActive() {
+        activeController?.stopAndSaveClicked()
+    }
+
+    @MainActor
     static func start(
         displayID: CGDirectDisplayID,
         screenFrame: CGRect,
@@ -561,6 +592,10 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     ) {
         guard activeController == nil else {
             ToastHUD.show("当前已有录制进行中")
+            return
+        }
+        guard hasRecordingDiskSpace() else {
+            ToastHUD.show("临时目录磁盘空间不足，无法开始录制。", duration: 2.5)
             return
         }
         let controller = ScreenRecordingController(
@@ -590,13 +625,54 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         super.init()
     }
 
+    // Swift 5-compatible transfer of a freshly fetched, read-only snapshot.
+    // The fetching context neither retains nor accesses its content after return.
+    // Only the main-actor startup task consumes the snapshot.
+    private struct ShareableContentSnapshot: @unchecked Sendable {
+        let content: SCShareableContent
+    }
+
+    private nonisolated static func fetchShareableContent() async throws -> ShareableContentSnapshot {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        return ShareableContentSnapshot(content: content)
+    }
+
+    // Invoke the callback-based APIs on the main actor so the non-Sendable
+    // stream never crosses an actor boundary. Only the completion result is sent.
+    @MainActor
+    private static func startStream(_ stream: SCStream) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            stream.startCapture(completionHandler: { @Sendable error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            })
+        }
+    }
+
+    @MainActor
+    private static func stopStream(_ stream: SCStream) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            stream.stopCapture(completionHandler: { @Sendable error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            })
+        }
+    }
+
     @MainActor
     private func begin() {
         setupBorderAndHUD()
 
         Task {
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let snapshot = try await Self.fetchShareableContent()
+                let content = snapshot.content
                 if self.isStopping {
                     await self.finalizeCancelledStartup(streamToStop: nil)
                     return
@@ -650,7 +726,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 }
 
                 if isGIF {
-                    self.gifEncoder = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: 45.0)
+                    self.gifEncoder = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: Double(Self.gifMaxDurationSeconds + 1))
                 } else {
                     try self.setupMP4Writer(width: cfg.width, height: cfg.height, includeAudio: cfg.capturesAudio)
                 }
@@ -667,7 +743,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     return
                 }
                 self.stream = scStream
-                try await scStream.startCapture()
+                try await Self.startStream(scStream)
 
                 if self.isStopping {
                     await self.finalizeCancelledStartup(streamToStop: scStream)
@@ -676,7 +752,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
                 await MainActor.run {
                     guard !self.isStopping else { return }
-                    self.startTime = Date()
+                    self.captureStarted = true
+                    self.startTime = ProcessInfo.processInfo.systemUptime
                     self.startTimer()
                 }
             } catch {
@@ -707,7 +784,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     private func finalizeCancelledStartup(streamToStop: SCStream?) async {
         if let s = streamToStop {
-            try? await s.stopCapture()
+            try? await Self.stopStream(s)
             try? s.removeStreamOutput(self, type: .screen)
             try? s.removeStreamOutput(self, type: .audio)
         }
@@ -730,6 +807,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("WeSnap_rec_\(UUID().uuidString).mp4")
         let writer = try AVAssetWriter(outputURL: tmp, fileType: .mp4)
+        self.tempMP4URL = tmp
 
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -769,10 +847,11 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             ]
             let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             aInput.expectsMediaDataInRealTime = true
-            if writer.canAdd(aInput) {
-                writer.add(aInput)
-                self.audioInput = aInput
+            guard writer.canAdd(aInput) else {
+                throw NSError(domain: "WeSnap.Recording", code: -11, userInfo: [NSLocalizedDescriptionKey: "无法添加系统音频轨道"])
             }
+            writer.add(aInput)
+            self.audioInput = aInput
         }
 
         self.tempMP4URL = tmp
@@ -793,7 +872,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard timestampGate.shouldAcceptAudio(pts: pts) else { return }
             if aInput.append(sampleBuffer) {
-                timestampGate.recordAppendedAudio(pts: pts)
+                timestampGate.recordAppendedAudio(pts: pts, duration: CMSampleBufferGetDuration(sampleBuffer))
             } else if writer.status == .failed {
                 mp4WriterFailed = true
             }
@@ -921,7 +1000,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         Task { @MainActor [weak self] in
             guard let self = self, !self.isStopping else { return }
             ToastHUD.show("录制已中断：\(error.localizedDescription)", duration: 2.5)
-            self.cancelRecording()
+            self.stopAndSaveClicked()
         }
     }
 
@@ -998,7 +1077,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         dot.translatesAutoresizingMaskIntoConstraints = false
 
         let badgeText = options.format == .gif
-            ? "GIF"
+            ? "GIF · 最长60秒"
             : (options.captureSystemAudio ? "MP4 · 有声" : "MP4 · 静音")
         let badge = NSTextField(labelWithString: badgeText)
         badge.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
@@ -1053,10 +1132,19 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                let elapsed = Int(Date().timeIntervalSince(self.startTime))
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsedSeconds = max(0, now - self.startTime)
+                let elapsed = Int(elapsedSeconds)
                 self.timerLabel?.stringValue = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
-                if self.options.format == .gif && elapsed >= 45 {
+                if Self.shouldStopForDuration(format: self.options.format, elapsed: elapsedSeconds) {
+                    ToastHUD.show("GIF 已录制 60 秒，自动停止并保存")
                     self.stopAndSaveClicked()
+                } else if now >= self.nextDiskCheck {
+                    self.nextDiskCheck = now + 1
+                    if !Self.hasRecordingDiskSpace() {
+                        ToastHUD.show("临时目录磁盘空间不足，自动停止录制", duration: 2.6)
+                        self.stopAndSaveClicked()
+                    }
                 }
             }
         }
@@ -1067,14 +1155,19 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     @objc private func stopAndSaveClicked() {
         guard !isStopping else { return }
+        guard captureStarted else {
+            cancelRecording()
+            return
+        }
         isStopping = true
         durationTimer?.invalidate()
         durationTimer = nil
         teardownWindows()
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startTime)
 
         Task {
             if let s = stream {
-                try? await s.stopCapture()
+                try? await Self.stopStream(s)
                 try? s.removeStreamOutput(self, type: .screen)
                 try? s.removeStreamOutput(self, type: .audio)
             }
@@ -1084,6 +1177,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             sampleQueue.async { [weak self] in
                 guard let self = self else { return }
                 if self.options.format == .gif {
+                    self.gifEncoder?.finishTiming(elapsedSeconds: min(Double(Self.gifMaxDurationSeconds), elapsed))
                     Task { @MainActor in
                         self.presentSavePanelForGIF()
                     }
@@ -1093,7 +1187,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 if self.sessionStarted, let writer = self.assetWriter, writer.status == .writing {
                     self.videoInput?.markAsFinished()
                     self.audioInput?.markAsFinished()
-                    let endPTS = self.timestampGate.finalEndPTS
+                    let endPTS = self.timestampGate.finalEndPTS(elapsedSeconds: elapsed)
                     if endPTS.isValid {
                         writer.endSession(atSourceTime: endPTS)
                     }
@@ -1146,17 +1240,20 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
         Task {
             if let s = stream {
-                try? await s.stopCapture()
+                try? await Self.stopStream(s)
                 try? s.removeStreamOutput(self, type: .screen)
                 try? s.removeStreamOutput(self, type: .audio)
             }
             stream = nil
             sampleQueue.async { [weak self] in
-                self?.assetWriter?.cancelWriting()
-                self?.gifEncoder?.clear()
-                self?.cleanupTempFiles()
+                guard let controller = self else { return }
+                controller.assetWriter?.cancelWriting()
+                controller.gifEncoder?.clear()
+                controller.cleanupTempFiles()
+                // Capture the immutable controller rather than the outer weak
+                // storage when entering the concurrently executing MainActor task.
                 Task { @MainActor in
-                    if Self.activeController === self {
+                    if Self.activeController === controller {
                         Self.activeController = nil
                     }
                 }
@@ -1185,8 +1282,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     if ok {
                         encoder.clear()
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.writeObjects([url as NSURL])
-                        ToastHUD.show("GIF 已保存并复制到剪贴板：\(url.lastPathComponent)", duration: 2.4)
+                        let copied = NSPasteboard.general.writeObjects([url as NSURL])
+                        ToastHUD.show(copied ? "GIF 已保存并复制到剪贴板：\(url.lastPathComponent)" : "GIF 已保存，但复制到剪贴板失败", duration: 2.4)
                         if Self.activeController === self { Self.activeController = nil }
                     } else {
                         // Preserve recorded source so user can retry saving to another location
@@ -1224,8 +1321,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 if ok {
                     self.cleanupTempFiles()
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.writeObjects([dstURL as NSURL])
-                    ToastHUD.show("视频已保存并复制到剪贴板：\(dstURL.lastPathComponent)", duration: 2.4)
+                    let copied = NSPasteboard.general.writeObjects([dstURL as NSURL])
+                    ToastHUD.show(copied ? "视频已保存并复制到剪贴板：\(dstURL.lastPathComponent)" : "视频已保存，但复制到剪贴板失败", duration: 2.4)
                     if Self.activeController === self { Self.activeController = nil }
                 } else {
                     if self.askRetrySaveAfterFailure(title: "视频导出失败", detail: err ?? "请检查目标磁盘空间或目录写入权限。") {

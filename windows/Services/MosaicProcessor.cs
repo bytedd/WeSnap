@@ -34,16 +34,16 @@ public static class MosaicProcessor
         var bounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
         var clipped = regions
             .Select(m => m with { Bounds = Rectangle.Intersect(m.Bounds, bounds) })
-            .Where(m => m.Bounds.Width >= 2 && m.Bounds.Height >= 2)
+            .Where(m => m.Bounds.Width >= 1 && m.Bounds.Height >= 1)
             .ToList();
 
         if (clipped.Count == 0) return;
 
         // Preserve exact user Z-order across interleaved solid masks and pixel mosaics.
-        foreach (var m in clipped)
+        foreach (var m in clipped.OrderBy(m => m.IsSolid))
         {
             var region = m.Bounds;
-            if (m.IsSolid)
+            if (m.IsSolid || region.Width == 1 || region.Height == 1)
             {
                 using var g = Graphics.FromImage(bitmap);
                 using var brush = new SolidBrush(Color.FromArgb(255, m.SolidColor.R, m.SolidColor.G, m.SolidColor.B));
@@ -156,12 +156,12 @@ public static class MosaicProcessor
         var bounds = new Rectangle(0, 0, width, height);
         int stride = width * 4;
 
-        foreach (var m in regions)
+        foreach (var m in regions.OrderBy(m => m.IsSolid))
         {
             var r = Rectangle.Intersect(m.Bounds, bounds);
-            if (r.Width < 2 || r.Height < 2) continue;
+            if (r.Width < 1 || r.Height < 1) continue;
 
-            if (m.IsSolid)
+            if (m.IsSolid || r.Width == 1 || r.Height == 1)
             {
                 byte sb = m.SolidColor.B;
                 byte sg = m.SolidColor.G;

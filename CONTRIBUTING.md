@@ -4,16 +4,16 @@
 
 ## 开发环境
 
-- macOS 14.0 Sonoma 或更高版本
-- Xcode Command Line Tools（`xcode-select --install`）
+- Apple Silicon Mac（arm64），macOS 14.0 Sonoma 或更高版本
+- Xcode 或 Command Line Tools（`xcode-select --install`），目标兼容基线为 Swift 5.10 及以上
 
 ## 本地开发与验证
 
 ```bash
-# 编译本机架构快速调试
-ARCH=$(uname -m) ./build.sh
+# 编译 Apple Silicon arm64
+./build.sh
 
-# 编译 Universal Binary 并打包 DMG
+# 编译 arm64 并打包 DMG
 ./scripts/package-dmg.sh
 ```
 

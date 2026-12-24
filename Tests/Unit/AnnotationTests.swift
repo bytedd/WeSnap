@@ -154,6 +154,21 @@ enum AnnotationTests {
             expectPixelClose(redacted, x: 100, yTop: 60, r: 30, g: 28, b: 28, tolerance: 4, "Empty mosaic cache must fail-closed to opaque charcoal (30,28,28)")
         }
 
+        r.register(.unit, "AnnotationRenderer: solid redaction remains opaque beneath later mosaic") {
+            let base = makeCanvas(width: 100, height: 100, fill: .white)
+            let mosaic = try require(AnnotationRenderer.makePixelatedImage(from: base, blockSize: 16, scaleFactor: 1))
+            let items: [AnnotationItem] = [
+                .solidMask(points: [CGPoint(x: 50, y: 50)], brushWidth: 40, color: .black),
+                .mosaic(points: [CGPoint(x: 50, y: 50)], brushWidth: 60, blockSize: 16)
+            ]
+            let result = try require(AnnotationRenderer.renderCroppedImage(
+                baseImage: base, viewSize: CGSize(width: 100, height: 100), scaleFactor: 1,
+                selectionRect: CGRect(x: 0, y: 0, width: 100, height: 100),
+                annotations: items, pixelatedCache: [16: mosaic]))
+            expectPixelClose(result, x: 50, yTop: 50, r: 0, g: 0, b: 0, tolerance: 3,
+                "Later mosaic must never recover original image inside solid privacy mask")
+        }
+
         r.register(.unit, "AnnotationItem: hit-test, exact hover handles & drag translation across all shapes") {
             let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 120, height: 80), color: .red, lineWidth: 3)
             expect(rectItem.hitTest(point: CGPoint(x: 100, y: 140)), "Rectangle edge must hit-test true")

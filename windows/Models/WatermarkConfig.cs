@@ -26,9 +26,9 @@ public enum RecordingFormat
 
 public enum ExportCompressionPreset
 {
-    Original = 0, // 原画 100%
-    Balanced = 1, // 均衡 70%
-    Compact = 2   // 高压缩 45%
+    Original = 0, // 原画
+    Balanced = 1, // 均衡
+    Compact = 2   // 高压缩
 }
 
 /// <summary>
@@ -115,6 +115,7 @@ public sealed class WatermarkSessionOverride
     /// <summary>Normalized center (0..1, 0..1) inside the selection rect (top-left origin).</summary>
     public PointF? CustomCenterNormalized { get; set; }
     public float ScaleMultiplier { get; set; } = 1.0f;
+    // Legacy flag; output always obeys the configured format switch.
     public bool ForceEnabledForSession { get; set; } = false;
 
     public void ClampScale()

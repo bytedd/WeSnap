@@ -6,7 +6,14 @@ final class ShortcutRecorderView: NSView {
 
     private(set) var isRecording = false { didSet { refreshUI() } }
     private var currentCombo: HotKeyCombo? = HotKeyManager.shared.currentCombo
-    private nonisolated(unsafe) var localKeyMonitor: Any?
+    // AppKit's opaque monitor token is accessed exclusively on MainActor.
+    // The immutable handle allows nonisolated deinit to schedule its removal.
+    private struct MonitorHandle: @unchecked Sendable {
+        let token: Any
+        @MainActor func remove() { NSEvent.removeMonitor(token) }
+    }
+
+    private var localKeyMonitor: MonitorHandle?
 
     private let label = NSTextField(labelWithString: "")
     private let clearBtn = NSButton(frame: .zero)
@@ -56,8 +63,11 @@ final class ShortcutRecorderView: NSView {
 
     deinit {
         if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { monitor.remove() }
+            } else {
+                Task { @MainActor in monitor.remove() }
+            }
         }
     }
 
@@ -93,9 +103,13 @@ final class ShortcutRecorderView: NSView {
         window?.makeFirstResponder(self)
         HotKeyManager.shared.suspendForRecording()
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        if let token = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard let self = self, self.isRecording else { return event }
             return self.handleRecordedKeyEvent(event)
+        }) {
+            localKeyMonitor = MonitorHandle(token: token)
+        } else {
+            stopRecording(restorePrevious: true)
         }
     }
 
@@ -103,7 +117,7 @@ final class ShortcutRecorderView: NSView {
         guard isRecording else { return }
         isRecording = false
         if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
+            monitor.remove()
             localKeyMonitor = nil
         }
         if restorePrevious {
@@ -195,11 +209,14 @@ final class ShortcutRecorderView: NSView {
     }
 }
 
-/// Live split-background preview for all watermark kinds (text, emoji & image)
-/// on left pure-white and right dark-charcoal halves so users immediately verify contrast and sizing.
+/// Preview uses the production renderer on a synthetic, local desktop sample.
+/// The real selected anchor, font, stroke, color, size and opacity are visible.
 final class WatermarkPreviewView: NSView {
     var config: WatermarkConfig = .default {
-        didSet { needsDisplay = true }
+        didSet { if oldValue != config { needsDisplay = true } }
+    }
+    var darkSample = false {
+        didSet { if oldValue != darkSample { needsDisplay = true } }
     }
 
     override init(frame frameRect: NSRect) {
@@ -208,65 +225,77 @@ final class WatermarkPreviewView: NSView {
         layer?.cornerRadius = 8
         layer?.masksToBounds = true
         layer?.borderWidth = 0.75
-        layer?.borderColor = NSColor(calibratedWhite: 0.0, alpha: 0.14).cgColor
+        layer?.borderColor = NSColor(calibratedWhite: 0, alpha: 0.12).cgColor
     }
-
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let b = bounds
-        let halfW = floor(b.width * 0.5)
+        guard b.width > 4, b.height > 4 else { return }
+        let base = NSColor(calibratedWhite: darkSample ? 0.16 : 0.92, alpha: 1)
+        let body = NSColor(calibratedWhite: darkSample ? 0.23 : 1, alpha: 1)
+        let side = NSColor(calibratedWhite: darkSample ? 0.20 : 0.96, alpha: 1)
+        let ink = NSColor(calibratedWhite: darkSample ? 0.88 : 0.24, alpha: 1)
+        let muted = NSColor(calibratedWhite: darkSample ? 0.48 : 0.80, alpha: 1)
+        ctx.setFillColor(base.cgColor)
+        ctx.fill(b)
 
-        ctx.setFillColor(NSColor.white.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: halfW, height: b.height))
-
-        ctx.setFillColor(NSColor(srgbRed: 0.12, green: 0.14, blue: 0.16, alpha: 1.0).cgColor)
-        ctx.fill(CGRect(x: halfW, y: 0, width: b.width - halfW, height: b.height))
-
-        ctx.setFillColor(NSColor(calibratedWhite: 0.5, alpha: 0.22).cgColor)
-        ctx.fill(CGRect(x: halfW, y: 0, width: 1, height: b.height))
-
-        let lightTagAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
-            .foregroundColor: NSColor(calibratedWhite: 0.55, alpha: 0.85)
-        ]
-        let darkTagAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
-            .foregroundColor: NSColor(calibratedWhite: 0.72, alpha: 0.78)
-        ]
-        ("浅色背景" as NSString).draw(at: NSPoint(x: 6, y: 3), withAttributes: lightTagAttrs)
-        let darkTag = "深色背景" as NSString
-        let darkTagSz = darkTag.size(withAttributes: darkTagAttrs)
-        darkTag.draw(at: NSPoint(x: b.width - darkTagSz.width - 6, y: 3), withAttributes: darkTagAttrs)
-
-        if config.kind == .image && config.imagePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let hint = "请选择水印图片以预览效果" as NSString
-            let hintAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor(calibratedWhite: 0.52, alpha: 0.92)
-            ]
-            let hSz = hint.size(withAttributes: hintAttrs)
-            let pillRect = CGRect(x: (b.width - hSz.width) * 0.5 - 10, y: (b.height - hSz.height) * 0.5 - 4, width: hSz.width + 20, height: hSz.height + 8)
-            ctx.saveGState()
-            ctx.setFillColor(NSColor(calibratedWhite: 0.97, alpha: 0.92).cgColor)
-            ctx.addPath(CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil))
+        func rounded(_ rect: CGRect, color: NSColor, radius: CGFloat = 3) {
+            guard rect.width > 0, rect.height > 0 else { return }
+            ctx.setFillColor(color.cgColor)
+            ctx.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
             ctx.fillPath()
-            ctx.restoreGState()
-            hint.draw(at: NSPoint(x: (b.width - hSz.width) * 0.5, y: (b.height - hSz.height) * 0.5), withAttributes: hintAttrs)
-            return
         }
 
-        var previewCfg = config
-        previewCfg.defaultPosition = .center
-        let natural = WatermarkRenderer.intrinsicSize(for: previewCfg, scaleMultiplier: 1.0)
-        let availW = max(20, b.width - 20)
-        let availH = max(20, b.height - 14)
-        let scale = min(1.0, min(availW / max(1, natural.width), availH / max(1, natural.height)))
-        let override = WatermarkSessionOverride(customCenterNormalized: CGPoint(x: 0.5, y: 0.54), scaleMultiplier: scale)
-        WatermarkRenderer.draw(config: previewCfg, override: override, in: ctx, canvasRect: b)
+        let sample = b.insetBy(dx: 13, dy: 12)
+        guard sample.width > 30, sample.height > 24 else { return }
+        rounded(sample.offsetBy(dx: 0, dy: -1), color: NSColor(calibratedWhite: 0, alpha: 0.10), radius: 7)
+        rounded(sample, color: body, radius: 7)
+        let barH: CGFloat = 18
+        let titleBar = CGRect(x: sample.minX, y: sample.maxY - barH, width: sample.width, height: barH)
+        rounded(titleBar, color: side, radius: 5)
+        for i in 0..<3 {
+            rounded(CGRect(x: titleBar.minX + 7 + CGFloat(i) * 7, y: titleBar.midY - 2, width: 4, height: 4),
+                    color: muted, radius: 2)
+        }
+        let sidebarW = sample.width * 0.27
+        let sidebar = CGRect(x: sample.minX, y: sample.minY, width: sidebarW, height: sample.height - barH)
+        rounded(sidebar, color: side)
+        for i in 0..<4 {
+            let y = sidebar.maxY - 13 - CGFloat(i) * 10
+            rounded(CGRect(x: sidebar.minX + 8, y: y, width: max(4, sidebar.width - 16), height: 3),
+                    color: i == 1 ? WeSnapTheme.green.withAlphaComponent(0.45) : muted)
+        }
+        let title = "项目概览" as NSString
+        title.draw(at: CGPoint(x: sidebar.maxX + 10, y: sample.maxY - 40),
+                   withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: ink])
+        let contentX = sidebar.maxX + 10
+        let contentW = max(6, sample.maxX - contentX - 11)
+        for (i, factor) in [CGFloat(1), 0.76, 0.9].enumerated() {
+            rounded(CGRect(x: contentX, y: sample.maxY - 49 - CGFloat(i) * 9,
+                           width: contentW * factor, height: 4), color: muted.withAlphaComponent(0.7))
+        }
+        for (idx, height) in [CGFloat(7), 13, 10, 19, 15].enumerated() {
+            rounded(CGRect(x: contentX + CGFloat(idx) * 13, y: sample.minY + 9, width: 9, height: height),
+                    color: WeSnapTheme.green.withAlphaComponent(0.25))
+        }
+
+        if WatermarkRenderer.hasRenderableContent(for: config) {
+            ctx.saveGState()
+            ctx.clip(to: b)
+            WatermarkRenderer.draw(config: config, override: nil, in: ctx, canvasRect: b)
+            ctx.restoreGState()
+        } else {
+            let message = config.kind == .image ? "请选择水印图片" : "请输入水印内容"
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: ink
+            ]
+            let sz = (message as NSString).size(withAttributes: attrs)
+            let hint = CGRect(x: b.midX - sz.width / 2 - 8, y: b.midY - sz.height / 2 - 4,
+                              width: sz.width + 16, height: sz.height + 8)
+            rounded(hint, color: body.withAlphaComponent(0.96), radius: 5)
+            (message as NSString).draw(at: CGPoint(x: hint.minX + 8, y: hint.minY + 4), withAttributes: attrs)
+        }
     }
 }
-
-/// Unified WeChat-style light Settings & Control Panel window with 2 tabs (`通用设置` / `水印与录制`)
-/// and a bottom-right `退出 WeSnap` button for convenient exit when the menu bar icon is hidden.

@@ -14,6 +14,9 @@
     <Product>WeSnap</Product>
     <Description>WeSnap - Native Windows Screenshot, Recording, Offline OCR &amp; Anti-Depix Mosaic</Description>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- WPF owns application startup; keep manifest PerMonitorV2 awareness for its windows.
+         WinForms is used for the tray, not as the application entry point. -->
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <DefaultItemExcludes>$(DefaultItemExcludes);Tests\**</DefaultItemExcludes>
   </PropertyGroup>
 </Project>

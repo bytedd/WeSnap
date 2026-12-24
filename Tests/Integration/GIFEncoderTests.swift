@@ -125,6 +125,31 @@ enum GIFEncoderTests {
             }
         }
 
+        r.register(.integration, "GIFRecordingEncoder: previous frame owns PTS delay and final static hold") {
+            let enc = GIFRecordingEncoder(fps: 10, maxDurationSeconds: 45)
+            defer { enc.clear() }
+            let a = try require(makeCVPixelBuffer(width: 32, height: 32, bytesPerRowAlignment: 128, fillBGRA: (255, 255, 255, 255)))
+            let b = try require(makeCVPixelBuffer(width: 32, height: 32, bytesPerRowAlignment: 128, fillBGRA: (0, 0, 0, 255)))
+            enc.append(pixelBuffer: a, pts: CMTime(seconds: 1, preferredTimescale: 600), processor: nil)
+            enc.append(pixelBuffer: b, pts: CMTime(seconds: 6, preferredTimescale: 600), processor: nil)
+            enc.finishTiming(elapsedSeconds: 7)
+            try withTempDirectory { dir in
+                let url = dir.appendingPathComponent("timing.gif")
+                expect(enc.writeGIF(to: url, preset: .original))
+                let src = try require(CGImageSourceCreateWithURL(url as CFURL, nil))
+                expectEqual(CGImageSourceGetCount(src), 2)
+                @MainActor
+                func delay(_ index: Int) throws -> Double {
+                    let props = try require(CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [String: Any])
+                    let gif = try require(props[kCGImagePropertyGIFDictionary as String] as? [String: Any])
+                    return try require((gif[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double)
+                        ?? (gif[kCGImagePropertyGIFDelayTime as String] as? Double))
+                }
+                expectClose(try delay(0), 5, accuracy: 0.02)
+                expectClose(try delay(1), 2, accuracy: 0.02)
+            }
+        }
+
         r.register(.integration, "GIFRecordingEncoder: high-entropy LZW >4096 clearCode reset, odd-width diff, append-after-export & failure recovery") {
             // 1. High-entropy 160x120 = 19,200 pixels forces multiple >4096 LZW clearCode resets.
             // Place a known marker block in the bottom-right AFTER the high-entropy rows so any LZW

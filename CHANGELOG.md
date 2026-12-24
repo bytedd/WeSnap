@@ -5,6 +5,20 @@ All notable changes to **WeSnap** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed (UI)
+- macOS 设置主界面与菜单栏弹出面板使用 SwiftUI，保留 AppKit 截图、录屏、快捷键捕获等底层交互；水印采用双栏配置和实时位置预览。
+
+### Fixed
+- 两端 GIF 最长 60 秒，MP4 无固定帧数或时长上限；磁盘不足时安全停止，并加强异常停止、时间戳、保存失败重试和临时文件生命周期。
+- 水印调整只改变本次位置和大小，不绕过各格式启用开关；无效内容禁止调整和输出。
+- 纯色隐私遮罩优先于像素马赛克，OCR 不读取遮罩后的原始文字。
+- 修正取消保存、重新框选、剪贴板反馈及 Windows 后台入口。
+
+### Changed
+- macOS 构建与安装包仅支持 Apple Silicon（arm64），不再提供 Intel/Universal Binary；Windows x64 支持不变。
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

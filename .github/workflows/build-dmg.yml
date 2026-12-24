@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build-macos:
-    name: Build Universal macOS DMG
+    name: Build Apple Silicon macOS DMG
     runs-on: macos-15
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -54,28 +54,29 @@ jobs:
           ./scripts/run-tests.sh --shuffle --repeat 2
           ./scripts/run-tests.sh --perf
 
-      - name: Build Universal .app & Package .dmg (macOS Scripts)
+      - name: Build arm64 .app & Package .dmg (macOS Scripts)
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
-          ARCH: universal
+          ARCH: arm64
         run: |
           chmod +x build.sh scripts/generate-icon.sh scripts/package-dmg.sh
           ./scripts/package-dmg.sh
           ls -lh dist/
 
-      - name: Verify Universal Binary & Code Signature
+      - name: Verify arm64 Binary & Code Signature
         shell: bash
         run: |
           file WeSnap.app/Contents/MacOS/WeSnap
           lipo -info WeSnap.app/Contents/MacOS/WeSnap
+          test "$(lipo -archs WeSnap.app/Contents/MacOS/WeSnap)" = "arm64"
           codesign --verify --deep --strict WeSnap.app
 
       - name: Upload macOS DMG Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WeSnap-${{ steps.meta.outputs.version }}-macOS14+-universal
+          name: WeSnap-${{ steps.meta.outputs.version }}-macOS14+-arm64
           path: |
             dist/*.dmg
             dist/*.dmg.sha256
@@ -163,7 +164,7 @@ jobs:
           make_latest: false
           body: |
             自动构建于提交 `${{ github.sha }}`（版本 `${{ needs.build-macos.outputs.version }}`）。
-            - **macOS**：适用于 **macOS 14.0 Sonoma 及以上**（Apple Silicon & Intel Universal `.dmg`）
+            - **macOS**：适用于 **macOS 14.0 Sonoma 及以上**（仅 Apple Silicon arm64 `.dmg`）
             - **Windows**：适用于 **Windows 10/11 64 位**（独立免安装 `.zip`）
           files: |
             release-assets/*.dmg

@@ -37,6 +37,7 @@ public sealed class AppSettings
 
     public event Action<bool>? TrayVisibilityChanged;
     public event Action? WatermarkChanged;
+    public event Action? PersistenceFailed;
 
     private AppSettings()
         : this(Path.Combine(
@@ -63,8 +64,8 @@ public sealed class AppSettings
         set
         {
             if (_data.LaunchAtLogin == value) return;
-            _data.LaunchAtLogin = value;
             ApplyRegistryStartup(value);
+            _data.LaunchAtLogin = value;
             Save();
         }
     }
@@ -133,6 +134,7 @@ public sealed class AppSettings
 
     public void Save()
     {
+        bool failed = false;
         lock (_ioLock)
         {
             string tempPath = _settingsPath + $".{Guid.NewGuid():N}.tmp";
@@ -146,9 +148,11 @@ public sealed class AppSettings
             }
             catch
             {
+                failed = true;
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
             }
         }
+        if (failed) PersistenceFailed?.Invoke();
     }
 
     private AppSettingsData Load()
@@ -177,23 +181,21 @@ public sealed class AppSettings
         {
             using var key = Registry.CurrentUser.OpenSubKey(
                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable: true);
-            if (key == null) return;
+            if (key == null) throw new InvalidOperationException("无法访问系统启动项");
             if (enabled)
             {
                 var exePath = Environment.ProcessPath;
-                if (!string.IsNullOrEmpty(exePath))
-                {
-                    key.SetValue("WeSnap", $"\"{exePath}\" --background");
-                }
+                if (string.IsNullOrEmpty(exePath)) throw new InvalidOperationException("无法找到程序路径");
+                key.SetValue("WeSnap", $"\"{exePath}\" --background");
             }
             else
             {
                 key.DeleteValue("WeSnap", throwOnMissingValue: false);
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Registry access may be restricted by policy
+            throw new InvalidOperationException("开机启动设置失败", ex);
         }
     }
 }

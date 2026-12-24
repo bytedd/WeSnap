@@ -143,6 +143,14 @@ enum ImageExportHelper {
 
     private static let providerStore = ClipboardProviderStore()
 
+    static func installStagedFile(_ stagingURL: URL, at destinationURL: URL) throws {
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
+        } else {
+            try FileManager.default.moveItem(at: stagingURL, to: destinationURL)
+        }
+    }
+
     static func configurePasteboardForTesting(_ client: PasteboardClient?) {
         providerStore.configureClient(client)
     }
@@ -155,7 +163,8 @@ enum ImageExportHelper {
 
     /// Non-blocking clipboard copy: registers a lazy `NSPasteboardItemDataProvider` immediately (<1 ms on main thread)
     /// while kicking off background PNG encoding on `.userInitiated` QoS.
-    static func copyToClipboard(_ cgImage: CGImage, scaleFactor: CGFloat = 2.0) {
+    @discardableResult
+    static func copyToClipboard(_ cgImage: CGImage, scaleFactor: CGFloat = 2.0) -> Bool {
         let pb = providerStore.client()
         let provider = LazyPNGClipboardProvider(cgImage: cgImage)
         let item = NSPasteboardItem()
@@ -164,19 +173,19 @@ enum ImageExportHelper {
 
         if registered && pb.writeItem(item) {
             providerStore.set(provider: provider, changeCount: pb.changeCount)
-            return
+            return true
         }
 
         // Fallback to synchronous write if pasteboard declined lazy provider
         if let pngData = pngData(from: cgImage) {
-            pb.setData(pngData, forType: .png)
+            return pb.setData(pngData, forType: .png)
         } else {
             let safeScale = max(1.0, scaleFactor)
             let size = NSSize(
                 width: CGFloat(cgImage.width) / safeScale,
                 height: CGFloat(cgImage.height) / safeScale
             )
-            pb.writeImage(NSImage(cgImage: cgImage, size: size))
+            return pb.writeImage(NSImage(cgImage: cgImage, size: size))
         }
     }
 
@@ -209,7 +218,8 @@ enum ImageExportHelper {
     }
 
     @MainActor
-    static func saveWithPanel(_ cgImage: CGImage, defaultPrefix: String = "WeSnap") {
+    @discardableResult
+    static func saveWithPanel(_ cgImage: CGImage, defaultPrefix: String = "WeSnap") -> Bool {
         let defaultName = "\(defaultPrefix)_\(formattedTimestamp()).png"
 
         let panel = NSSavePanel()
@@ -223,14 +233,16 @@ enum ImageExportHelper {
         if panel.runModal() == .OK, let url = panel.url {
             guard let data = pngData(from: cgImage) else {
                 ToastHUD.show("保存失败：PNG 编码失败")
-                return
+                return false
             }
             do {
                 try data.write(to: url, options: .atomic)
                 ToastHUD.show("已保存到 \(url.lastPathComponent)")
+                return true
             } catch {
                 ToastHUD.show("保存失败：\(error.localizedDescription)")
             }
         }
+        return false
     }
 }

@@ -135,7 +135,16 @@ public partial class PreferencesWindow : Window
         if (_loading) return;
         var s = AppSettings.Shared;
         if (ReferenceEquals(sender, LaunchAtLoginCheck))
-            s.LaunchAtLogin = LaunchAtLoginCheck.IsChecked == true;
+        {
+            try { s.LaunchAtLogin = LaunchAtLoginCheck.IsChecked == true; }
+            catch (Exception ex)
+            {
+                _loading = true;
+                LaunchAtLoginCheck.IsChecked = s.LaunchAtLogin;
+                _loading = false;
+                System.Windows.MessageBox.Show(ex.Message, "WeSnap");
+            }
+        }
         else if (ReferenceEquals(sender, ShowMainOnLaunchCheck))
             s.ShowMainWindowOnLaunch = ShowMainOnLaunchCheck.IsChecked == true;
         else if (ReferenceEquals(sender, ShowTrayIconCheck))
@@ -238,7 +247,7 @@ public partial class PreferencesWindow : Window
         var previewCfg = AppSettings.Shared.Watermark.Clone();
         previewCfg.DefaultPosition = WatermarkPosition.Center;
 
-        if (previewCfg.Kind == WatermarkKind.Image && string.IsNullOrWhiteSpace(previewCfg.ImagePath))
+        if (!WatermarkRenderer.HasRenderableContent(previewCfg))
         {
             WmPreviewImage.Source = null;
             WmPreviewHintBadge.Visibility = Visibility.Visible;

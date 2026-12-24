@@ -91,6 +91,20 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         let scale = screen.backingScaleFactor
         let windowRects = Self.visibleWindowRects(on: screen)
 
+        let cgImage = try await Self.captureDisplayImage(displayID: targetDisplayID, scale: scale)
+
+        return CapturedScreen(
+            screen: screen,
+            displayID: targetDisplayID,
+            cgImage: cgImage,
+            scaleFactor: scale,
+            windowRects: windowRects
+        )
+    }
+
+    /// Keep non-Sendable ScreenCaptureKit objects inside the nonisolated capture operation.
+    /// Only the immutable CGImage crosses back to the main actor.
+    private nonisolated static func captureDisplayImage(displayID targetDisplayID: CGDirectDisplayID, scale: CGFloat) async throws -> CGImage {
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -116,15 +130,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         config.scalesToFit = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
-        let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-
-        return CapturedScreen(
-            screen: screen,
-            displayID: targetDisplayID,
-            cgImage: cgImage,
-            scaleFactor: scale,
-            windowRects: windowRects
-        )
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
     /// Returns visible on-screen window rects converted into `screen`'s local AppKit coordinates (origin bottom-left).

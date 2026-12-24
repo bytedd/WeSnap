@@ -45,7 +45,7 @@ enum MP4ExportCompressor {
             Task.detached(priority: .userInitiated) {
                 do {
                     try FileManager.default.copyItem(at: sourceURL, to: stagingURL)
-                    _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
+                    try ImageExportHelper.installStagedFile(stagingURL, at: destinationURL)
                     await MainActor.run { completion(true, nil) }
                 } catch {
                     try? FileManager.default.removeItem(at: stagingURL)
@@ -110,12 +110,13 @@ enum MP4ExportCompressor {
                     aOut.alwaysCopiesSampleData = false
                     let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
                     aIn.expectsMediaDataInRealTime = false
-                    if reader.canAdd(aOut) && writer.canAdd(aIn) {
-                        reader.add(aOut)
-                        writer.add(aIn)
-                        audioOut = aOut
-                        audioIn = aIn
+                    guard reader.canAdd(aOut) && writer.canAdd(aIn) else {
+                        throw NSError(domain: "WeSnap.MP4Export", code: -5, userInfo: [NSLocalizedDescriptionKey: "无法保留原视频音频轨道"])
                     }
+                    reader.add(aOut)
+                    writer.add(aIn)
+                    audioOut = aOut
+                    audioIn = aIn
                 }
 
                 guard reader.startReading(), writer.startWriting() else {
@@ -264,7 +265,7 @@ enum MP4ExportCompressor {
 
                 let ok = (writer.status == .completed && reader.status != .failed)
                 if ok {
-                    _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
+                    try ImageExportHelper.installStagedFile(stagingURL, at: destinationURL)
                     await MainActor.run { completion(true, nil) }
                 } else {
                     try? FileManager.default.removeItem(at: stagingURL)

@@ -4,7 +4,11 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="WeSnap"
 VERSION_STR="${VERSION:-$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION")}"
-ARCH_MODE="${ARCH:-universal}"
+ARCH_MODE="${ARCH:-arm64}"
+if [[ "${ARCH_MODE}" != "arm64" ]]; then
+  echo "错误：WeSnap macOS 仅支持 Apple Silicon (arm64)，不再支持 ARCH=${ARCH_MODE}" >&2
+  exit 1
+fi
 DIST_DIR="${PROJECT_DIR}/dist"
 DMG_NAME="${APP_NAME}-v${VERSION_STR}-macOS14+-${ARCH_MODE}.dmg"
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"
@@ -17,6 +21,13 @@ fi
 APP_BUNDLE="${PROJECT_DIR}/${APP_NAME}.app"
 if [[ ! -d "${APP_BUNDLE}" ]]; then
   echo "错误：找不到 ${APP_BUNDLE}" >&2
+  exit 1
+fi
+
+# 防止 SKIP_BUILD=1 时把旧的 Universal/Intel .app 误打包为 arm64。
+APP_BINARY="${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+if [[ ! -f "${APP_BINARY}" ]] || [[ "$(lipo -archs "${APP_BINARY}")" != "arm64" ]]; then
+  echo "错误：WeSnap.app 必须是纯 arm64 二进制，请重新编译后打包。" >&2
   exit 1
 fi
 

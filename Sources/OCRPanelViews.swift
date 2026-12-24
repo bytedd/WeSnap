@@ -9,7 +9,7 @@ final class OCRSidePanelView: NSView {
     private let scrollView = NSScrollView()
     private let textView = NSTextView()
     private var activeRequestID = UUID()
-    private nonisolated(unsafe) var activeOCRToken: OCRRequestToken?
+    private var activeOCRToken: OCRRequestToken?
     private let weChatGreen = WeSnapTheme.green
 
     deinit {
@@ -246,8 +246,8 @@ final class OCRSidePanelView: NSView {
         let text = textView.string
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已复制全部文字（保留格式）")
+        let copied = NSPasteboard.general.setString(text, forType: .string)
+        ToastHUD.show(copied ? "已复制全部文字（保留格式）" : "复制失败，请重试")
     }
 
     @objc private func copyMergedText() {
@@ -258,8 +258,8 @@ final class OCRSidePanelView: NSView {
             .joined(separator: " ")
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已合并换行并复制")
+        let copied = NSPasteboard.general.setString(text, forType: .string)
+        ToastHUD.show(copied ? "已合并换行并复制" : "复制失败，请重试")
     }
 
     @objc private func closeTapped() {
@@ -272,7 +272,7 @@ final class OCRResultPanel: NSPanel {
     private static var activePanels: [OCRResultPanel] = []
     private let textView = NSTextView()
     private let statusLabel = NSTextField(labelWithString: "正在离线识别文字...")
-    private nonisolated(unsafe) var activeOCRToken: OCRRequestToken?
+    private var activeOCRToken: OCRRequestToken?
 
     init(previewImage: CGImage, scaleFactor: CGFloat) {
         let safeScale = max(1.0, scaleFactor)
@@ -443,8 +443,8 @@ final class OCRResultPanel: NSPanel {
         let text = textView.string
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已复制识别文字")
+        let copied = NSPasteboard.general.setString(text, forType: .string)
+        ToastHUD.show(copied ? "已复制识别文字" : "复制失败，请重试")
     }
 
     @objc private func copyMergedText() {
@@ -455,8 +455,8 @@ final class OCRResultPanel: NSPanel {
             .joined(separator: " ")
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        ToastHUD.show("已合并换行并复制")
+        let copied = NSPasteboard.general.setString(text, forType: .string)
+        ToastHUD.show(copied ? "已合并换行并复制" : "复制失败，请重试")
     }
 
     override func close() {

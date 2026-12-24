@@ -178,7 +178,7 @@ struct WatermarkSessionOverride: Equatable {
     var customCenterNormalized: CGPoint? = nil
     /// Multiplier applied on top of configured size (0.35...4.0), used for drag-resizing emoji/image/text in-session.
     var scaleMultiplier: CGFloat = 1.0
-    /// Optional one-shot session enable when the user toggles watermark edit mode on a screenshot whose default is OFF.
+    /// Legacy session flag retained for tests/callers; output always obeys the configured format switch.
     var forceEnabledForSession: Bool = false
 
     mutating func clampScale() {
@@ -259,6 +259,20 @@ final class WatermarkRenderer {
         imageCache.invalidate()
     }
 
+    /// Whether the currently selected watermark has real content, independent of format flags.
+    /// A settings preview may use sample artwork; an actual capture must not.
+    static func hasRenderableContent(for config: WatermarkConfig) -> Bool {
+        switch config.kind {
+        case .text:
+            return !config.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .emoji:
+            return !config.emoji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .image:
+            guard let image = loadWatermarkCGImage(path: config.imagePath) else { return false }
+            return image.width > 0 && image.height > 0
+        }
+    }
+
     /// Computes the natural size of the watermark in logical points before canvas clamping.
     static func intrinsicSize(for config: WatermarkConfig, scaleMultiplier: CGFloat = 1.0) -> CGSize {
         let clampedScale = max(0.35, min(4.0, scaleMultiplier))
@@ -302,11 +316,11 @@ final class WatermarkRenderer {
         var size = intrinsicSize(for: config, scaleMultiplier: scale)
 
         // Never exceed 90% of the canvas
-        let maxW = max(20, canvasRect.width * 0.9)
-        let maxH = max(20, canvasRect.height * 0.9)
+        let maxW = max(1, min(canvasRect.width, canvasRect.width * 0.9))
+        let maxH = max(1, min(canvasRect.height, canvasRect.height * 0.9))
         if size.width > maxW || size.height > maxH {
             let ratio = min(maxW / max(1, size.width), maxH / max(1, size.height))
-            size = CGSize(width: max(16, size.width * ratio), height: max(16, size.height * ratio))
+            size = CGSize(width: max(1, size.width * ratio), height: max(1, size.height * ratio))
         }
 
         let margin: CGFloat = min(14, max(6, min(canvasRect.width, canvasRect.height) * 0.03))
@@ -332,8 +346,8 @@ final class WatermarkRenderer {
         }
 
         // Clamp strictly inside canvasRect
-        let clampedX = max(canvasRect.minX + 2, min(canvasRect.maxX - size.width - 2, origin.x))
-        let clampedY = max(canvasRect.minY + 2, min(canvasRect.maxY - size.height - 2, origin.y))
+        let clampedX = max(canvasRect.minX, min(canvasRect.maxX - size.width, origin.x))
+        let clampedY = max(canvasRect.minY, min(canvasRect.maxY - size.height, origin.y))
         return CGRect(origin: CGPoint(x: clampedX, y: clampedY), size: size)
     }
 
@@ -366,8 +380,10 @@ final class WatermarkRenderer {
         config: WatermarkConfig,
         override: WatermarkSessionOverride?,
         in ctx: CGContext,
-        canvasRect: CGRect
+        canvasRect: CGRect,
+        allowPreviewPlaceholder: Bool = false
     ) {
+        guard allowPreviewPlaceholder || hasRenderableContent(for: config) else { return }
         let rect = resolvedRect(for: config, override: override, in: canvasRect)
         let alpha = max(0.05, min(1.0, config.opacity))
         let baseScale = override?.scaleMultiplier ?? 1.0
@@ -438,8 +454,8 @@ final class WatermarkRenderer {
             if let cg = loadWatermarkCGImage(path: config.imagePath) {
                 ctx.interpolationQuality = .high
                 ctx.draw(cg, in: rect)
-            } else {
-                // Friendly subtle placeholder when user selects image mode before picking a file
+            } else if allowPreviewPlaceholder {
+                // A placeholder is only appropriate in the settings preview, never a real capture.
                 ctx.setFillColor(NSColor(calibratedWhite: 0.0, alpha: 0.35).cgColor)
                 let path = CGPath(roundedRect: rect, cornerWidth: 6, cornerHeight: 6, transform: nil)
                 ctx.addPath(path)

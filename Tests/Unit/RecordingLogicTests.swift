@@ -134,7 +134,7 @@ enum RecordingLogicTests {
 
             let forcedOverride = WatermarkSessionOverride(forceEnabledForSession: true)
             let forcedMP4 = RecordingOptions(format: .mp4, captureSystemAudio: false, maskRegions: [], watermarkConfig: cfg, watermarkOverride: forcedOverride)
-            expect(forcedMP4.watermarkActiveForFormat, "forceEnabledForSession must override format default")
+            expect(!forcedMP4.watermarkActiveForFormat, "Position-only session edits must never bypass format switch")
 
             // AppKit bottom-left (x=100, y=50, w=301, h=201) on 1440x900 display -> SCK top-left y = 900 - 251 = 649
             let gifGeom = RecordingCaptureGeometry.compute(
@@ -199,7 +199,13 @@ enum RecordingLogicTests {
             expect(gate.shouldAcceptAudio(pts: tAudioEnd))
             gate.recordAppendedAudio(pts: tAudioEnd)
 
-            expectEqual(CMTimeCompare(gate.finalEndPTS, tAudioEnd), 0, "finalEndPTS must be max(lastVideoPTS, lastAudioPTS)")
+            expectEqual(CMTimeCompare(gate.finalEndPTS, tAudioEnd), 0)
+            gate.recordAppendedAudio(pts: tAudioEnd, duration: CMTime(seconds: 0.1, preferredTimescale: 600))
+            expectClose(CMTimeGetSeconds(gate.finalEndPTS), 11.6, accuracy: 0.001)
+            expectClose(CMTimeGetSeconds(gate.finalEndPTS(elapsedSeconds: 5)), 15.0, accuracy: 0.001)
+            expect(!ScreenRecordingController.shouldStopForDuration(format: .gif, elapsed: 59.999))
+            expect(ScreenRecordingController.shouldStopForDuration(format: .gif, elapsed: 60))
+            expect(!ScreenRecordingController.shouldStopForDuration(format: .mp4, elapsed: 86_400))
         }
     }
 }
