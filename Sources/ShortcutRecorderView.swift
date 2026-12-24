@@ -213,10 +213,10 @@ final class ShortcutRecorderView: NSView {
 /// The real selected anchor, font, stroke, color, size and opacity are visible.
 final class WatermarkPreviewView: NSView {
     var config: WatermarkConfig = .default {
-        didSet { needsDisplay = true }
+        didSet { if oldValue != config { needsDisplay = true } }
     }
     var darkSample = false {
-        didSet { needsDisplay = true }
+        didSet { if oldValue != darkSample { needsDisplay = true } }
     }
 
     override init(frame frameRect: NSRect) {

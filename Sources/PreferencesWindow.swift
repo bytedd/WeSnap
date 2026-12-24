@@ -8,7 +8,6 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
     private static var sharedWindow: PreferencesWindow?
     let settingsModel = PreferencesSettingsModel()
     var mediaSettingsModel: MediaSettingsModel { settingsModel.media }
-    private let requestedVisibleFrame: NSRect?
     var onStartCapture: (() -> Void)?
 
     static func show(onStartCapture: @escaping () -> Void) {
@@ -33,9 +32,8 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
 
     init(onStartCapture: @escaping () -> Void, visibleFrame: NSRect? = nil) {
         self.onStartCapture = onStartCapture
-        self.requestedVisibleFrame = visibleFrame
         let available = visibleFrame ?? ScreenCaptureEngine.activeScreenVisibleFrame()
-        let size = Self.contentSize(tab: .general, available: available)
+        let size = Self.contentSize(available: available)
         super.init(
             contentRect: NSRect(x: available.midX - size.width / 2, y: available.midY - size.height / 2,
                                 width: size.width, height: size.height),
@@ -51,7 +49,7 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         isReleasedWhenClosed = false
         delegate = self
 
-        settingsModel.onTabChanged = { [weak self] in self?.resizeForCurrentTab() }
+        settingsModel.onTabChanged = { [weak self] in _ = self?.makeFirstResponder(nil) }
         settingsModel.onCapture = { [weak self] in self?.captureNow() }
         settingsModel.onQuit = { NSApp.terminate(nil) }
 
@@ -75,10 +73,11 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
-    private static func contentSize(tab: PreferencesTab, available: NSRect) -> NSSize {
+    private static func contentSize(available: NSRect) -> NSSize {
         let width = max(360, min(680, available.width - 32))
-        let desiredHeight: CGFloat = tab == .media ? 760 : 620
-        let height = max(320, min(desiredHeight, available.height - 60))
+        // Both pages share one stable viewport; the content scrolls on small screens.
+        // Resizing here on every tab change caused synchronous AppKit/SwiftUI layout work.
+        let height = max(320, min(760, available.height - 60))
         return NSSize(width: width, height: height)
     }
 
@@ -88,18 +87,6 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
             x: (available.midX - size.width / 2).rounded(),
             y: (available.midY - size.height / 2).rounded()
         ))
-    }
-
-    private func resizeForCurrentTab() {
-        let available = requestedVisibleFrame ?? screen?.visibleFrame ?? ScreenCaptureEngine.activeScreenVisibleFrame()
-        let before = frame
-        setContentSize(Self.contentSize(tab: settingsModel.selectedTab, available: available))
-        let size = frame.size
-        setFrameOrigin(NSPoint(
-            x: max(available.minX, min(available.maxX - size.width, before.midX - size.width / 2)).rounded(),
-            y: max(available.minY, min(available.maxY - size.height, before.maxY - size.height)).rounded()
-        ))
-        contentView?.layoutSubtreeIfNeeded()
     }
 
     @objc private func appDidBecomeActive() {

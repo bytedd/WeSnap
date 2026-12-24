@@ -99,8 +99,8 @@ private struct MediaWatermarkPreview: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: WatermarkPreviewView, context: Context) {
-        nsView.config = config
-        nsView.darkSample = darkSample
+        if nsView.config != config { nsView.config = config }
+        if nsView.darkSample != darkSample { nsView.darkSample = darkSample }
     }
 }
 
@@ -117,25 +117,30 @@ struct MediaSettingsView: View {
     private let cardBackground = Color(nsColor: WeSnapTheme.groupedCardBg)
 
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionHeader(
-                        "水印设置",
-                        detail: model.enabledFormatCount == 0
-                            ? "未启用 · 可先配置水印"
-                            : "已启用 \(model.enabledFormatCount) / 3"
-                    )
-                    watermarkCard.preferenceLayout("watermarkCard")
+        // Use the real viewport once rather than ViewThatFits measuring multiple
+        // candidate subtrees (including the NSView preview) every time.
+        GeometryReader { geometry in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        sectionHeader(
+                            "水印设置",
+                            detail: model.enabledFormatCount == 0
+                                ? "未启用 · 可先配置水印"
+                                : "已启用 \(model.enabledFormatCount) / 3"
+                        )
+                        watermarkCard(wide: geometry.size.width >= 620)
+                            .preferenceLayout("watermarkCard")
+                    }
+                    VStack(alignment: .leading, spacing: 7) {
+                        sectionHeader("录制与隐私", detail: "配置自动保存")
+                        recordingCard.preferenceLayout("recordingCard")
+                    }
                 }
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionHeader("录制与隐私", detail: "配置自动保存")
-                    recordingCard.preferenceLayout("recordingCard")
-                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .foregroundStyle(primary)
         .tint(green)
@@ -152,10 +157,10 @@ struct MediaSettingsView: View {
         .padding(.horizontal, 5)
     }
 
-    private var watermarkCard: some View {
+    private func watermarkCard(wide: Bool) -> some View {
         VStack(spacing: 0) {
             // Three output switches are independent, not a fourth global toggle.
-            ViewThatFits(in: .horizontal) {
+            if wide {
                 HStack(spacing: 0) {
                     formatTile("截图", detail: "PNG", symbol: "photo", key: \.enabledForScreenshot)
                     Divider().frame(height: 30)
@@ -163,6 +168,7 @@ struct MediaSettingsView: View {
                     Divider().frame(height: 30)
                     formatTile("视频", detail: "MP4 · 不限时", symbol: "video", key: \.enabledForVideo)
                 }
+            } else {
                 VStack(spacing: 0) {
                     formatTile("截图", detail: "PNG", symbol: "photo", key: \.enabledForScreenshot)
                     Divider().padding(.horizontal, 12)
@@ -174,18 +180,21 @@ struct MediaSettingsView: View {
             Divider()
             // At the normal window width the editor and preview are side by side.
             // Compact displays stack them; the outer ScrollView handles height.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 14) {
-                    previewPanel.frame(width: 238)
-                    Rectangle().fill(border).frame(width: 1)
-                    contentPanel.frame(minWidth: 274, maxWidth: .infinity, alignment: .leading)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: 544)
-                VStack(alignment: .leading, spacing: 15) {
-                    previewPanel
-                    Divider()
-                    contentPanel
+            Group {
+                if wide {
+                    HStack(alignment: .top, spacing: 14) {
+                        previewPanel.frame(width: 238)
+                        Rectangle().fill(border).frame(width: 1)
+                        contentPanel.frame(minWidth: 274, maxWidth: .infinity, alignment: .leading)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: 544)
+                } else {
+                    VStack(alignment: .leading, spacing: 15) {
+                        previewPanel
+                        Divider()
+                        contentPanel
+                    }
                 }
             }
             .padding(14)

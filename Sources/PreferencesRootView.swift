@@ -54,10 +54,14 @@ final class PreferencesSettingsModel: ObservableObject {
     func selectTab(_ tab: PreferencesTab) {
         guard selectedTab != tab else { return }
         recorder.stopRecording(restorePrevious: true)
-        selectedTab = tab
-        layoutFrames = [:]
-        media.refresh()
         onTabChanged?()
+        // The settings stores and mounted views are already current. Tab changes
+        // are presentation-only and must not reload config or force window layout.
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            selectedTab = tab
+        }
     }
 
     func setLaunchAtLogin(_ value: Bool) {
@@ -167,14 +171,21 @@ struct PreferencesRootView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            Group {
-                if model.selectedTab == .general {
-                    generalPage
-                } else {
-                    MediaSettingsView(model: model.media)
-                }
+            // Keep both pages mounted so native shortcut recording, the watermark
+            // renderer, scroll positions and editor state survive tab changes.
+            // Invisible content does not receive mouse or accessibility actions.
+            ZStack {
+                generalPage
+                    .opacity(model.selectedTab == .general ? 1 : 0)
+                    .allowsHitTesting(model.selectedTab == .general)
+                    .accessibilityHidden(model.selectedTab != .general)
+                MediaSettingsView(model: model.media)
+                    .opacity(model.selectedTab == .media ? 1 : 0)
+                    .allowsHitTesting(model.selectedTab == .media)
+                    .accessibilityHidden(model.selectedTab != .media)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transaction { transaction in transaction.animation = nil }
             .preferenceLayout("page")
 
             footer.preferenceLayout("footer")
