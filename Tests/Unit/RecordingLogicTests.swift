@@ -203,6 +203,9 @@ enum RecordingLogicTests {
             gate.recordAppendedAudio(pts: tAudioEnd, duration: CMTime(seconds: 0.1, preferredTimescale: 600))
             expectClose(CMTimeGetSeconds(gate.finalEndPTS), 11.6, accuracy: 0.001)
             expectClose(CMTimeGetSeconds(gate.finalEndPTS(elapsedSeconds: 5)), 15.0, accuracy: 0.001)
+            expect(!ScreenRecordingController.shouldStopForDuration(format: .gif, elapsed: 59.999))
+            expect(ScreenRecordingController.shouldStopForDuration(format: .gif, elapsed: 60))
+            expect(!ScreenRecordingController.shouldStopForDuration(format: .mp4, elapsed: 86_400))
         }
     }
 }
