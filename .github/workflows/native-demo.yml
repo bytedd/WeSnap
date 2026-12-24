@@ -41,6 +41,23 @@ jobs:
               }
               try data.write(to: URL(fileURLWithPath: "demos/" + name + ".png"))
               print("\(name): \(rep.pixelsWide)x\(rep.pixelsHigh)")
+              // Prefer WindowServer screenshots for the SwiftUI controls: AppKit's
+              // bitmap caching can omit symbols and incorrectly paint native sliders.
+              if let window = view.window, name == "macos-general" || name == "macos-watermark-recording" || name == "macos-menu" {
+                  window.makeKeyAndOrderFront(nil)
+                  NSApp.activate(ignoringOtherApps: true)
+                  settle(view)
+                  let capture = Process()
+                  capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                  capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), "demos/" + name + "-native.png"]
+                  do {
+                      try capture.run()
+                      capture.waitUntilExit()
+                      print("Native window capture \(name): \(capture.terminationStatus)")
+                  } catch {
+                      print("Window capture unavailable: \(error)")
+                  }
+              }
               return rep
           }
 
@@ -52,6 +69,10 @@ jobs:
               w.appearance = WeSnapTheme.lightAppearance
               w.backgroundColor = WeSnapTheme.pageBg
               view.frame = NSRect(origin: .zero, size: size)
+              if view is NSHostingView<MenuBarPanelView> {
+                  view.wantsLayer = true
+                  view.layer?.backgroundColor = NSColor.white.cgColor
+              }
               w.contentView = view
               w.center()
               w.orderFront(nil)
@@ -61,11 +82,17 @@ jobs:
           @MainActor
           func run() throws {
               _ = NSApplication.shared
+              _ = NSApp.setActivationPolicy(.regular)
+              if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns"), let icon = NSImage(contentsOfFile: path) {
+                  NSApp.applicationIconImage = icon
+              }
               AppSettings.shared.watermarkConfig = WatermarkConfig(enabledForScreenshot: true, enabledForGIF: true,
                   enabledForVideo: true, text: "WeSnap", fontSize: 28)
               let screen = NSRect(x: 0, y: 0, width: 1728, height: 1080)
               let prefs = PreferencesWindow(onStartCapture: {}, visibleFrame: screen)
-              prefs.orderFront(nil)
+              prefs.center()
+              prefs.makeKeyAndOrderFront(nil)
+              NSApp.activate(ignoringOtherApps: true)
               guard let root = prefs.contentView else { throw CocoaError(.fileWriteUnknown) }
               _ = try render(root, name: "macos-general")
               prefs.settingsModel.selectTab(.media)
@@ -144,12 +171,16 @@ jobs:
           SWIFT
           sources=()
           while IFS= read -r src; do sources+=("$src"); done < <(find Sources -name '*.swift' ! -name main.swift | sort)
+          APP="$RUNNER_TEMP/wesnap-demo/WeSnap.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp Resources/Info.plist "$APP/Contents/Info.plist"
+          cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -target arm64-apple-macosx14.0 \
             -framework Cocoa -framework SwiftUI -framework Carbon -framework ScreenCaptureKit \
             -framework Vision -framework CoreML -framework ServiceManagement -framework ImageIO \
             -framework UniformTypeIdentifiers -framework AVFoundation -framework CoreImage -framework CoreMedia \
-            -framework CoreVideo "${sources[@]}" "$RUNNER_TEMP/wesnap-demo/main.swift" -o "$RUNNER_TEMP/wesnap-demo/render"
-          "$RUNNER_TEMP/wesnap-demo/render"
+            -framework CoreVideo "${sources[@]}" "$RUNNER_TEMP/wesnap-demo/main.swift" -o "$APP/Contents/MacOS/WeSnap"
+          "$APP/Contents/MacOS/WeSnap"
           ls -lh demos/
       - uses: actions/upload-artifact@v4
         with:
