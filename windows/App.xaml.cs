@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Threading;
 using System.Windows;
 using Forms = System.Windows.Forms;
+using WeSnap.Models;
 using WeSnap.Services;
 using WeSnap.UI;
 
