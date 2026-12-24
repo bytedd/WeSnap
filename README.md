@@ -17,6 +17,36 @@ WeSnap 是一款免费开源、致敬微信截图交互的桌面工具。macOS �
 
 > **English:** WeSnap is a free, open-source, native screenshot and screen recording utility for Apple Silicon Macs (macOS 14+) and Windows 10/11 x64. It supports regional capture, privacy masks, GIF and MP4 recording, offline OCR, and customizable watermarks. macOS also supports advanced annotation, in-image text selection and pinned screenshots. WeSnap is not affiliated with Tencent or WeChat.
 
+## 功能演示
+
+以下画面由当前版本在原生 macOS / Windows 环境渲染，使用示例数据，不含真实个人信息。
+
+### macOS
+
+**区域截图 · 标注 · 隐私遮罩 · 水印**
+
+<div align="center">
+  <img src="assets/demo-macos-annotation-privacy.png" alt="macOS 区域截图、矩形和箭头标注、隐私遮罩、水印及 GIF/MP4 入口" width="900" />
+</div>
+
+选区可移动和缩放，工具栏集成注释、实心遮罩、马赛克、GIF / MP4 录制、离线 OCR 与贴图。
+
+| 通用设置（SwiftUI） | 水印与录制（SwiftUI） |
+| :---: | :---: |
+| <img src="assets/demo-macos-general.png" alt="macOS 通用设置、快捷键与屏幕录制权限" width="340" /> | <img src="assets/demo-macos-watermark-recording.png" alt="macOS 水印实时预览、格式独立开关与录制设置" width="340" /> |
+
+每种输出格式独立控制水印；GIF 最长 60 秒，MP4 无固定时长上限。
+
+| 菜单栏面板 | 离线 OCR 提取文字（示例文本） |
+| :---: | :---: |
+| <img src="assets/demo-macos-menu.png" alt="macOS 原生菜单栏操作面板" width="254" /> | <img src="assets/demo-macos-ocr.png" alt="macOS OCR 文字提取面板与复制功能" width="340" /> |
+
+### Windows
+
+| 通用设置（WPF） | 水印与录制（WPF） |
+| :---: | :---: |
+| <img src="assets/demo-windows-general.png" alt="Windows 通用设置和快捷键" width="340" /> | <img src="assets/demo-windows-media.png" alt="Windows 水印配置、实时预览与录制隐私设置" width="340" /> |
+
 ## 下载与安装
 
 前往 [GitHub Releases](https://github.com/bytedd/WeSnap/releases) 下载对应平台的安装包。开发版构建可在 [GitHub Actions](https://github.com/bytedd/WeSnap/actions/workflows/build-dmg.yml) 查看。
@@ -210,7 +240,7 @@ WeSnap/
 │   └── Tests/                # xUnit 测试
 ├── scripts/                  # 两端构建、测试及打包脚本
 ├── Resources/                # macOS 应用资源
-├── assets/                   # 应用图标
+├── assets/                   # 应用图标与功能演示图
 ├── .github/workflows/        # 双平台 CI/CD
 ├── VERSION
 └── LICENSE
