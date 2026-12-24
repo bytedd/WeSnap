@@ -1193,11 +1193,14 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             }
             stream = nil
             sampleQueue.async { [weak self] in
-                self?.assetWriter?.cancelWriting()
-                self?.gifEncoder?.clear()
-                self?.cleanupTempFiles()
+                guard let controller = self else { return }
+                controller.assetWriter?.cancelWriting()
+                controller.gifEncoder?.clear()
+                controller.cleanupTempFiles()
+                // Capture the immutable controller rather than the outer weak
+                // storage when entering the concurrently executing MainActor task.
                 Task { @MainActor in
-                    if Self.activeController === self {
+                    if Self.activeController === controller {
                         Self.activeController = nil
                     }
                 }
