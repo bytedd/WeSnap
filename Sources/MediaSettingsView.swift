@@ -48,7 +48,7 @@ final class MediaSettingsModel: ObservableObject {
     }
 
     var opacityBinding: Binding<Double> {
-        Binding(get: { Double(watermark.opacity * 100) }, set: { self.set(\.opacity, CGFloat($0) / 100) })
+        Binding(get: { Double(self.watermark.opacity * 100) }, set: { self.set(\.opacity, CGFloat($0) / 100) })
     }
 
     func colorBinding(_ key: WritableKeyPath<WatermarkConfig, String>) -> Binding<Color> {
