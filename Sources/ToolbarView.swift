@@ -203,6 +203,7 @@ final class ToolbarView: NSView {
     private(set) var style: AnnotationStyle = .default
     private(set) var isAnnotationDragEnabled: Bool = true
     private(set) var isWatermarkEditEnabled: Bool = false
+    private var isWatermarkEditAvailable = false
 
     private let mainBar = NSView()
     private let mainStack = NSStackView()
@@ -494,8 +495,16 @@ final class ToolbarView: NSView {
         refreshDragToggleButton()
     }
 
+    func setWatermarkEditAvailable(_ available: Bool) {
+        isWatermarkEditAvailable = available
+        if !available {
+            isWatermarkEditEnabled = false
+        }
+        refreshWatermarkButton()
+    }
+
     func setWatermarkEditEnabled(_ enabled: Bool) {
-        isWatermarkEditEnabled = enabled
+        isWatermarkEditEnabled = enabled && isWatermarkEditAvailable
         refreshWatermarkButton()
     }
 
@@ -514,9 +523,14 @@ final class ToolbarView: NSView {
 
     private func refreshWatermarkButton() {
         guard let btn = watermarkButton else { return }
+        btn.isEnabled = isWatermarkEditAvailable
+        btn.alphaValue = isWatermarkEditAvailable ? 1.0 : 0.32
         btn.isToolActive = isWatermarkEditEnabled
         btn.contentTintColor = isWatermarkEditEnabled ? weChatGreen : iconNormalColor
-        if isWatermarkEditEnabled {
+        if !isWatermarkEditAvailable {
+            btn.hoverTitle = "未设置有效水印"
+            btn.hoverDetail = "请先在设置中启用水印并填写内容或选择有效图片"
+        } else if isWatermarkEditEnabled {
             btn.hoverTitle = "调整水印：进行中"
             btn.hoverDetail = "拖拽水印移动位置，拖拽四角缩放（仅对本次生效）"
         } else {
@@ -706,6 +720,7 @@ final class ToolbarView: NSView {
     }
 
     @objc private func watermarkEditClicked() {
+        guard isWatermarkEditAvailable else { return }
         let next = !isWatermarkEditEnabled
         setWatermarkEditEnabled(next)
         delegate?.toolbarDidToggleWatermarkEdit(next)

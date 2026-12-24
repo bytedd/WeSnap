@@ -259,6 +259,20 @@ final class WatermarkRenderer {
         imageCache.invalidate()
     }
 
+    /// Whether the currently selected watermark has real content, independent of format flags.
+    /// A settings preview may use sample artwork; an actual capture must not.
+    static func hasRenderableContent(for config: WatermarkConfig) -> Bool {
+        switch config.kind {
+        case .text:
+            return !config.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .emoji:
+            return !config.emoji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .image:
+            guard let image = loadWatermarkCGImage(path: config.imagePath) else { return false }
+            return image.width > 0 && image.height > 0
+        }
+    }
+
     /// Computes the natural size of the watermark in logical points before canvas clamping.
     static func intrinsicSize(for config: WatermarkConfig, scaleMultiplier: CGFloat = 1.0) -> CGSize {
         let clampedScale = max(0.35, min(4.0, scaleMultiplier))
@@ -366,8 +380,10 @@ final class WatermarkRenderer {
         config: WatermarkConfig,
         override: WatermarkSessionOverride?,
         in ctx: CGContext,
-        canvasRect: CGRect
+        canvasRect: CGRect,
+        allowPreviewPlaceholder: Bool = false
     ) {
+        guard allowPreviewPlaceholder || hasRenderableContent(for: config) else { return }
         let rect = resolvedRect(for: config, override: override, in: canvasRect)
         let alpha = max(0.05, min(1.0, config.opacity))
         let baseScale = override?.scaleMultiplier ?? 1.0
@@ -438,8 +454,8 @@ final class WatermarkRenderer {
             if let cg = loadWatermarkCGImage(path: config.imagePath) {
                 ctx.interpolationQuality = .high
                 ctx.draw(cg, in: rect)
-            } else {
-                // Friendly subtle placeholder when user selects image mode before picking a file
+            } else if allowPreviewPlaceholder {
+                // A placeholder is only appropriate in the settings preview, never a real capture.
                 ctx.setFillColor(NSColor(calibratedWhite: 0.0, alpha: 0.35).cgColor)
                 let path = CGPath(roundedRect: rect, cornerWidth: 6, cornerHeight: 6, transform: nil)
                 ctx.addPath(path)

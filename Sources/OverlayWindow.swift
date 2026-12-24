@@ -278,6 +278,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private var isAnnotationDragEnabled: Bool { AppSettings.shared.isAnnotationDragEnabled }
     private var isWatermarkEditMode: Bool = false
     private var watermarkOverride = WatermarkSessionOverride()
+    private var lastWatermarkAvailabilityConfig: WatermarkConfig?
+    private var isWatermarkAvailable = false
     private var lastCursor: NSCursor?
     private var isDismissed: Bool = false
 
@@ -339,6 +341,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
         toolbar.delegate = self
         toolbar.setAnnotationDragEnabled(AppSettings.shared.isAnnotationDragEnabled)
+        refreshWatermarkAvailability(forceRevalidate: true)
         toolbar.isHidden = true
         addSubview(toolbar)
         syncInitialMousePosition(globalMouseOverride: initialMouseLocation)
@@ -489,8 +492,33 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
     }
 
+    // Cache validation by config so mouse-move/drag rendering does not repeatedly read
+    // an image file from disk. Revalidate at selection, edit entry and final output.
+    private func refreshWatermarkAvailability(forceRevalidate: Bool = false) {
+        let config = AppSettings.shared.watermarkConfig
+        guard forceRevalidate || lastWatermarkAvailabilityConfig != config else { return }
+        lastWatermarkAvailabilityConfig = config
+        isWatermarkAvailable = config.isAnyEnabled && WatermarkRenderer.hasRenderableContent(for: config)
+        toolbar.setWatermarkEditAvailable(isWatermarkAvailable)
+        if !isWatermarkAvailable {
+            isWatermarkEditMode = false
+            switch dragMode {
+            case .movingWatermark, .resizingWatermark:
+                dragMode = .none
+            default:
+                break
+            }
+            watermarkOverride = WatermarkSessionOverride()
+            watermarkRasterKey = nil
+            watermarkLayer.contents = nil
+            watermarkLayer.isHidden = true
+        }
+    }
+
     private var shouldShowWatermarkInOverlay: Bool {
-        AppSettings.shared.watermarkConfig.enabledForScreenshot || watermarkOverride.forceEnabledForSession
+        refreshWatermarkAvailability()
+        return isWatermarkAvailable &&
+            (lastWatermarkAvailabilityConfig?.enabledForScreenshot == true || watermarkOverride.forceEnabledForSession)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -1704,6 +1732,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             toolbar.isHidden = true
             return
         }
+        refreshWatermarkAvailability(forceRevalidate: true)
         let placement = CaptureOverlayGeometry.toolbarPlacement(
             selectionRect: rect,
             toolbarSize: toolbar.preferredSize,
@@ -1717,6 +1746,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private func renderedFinalImage(includeAnnotations: Bool = true) -> CGImage? {
         commitActiveTextEditor()
         guard let rect = selectionRect?.standardized else { return nil }
+        refreshWatermarkAvailability(forceRevalidate: true)
         let wmActive = includeAnnotations && shouldShowWatermarkInOverlay
         return AnnotationRenderer.renderCroppedImage(
             baseImage: captured.cgImage,
@@ -1783,6 +1813,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func toolbarDidToggleWatermarkEdit(_ enabled: Bool) {
+        refreshWatermarkAvailability(forceRevalidate: true)
+        guard !enabled || isWatermarkAvailable else {
+            syncWatermarkLayer(allowRasterize: true)
+            invalidateInteractiveOverlay()
+            return
+        }
         isWatermarkEditMode = enabled
         toolbar.setWatermarkEditEnabled(enabled)
         if enabled {
@@ -1809,6 +1845,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             solidMosaicMode: AppSettings.shared.solidMosaicMode
         )
 
+        refreshWatermarkAvailability(forceRevalidate: true)
         let options = RecordingOptions(
             format: format,
             captureSystemAudio: captureAudio,

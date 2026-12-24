@@ -278,7 +278,7 @@ final class WatermarkPreviewView: NSView {
         let availH = max(20, b.height - 14)
         let scale = min(1.0, min(availW / max(1, natural.width), availH / max(1, natural.height)))
         let override = WatermarkSessionOverride(customCenterNormalized: CGPoint(x: 0.5, y: 0.54), scaleMultiplier: scale)
-        WatermarkRenderer.draw(config: previewCfg, override: override, in: ctx, canvasRect: b)
+        WatermarkRenderer.draw(config: previewCfg, override: override, in: ctx, canvasRect: b, allowPreviewPlaceholder: true)
     }
 }
 
