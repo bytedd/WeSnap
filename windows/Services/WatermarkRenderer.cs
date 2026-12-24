@@ -12,6 +12,15 @@ namespace WeSnap.Services;
 /// </summary>
 public static class WatermarkRenderer
 {
+    public static bool HasRenderableContent(WatermarkConfig config)
+    {
+        if (config.Kind == WatermarkKind.Text) return !string.IsNullOrWhiteSpace(config.Text);
+        if (config.Kind == WatermarkKind.Emoji) return !string.IsNullOrWhiteSpace(config.Emoji);
+        if (config.Kind != WatermarkKind.Image) return false;
+        using var image = TryLoadImageUnlocked(config.ImagePath);
+        return image != null && image.Width > 0 && image.Height > 0;
+    }
+
     public static RectangleF ResolveRect(
         WatermarkConfig config,
         WatermarkSessionOverride? sessionOverride,
@@ -21,12 +30,12 @@ public static class WatermarkRenderer
         var scale = Math.Clamp(sessionOverride?.ScaleMultiplier ?? 1.0f, 0.35f, 4.0f);
         var size = MeasureIntrinsicSize(config, scale, graphics);
 
-        var maxW = Math.Max(20f, canvasRect.Width * 0.9f);
-        var maxH = Math.Max(20f, canvasRect.Height * 0.9f);
+        var maxW = Math.Max(1f, Math.Min(canvasRect.Width, canvasRect.Width * 0.9f));
+        var maxH = Math.Max(1f, Math.Min(canvasRect.Height, canvasRect.Height * 0.9f));
         if (size.Width > maxW || size.Height > maxH)
         {
             var ratio = Math.Min(maxW / Math.Max(1f, size.Width), maxH / Math.Max(1f, size.Height));
-            size = new SizeF(Math.Max(16f, size.Width * ratio), Math.Max(16f, size.Height * ratio));
+            size = new SizeF(Math.Max(1f, size.Width * ratio), Math.Max(1f, size.Height * ratio));
         }
 
         var margin = Math.Clamp(Math.Min(canvasRect.Width, canvasRect.Height) * 0.03f, 6f, 14f);
@@ -65,8 +74,8 @@ public static class WatermarkRenderer
             }
         }
 
-        x = Math.Clamp(x, canvasRect.Left + 2f, Math.Max(canvasRect.Left + 2f, canvasRect.Right - size.Width - 2f));
-        y = Math.Clamp(y, canvasRect.Top + 2f, Math.Max(canvasRect.Top + 2f, canvasRect.Bottom - size.Height - 2f));
+        x = Math.Clamp(x, canvasRect.Left, Math.Max(canvasRect.Left, canvasRect.Right - size.Width));
+        y = Math.Clamp(y, canvasRect.Top, Math.Max(canvasRect.Top, canvasRect.Bottom - size.Height));
         return new RectangleF(x, y, size.Width, size.Height);
     }
 
@@ -132,6 +141,7 @@ public static class WatermarkRenderer
         WatermarkSessionOverride? sessionOverride,
         RectangleF canvasRect)
     {
+        if (!HasRenderableContent(config)) return;
         var rect = ResolveRect(config, sessionOverride, canvasRect, g);
         var baseScale = Math.Clamp(sessionOverride?.ScaleMultiplier ?? 1.0f, 0.35f, 4.0f);
         var natural = MeasureIntrinsicSize(config, baseScale, g);

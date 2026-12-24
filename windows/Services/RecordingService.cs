@@ -25,9 +25,9 @@ public sealed class RecordingOptions
     public WatermarkConfig Watermark { get; init; } = new();
     public WatermarkSessionOverride? WatermarkOverride { get; init; }
 
-    public bool IsWatermarkActive => Format == RecordingFormat.Gif
-        ? (Watermark.EnabledForGif || WatermarkOverride?.ForceEnabledForSession == true)
-        : (Watermark.EnabledForVideo || WatermarkOverride?.ForceEnabledForSession == true);
+    public bool IsWatermarkActive =>
+        (Format == RecordingFormat.Gif ? Watermark.EnabledForGif : Watermark.EnabledForVideo)
+        && WatermarkRenderer.HasRenderableContent(Watermark);
 }
 
 /// <summary>
@@ -83,6 +83,10 @@ public sealed class RecordingService : IDisposable
     }
 
     public bool IsRecording => _isRecording;
+    public Task CaptureCompletion => _captureTask ?? Task.CompletedTask;
+    public string? StopReason { get; private set; }
+
+    public static int MaxFramesFor(RecordingFormat format) => format == RecordingFormat.Gif ? 540 : 1200;
 
     public RecordingService(RecordingOptions options)
     {
@@ -112,7 +116,7 @@ public sealed class RecordingService : IDisposable
 
         if (_options.Format == RecordingFormat.Gif)
         {
-            _gifEncoder = new FastGif89aEncoder(maxFrames: 450);
+            _gifEncoder = new FastGif89aEncoder(maxFrames: MaxFramesFor(_options.Format));
         }
         else
         {
@@ -128,15 +132,21 @@ public sealed class RecordingService : IDisposable
 
         int fps = _options.Format == RecordingFormat.Gif ? 12 : 24;
         int intervalMs = Math.Max(33, 1000 / fps);
-        int maxFrames = _options.Format == RecordingFormat.Gif ? 450 : 1200;
+        int maxFrames = MaxFramesFor(_options.Format);
 
         _captureTask = Task.Run(async () =>
         {
             var wallClock = System.Diagnostics.Stopwatch.StartNew();
             long lastCaptureMs = 0;
             bool hasCaptured = false;
-            while (!token.IsCancellationRequested && FrameCount < maxFrames)
+            long lastSuccessMs = 0;
+            while (!token.IsCancellationRequested)
             {
+                if (FrameCount >= maxFrames || (_options.Format == RecordingFormat.Gif && wallClock.ElapsedMilliseconds >= 45_000))
+                {
+                    StopReason = "已达到录制上限，自动停止并保存。";
+                    break;
+                }
                 long frameStartMs = wallClock.ElapsedMilliseconds;
                 int actualDelayMs = hasCaptured
                     ? Math.Clamp((int)(frameStartMs - lastCaptureMs), 20, 5000)
@@ -146,11 +156,15 @@ public sealed class RecordingService : IDisposable
                     CaptureSingleFrame(rect.Left, rect.Top, capW, capH, actualDelayMs);
                     lastCaptureMs = frameStartMs;
                     hasCaptured = true;
+                    lastSuccessMs = wallClock.ElapsedMilliseconds;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Transient GDI CopyFromScreen failures (UAC prompt, Win+L, RDP transition)
-                    // should skip this tick rather than terminating the capture loop.
+                    if (wallClock.ElapsedMilliseconds - lastSuccessMs >= 3000 || ex is IOException)
+                    {
+                        StopReason = $"录制中断：{ex.Message}。可保存已录制的内容。";
+                        break;
+                    }
                 }
                 long elapsed = wallClock.ElapsedMilliseconds - frameStartMs;
                 int wait = Math.Max(4, intervalMs - (int)elapsed);
@@ -256,32 +270,28 @@ public sealed class RecordingService : IDisposable
         }
     }
 
+    private static Rectangle ToPixelMask(RectangleF rect, int width, int height)
+    {
+        int left = Math.Clamp((int)Math.Floor(rect.Left * width), 0, width);
+        int top = Math.Clamp((int)Math.Floor(rect.Top * height), 0, height);
+        int right = Math.Clamp((int)Math.Ceiling(rect.Right * width), left, width);
+        int bottom = Math.Clamp((int)Math.Ceiling(rect.Bottom * height), top, height);
+        return Rectangle.FromLTRB(left, top, right, bottom);
+    }
+
     public static List<MosaicProcessor.MaskRegion>? ComputePixelMaskRegions(int capW, int capH, RecordingOptions options)
     {
         if (options.MaskRegions.Count > 0)
         {
             return options.MaskRegions.Select(m => new MosaicProcessor.MaskRegion(
-                new Rectangle(
-                    (int)Math.Round(m.RectNormalized.X * capW),
-                    (int)Math.Round(m.RectNormalized.Y * capH),
-                    (int)Math.Round(m.RectNormalized.Width * capW),
-                    (int)Math.Round(m.RectNormalized.Height * capH)),
-                m.IsSolid,
-                m.SolidColor,
-                m.BlockSize)).ToList();
+                ToPixelMask(m.RectNormalized, capW, capH),
+                m.IsSolid, m.SolidColor, m.BlockSize)).OrderBy(m => m.IsSolid).ToList();
         }
         if (options.MosaicNormalizedRects.Count > 0)
         {
             var defaultSolid = Color.FromArgb(255, 28, 28, 30);
             return options.MosaicNormalizedRects.Select(n => new MosaicProcessor.MaskRegion(
-                new Rectangle(
-                    (int)Math.Round(n.X * capW),
-                    (int)Math.Round(n.Y * capH),
-                    (int)Math.Round(n.Width * capW),
-                    (int)Math.Round(n.Height * capH)),
-                options.SolidRedaction,
-                defaultSolid,
-                18)).ToList();
+                ToPixelMask(n, capW, capH), options.SolidRedaction, defaultSolid, 18)).ToList();
         }
         return null;
     }
@@ -495,6 +505,7 @@ public sealed class RecordingService : IDisposable
         int frameByteLength = _mp4Width * _mp4Height * 4;
         using var readStream = new FileStream(_mp4SpoolPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
 
+        int sampleReadFailed = 0;
         mss.SampleRequested += (_, args) =>
         {
             try
@@ -518,7 +529,7 @@ public sealed class RecordingService : IDisposable
                     while (totalRead < sampleBuf.Length)
                     {
                         int n = inflate.Read(sampleBuf, totalRead, sampleBuf.Length - totalRead);
-                        if (n <= 0) break;
+                        if (n <= 0) throw new EndOfStreamException("录制临时文件不完整");
                         totalRead += n;
                     }
                 }
@@ -528,39 +539,51 @@ public sealed class RecordingService : IDisposable
             }
             catch
             {
+                Interlocked.Exchange(ref sampleReadFailed, 1);
                 args.Request.Sample = null;
             }
         };
 
         string fullOutputPath = Path.GetFullPath(outputPath);
         var outDir = Path.GetDirectoryName(fullOutputPath) ?? Path.GetTempPath();
-        var outName = Path.GetFileName(fullOutputPath);
+        string stageName = $".WeSnap_mp4_stage_{Guid.NewGuid():N}.mp4";
+        string stagePath = Path.Combine(outDir, stageName);
         Directory.CreateDirectory(outDir);
-        var folder = await StorageFolder.GetFolderFromPathAsync(outDir);
-        var destFile = await folder.CreateFileAsync(outName, CreationCollisionOption.ReplaceExisting);
-        using var destStream = await destFile.OpenAsync(FileAccessMode.ReadWrite);
-
-        var profile = MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);
-        profile.Audio = null;
-        profile.Video.Width = outW;
-        profile.Video.Height = outH;
-        profile.Video.Bitrate = preset switch
+        try
         {
-            ExportCompressionPreset.Balanced => Math.Max(1_200_000U, outW * outH * 3U),
-            ExportCompressionPreset.Compact => Math.Max(700_000U, outW * outH * 2U),
-            _ => Math.Max(2_500_000U, outW * outH * 5U)
-        };
+            var folder = await StorageFolder.GetFolderFromPathAsync(outDir);
+            var destFile = await folder.CreateFileAsync(stageName, CreationCollisionOption.FailIfExists);
+            using (var destStream = await destFile.OpenAsync(FileAccessMode.ReadWrite))
+            {
+                var profile = MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);
+                profile.Audio = null;
+                profile.Video.Width = outW;
+                profile.Video.Height = outH;
+                profile.Video.Bitrate = preset switch
+                {
+                    ExportCompressionPreset.Balanced => Math.Max(1_200_000U, outW * outH * 3U),
+                    ExportCompressionPreset.Compact => Math.Max(700_000U, outW * outH * 2U),
+                    _ => Math.Max(2_500_000U, outW * outH * 5U)
+                };
 
-        var transcoder = new MediaTranscoder
+                var transcoder = new MediaTranscoder
+                {
+                    // Explicitly force 100% pure-software encoding for maximum driver/VM/RDP compatibility
+                    HardwareAccelerationEnabled = false
+                };
+
+                var prep = await transcoder.PrepareMediaStreamSourceTranscodeAsync(mss, destStream, profile);
+                if (!prep.CanTranscode) return false;
+                await prep.TranscodeAsync();
+            }
+            if (Volatile.Read(ref sampleReadFailed) != 0) return false;
+            File.Move(stagePath, fullOutputPath, overwrite: true);
+            return true;
+        }
+        finally
         {
-            // Explicitly force 100% pure-software encoding for maximum driver/VM/RDP compatibility
-            HardwareAccelerationEnabled = false
-        };
-
-        var prep = await transcoder.PrepareMediaStreamSourceTranscodeAsync(mss, destStream, profile);
-        if (!prep.CanTranscode) return false;
-        await prep.TranscodeAsync();
-        return true;
+            try { if (File.Exists(stagePath)) File.Delete(stagePath); } catch { }
+        }
     }
 
     public void Dispose()
