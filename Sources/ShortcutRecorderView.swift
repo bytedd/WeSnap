@@ -6,7 +6,14 @@ final class ShortcutRecorderView: NSView {
 
     private(set) var isRecording = false { didSet { refreshUI() } }
     private var currentCombo: HotKeyCombo? = HotKeyManager.shared.currentCombo
-    private nonisolated(unsafe) var localKeyMonitor: Any?
+    // AppKit's opaque monitor token is accessed exclusively on MainActor.
+    // The immutable handle allows nonisolated deinit to schedule its removal.
+    private struct MonitorHandle: @unchecked Sendable {
+        let token: Any
+        @MainActor func remove() { NSEvent.removeMonitor(token) }
+    }
+
+    private var localKeyMonitor: MonitorHandle?
 
     private let label = NSTextField(labelWithString: "")
     private let clearBtn = NSButton(frame: .zero)
@@ -56,8 +63,11 @@ final class ShortcutRecorderView: NSView {
 
     deinit {
         if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { monitor.remove() }
+            } else {
+                Task { @MainActor in monitor.remove() }
+            }
         }
     }
 
@@ -93,9 +103,13 @@ final class ShortcutRecorderView: NSView {
         window?.makeFirstResponder(self)
         HotKeyManager.shared.suspendForRecording()
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        if let token = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard let self = self, self.isRecording else { return event }
             return self.handleRecordedKeyEvent(event)
+        }) {
+            localKeyMonitor = MonitorHandle(token: token)
+        } else {
+            stopRecording(restorePrevious: true)
         }
     }
 
@@ -103,7 +117,7 @@ final class ShortcutRecorderView: NSView {
         guard isRecording else { return }
         isRecording = false
         if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
+            monitor.remove()
             localKeyMonitor = nil
         }
         if restorePrevious {

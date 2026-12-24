@@ -276,13 +276,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ImageExportHelper.flushPendingClipboardIfNeeded()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        HotKeyManager.shared.unregister()
         ScreenRecordingController.stopIfActive()
         overlayWindow?.dismissOverlay()
         overlayWindow = nil
         PinnedWindow.closeAll()
         OCRResultPanel.closeAll()
         PreferencesWindow.closeIfOpen()
+        HotKeyManager.shared.shutdown()
     }
 
     @objc private func handleEnvironmentInvalidation() {

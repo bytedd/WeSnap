@@ -9,7 +9,7 @@ final class OCRSidePanelView: NSView {
     private let scrollView = NSScrollView()
     private let textView = NSTextView()
     private var activeRequestID = UUID()
-    private nonisolated(unsafe) var activeOCRToken: OCRRequestToken?
+    private var activeOCRToken: OCRRequestToken?
     private let weChatGreen = WeSnapTheme.green
 
     deinit {
@@ -272,7 +272,7 @@ final class OCRResultPanel: NSPanel {
     private static var activePanels: [OCRResultPanel] = []
     private let textView = NSTextView()
     private let statusLabel = NSTextField(labelWithString: "正在离线识别文字...")
-    private nonisolated(unsafe) var activeOCRToken: OCRRequestToken?
+    private var activeOCRToken: OCRRequestToken?
 
     init(previewImage: CGImage, scaleFactor: CGFloat) {
         let safeScale = max(1.0, scaleFactor)

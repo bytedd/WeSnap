@@ -24,18 +24,24 @@ protocol ToolbarViewDelegate: AnyObject {
 final class ToolbarHoverTooltipController {
     nonisolated static let defaultDelay: TimeInterval = 0.7
 
-    private nonisolated(unsafe) var pendingWorkItem: DispatchWorkItem?
-    private nonisolated(unsafe) var tooltipPanel: NSPanel?
+    // These resources are mutated only on MainActor. At deinit, the final
+    // snapshot allows cancellation and asynchronous AppKit cleanup without
+    // accessing non-Sendable actor state from a nonisolated destructor.
+    private struct CleanupState: @unchecked Sendable {
+        var pendingWorkItem: DispatchWorkItem?
+        var tooltipPanel: NSPanel?
+    }
+
+    private var cleanup = CleanupState()
     private weak var hoveredButton: NSView?
 
     deinit {
-        pendingWorkItem?.cancel()
-        pendingWorkItem = nil
-        if let panel = tooltipPanel {
-            tooltipPanel = nil
+        let state = cleanup
+        state.pendingWorkItem?.cancel()
+        if state.tooltipPanel != nil {
             Task { @MainActor in
-                panel.orderOut(nil)
-                panel.close()
+                state.tooltipPanel?.orderOut(nil)
+                state.tooltipPanel?.close()
             }
         }
     }
@@ -50,7 +56,7 @@ final class ToolbarHoverTooltipController {
                 self.showTooltip(for: btn, in: win, title: title, detail: detail)
             }
         }
-        pendingWorkItem = work
+        cleanup.pendingWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -61,13 +67,13 @@ final class ToolbarHoverTooltipController {
     }
 
     func cancelAndHide() {
-        pendingWorkItem?.cancel()
-        pendingWorkItem = nil
+        cleanup.pendingWorkItem?.cancel()
+        cleanup.pendingWorkItem = nil
         hoveredButton = nil
-        if let panel = tooltipPanel {
+        if let panel = cleanup.tooltipPanel {
             panel.orderOut(nil)
             panel.close()
-            tooltipPanel = nil
+            cleanup.tooltipPanel = nil
         }
     }
 
@@ -133,7 +139,7 @@ final class ToolbarHoverTooltipController {
         panel.contentView = container
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        tooltipPanel = panel
+        cleanup.tooltipPanel = panel
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.14

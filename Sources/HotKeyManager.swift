@@ -186,9 +186,9 @@ final class HotKeyManager {
     private static let savedComboKey = "WeSnap.HotKeyCombo.v2"
 
     private var defaults: UserDefaults = .standard
-    private nonisolated(unsafe) var registrar: HotKeyRegistrar = CarbonHotKeyRegistrar()
-    private nonisolated(unsafe) var hotKeyToken: AnyObject?
-    private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
+    private var registrar: HotKeyRegistrar = CarbonHotKeyRegistrar()
+    private var hotKeyToken: AnyObject?
+    private var eventHandlerRef: EventHandlerRef?
     private(set) var isSuspendedForRecording = false
 
     var onTrigger: (@MainActor () -> Void)?
@@ -209,15 +209,16 @@ final class HotKeyManager {
         installHandler()
     }
 
-    deinit {
-        if let token = hotKeyToken {
-            registrar.unregisterHotKey(token)
-            hotKeyToken = nil
-        }
+    // This process-lifetime singleton owns Carbon resources. AppDelegate calls
+    // shutdown on MainActor at termination, avoiding a nonisolated deinit.
+    func shutdown() {
+        unregister()
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
             eventHandlerRef = nil
         }
+        onTrigger = nil
+        onComboChanged = nil
     }
 
     private func installHandler() {
