@@ -76,6 +76,10 @@ enum WatermarkTests {
             let shrunk = WatermarkRenderer.resolvedRect(for: def, override: nil, in: tinyCanvas)
             expect(shrunk.width <= tinyCanvas.width * 0.9 + 0.5 && shrunk.height <= tinyCanvas.height * 0.9 + 0.5, "Tiny canvas must shrink watermark <= 90%")
 
+            let veryTiny = CGRect(x: 0, y: 0, width: 8, height: 8)
+            let contained = WatermarkRenderer.resolvedRect(for: def, override: nil, in: veryTiny)
+            expect(veryTiny.contains(contained), "8×8 selection must not produce out-of-bounds watermark geometry")
+
             // Session override must never mutate persisted AppSettings.shared.watermarkConfig.
             let beforeSaved = AppSettings.shared.watermarkConfig
             var override = WatermarkSessionOverride()
