@@ -1,6 +1,11 @@
 import Cocoa
 import ImageIO
 
+@MainActor
+private final class MenuBarVisibilityEvents {
+    var values: [Bool] = []
+}
+
 private final class FakePasteboardClient: PasteboardClient, @unchecked Sendable {
     private let lock = NSLock()
     private var _changeCount = 1
@@ -114,15 +119,15 @@ enum SettingsAndClipboardTests {
             expectEqual(AppSettings.shared.watermarkConfig, .default, "Corrupt watermark JSON must recover to .default")
 
             // Menu bar visibility callback fires from both main & background thread
-            var visibilityEvents: [Bool] = []
-            AppSettings.shared.onMenuBarVisibilityChanged = { visibilityEvents.append($0) }
+            let visibilityEvents = MenuBarVisibilityEvents()
+            AppSettings.shared.onMenuBarVisibilityChanged = { visibilityEvents.values.append($0) }
             AppSettings.shared.showMenuBarIcon = false
-            expectEqual(visibilityEvents, [false])
+            expectEqual(visibilityEvents.values, [false])
             DispatchQueue.global(qos: .userInitiated).async {
                 AppSettings.shared.showMenuBarIcon = true
             }
             expectEventually(timeout: 1.0, "Background showMenuBarIcon update must deliver callback on MainActor") {
-                visibilityEvents == [false, true]
+                visibilityEvents.values == [false, true]
             }
 
             // Concurrent read/write stress verifies NSLock thread safety without data race.
