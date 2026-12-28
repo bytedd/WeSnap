@@ -101,23 +101,52 @@ struct WatermarkConfig: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = WatermarkConfig.default
-        enabledForScreenshot = try c.decodeIfPresent(Bool.self, forKey: .enabledForScreenshot) ?? d.enabledForScreenshot
-        enabledForGIF = try c.decodeIfPresent(Bool.self, forKey: .enabledForGIF) ?? d.enabledForGIF
-        enabledForVideo = try c.decodeIfPresent(Bool.self, forKey: .enabledForVideo) ?? d.enabledForVideo
-        kind = try c.decodeIfPresent(WatermarkKind.self, forKey: .kind) ?? d.kind
-        text = try c.decodeIfPresent(String.self, forKey: .text) ?? d.text
-        fontName = try c.decodeIfPresent(String.self, forKey: .fontName) ?? d.fontName
-        fontSize = try c.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? d.fontSize
-        textColorHex = try c.decodeIfPresent(String.self, forKey: .textColorHex) ?? d.textColorHex
-        strokeEnabled = try c.decodeIfPresent(Bool.self, forKey: .strokeEnabled) ?? d.strokeEnabled
-        strokeColorHex = try c.decodeIfPresent(String.self, forKey: .strokeColorHex) ?? d.strokeColorHex
-        strokeWidth = try c.decodeIfPresent(CGFloat.self, forKey: .strokeWidth) ?? d.strokeWidth
-        emoji = try c.decodeIfPresent(String.self, forKey: .emoji) ?? d.emoji
-        emojiSize = try c.decodeIfPresent(CGFloat.self, forKey: .emojiSize) ?? d.emojiSize
-        imagePath = try c.decodeIfPresent(String.self, forKey: .imagePath) ?? d.imagePath
-        imageMaxDimension = try c.decodeIfPresent(CGFloat.self, forKey: .imageMaxDimension) ?? d.imageMaxDimension
-        opacity = try c.decodeIfPresent(CGFloat.self, forKey: .opacity) ?? d.opacity
-        defaultPosition = try c.decodeIfPresent(WatermarkPosition.self, forKey: .defaultPosition) ?? d.defaultPosition
+        enabledForScreenshot = Self.decodeField(Bool.self, from: c, key: .enabledForScreenshot, fallback: d.enabledForScreenshot)
+        enabledForGIF = Self.decodeField(Bool.self, from: c, key: .enabledForGIF, fallback: d.enabledForGIF)
+        enabledForVideo = Self.decodeField(Bool.self, from: c, key: .enabledForVideo, fallback: d.enabledForVideo)
+        kind = Self.decodeField(WatermarkKind.self, from: c, key: .kind, fallback: d.kind)
+        text = Self.decodeField(String.self, from: c, key: .text, fallback: d.text)
+        fontName = Self.decodeField(String.self, from: c, key: .fontName, fallback: d.fontName)
+        fontSize = Self.decodeField(CGFloat.self, from: c, key: .fontSize, fallback: d.fontSize)
+        textColorHex = Self.decodeField(String.self, from: c, key: .textColorHex, fallback: d.textColorHex)
+        strokeEnabled = Self.decodeField(Bool.self, from: c, key: .strokeEnabled, fallback: d.strokeEnabled)
+        strokeColorHex = Self.decodeField(String.self, from: c, key: .strokeColorHex, fallback: d.strokeColorHex)
+        strokeWidth = Self.decodeField(CGFloat.self, from: c, key: .strokeWidth, fallback: d.strokeWidth)
+        emoji = Self.decodeField(String.self, from: c, key: .emoji, fallback: d.emoji)
+        emojiSize = Self.decodeField(CGFloat.self, from: c, key: .emojiSize, fallback: d.emojiSize)
+        imagePath = Self.decodeField(String.self, from: c, key: .imagePath, fallback: d.imagePath)
+        imageMaxDimension = Self.decodeField(CGFloat.self, from: c, key: .imageMaxDimension, fallback: d.imageMaxDimension)
+        opacity = Self.decodeField(CGFloat.self, from: c, key: .opacity, fallback: d.opacity)
+        defaultPosition = Self.decodeField(WatermarkPosition.self, from: c, key: .defaultPosition, fallback: d.defaultPosition)
+        normalizeDecodedValues()
+    }
+
+    /// Decode a single field in isolation so an unknown enum or wrong value type does not
+    /// discard all other valid user settings.
+    private static func decodeField<K: CodingKey, T: Decodable>(
+        _ type: T.Type,
+        from container: KeyedDecodingContainer<K>,
+        key: K,
+        fallback: T
+    ) -> T {
+        (try? container.decode(T.self, forKey: key)) ?? fallback
+    }
+
+    private mutating func normalizeDecodedValues() {
+        let d = WatermarkConfig.default
+        fontName = fontName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? d.fontName : fontName
+        textColorHex = Self.color(fromHex: textColorHex) == nil ? d.textColorHex : textColorHex
+        strokeColorHex = Self.color(fromHex: strokeColorHex) == nil ? d.strokeColorHex : strokeColorHex
+        fontSize = Self.clamped(fontSize, to: 12...64, fallback: d.fontSize)
+        emojiSize = Self.clamped(emojiSize, to: 20...140, fallback: d.emojiSize)
+        imageMaxDimension = Self.clamped(imageMaxDimension, to: 32...240, fallback: d.imageMaxDimension)
+        strokeWidth = Self.clamped(strokeWidth, to: 0.5...8.0, fallback: d.strokeWidth)
+        opacity = Self.clamped(opacity, to: 0.15...1.0, fallback: d.opacity)
+    }
+
+    private static func clamped(_ value: CGFloat, to range: ClosedRange<CGFloat>, fallback: CGFloat) -> CGFloat {
+        guard value.isFinite else { return fallback }
+        return min(range.upperBound, max(range.lowerBound, value))
     }
 
     static let presetFonts: [(label: String, name: String)] = [
@@ -144,7 +173,9 @@ struct WatermarkConfig: Codable, Equatable {
     }
 
     func resolvedFont(scaleMultiplier: CGFloat = 1.0) -> NSFont {
-        let size = max(10, min(180, fontSize * scaleMultiplier))
+        // No hard readability floor here: a large intrinsic watermark may legitimately be
+        // shrunk to fit a tiny canvas, and a floor would make the final glyphs overflow.
+        let size = max(0.1, min(180, fontSize * scaleMultiplier))
         if fontName == ".AppleSystemUIFont" {
             return NSFont.systemFont(ofSize: size, weight: .semibold)
         }
@@ -199,21 +230,23 @@ final class WatermarkRenderer {
         private let lock = NSLock()
         private var path: String?
         private var mtime: Date?
+        private var fileSize: Int64?
         private var image: CGImage?
 
-        func get(path: String, mtime: Date?) -> CGImage? {
+        func get(path: String, mtime: Date?, fileSize: Int64?) -> CGImage? {
             lock.withLock {
-                if self.path == path && self.mtime == mtime {
+                if self.path == path && self.mtime == mtime && self.fileSize == fileSize {
                     return image
                 }
                 return nil
             }
         }
 
-        func set(path: String, mtime: Date?, image: CGImage) {
+        func set(path: String, mtime: Date?, fileSize: Int64?, image: CGImage) {
             lock.withLock {
                 self.path = path
                 self.mtime = mtime
+                self.fileSize = fileSize
                 self.image = image
             }
         }
@@ -222,6 +255,7 @@ final class WatermarkRenderer {
             lock.withLock {
                 self.path = nil
                 self.mtime = nil
+                self.fileSize = nil
                 self.image = nil
             }
         }
@@ -233,8 +267,9 @@ final class WatermarkRenderer {
         guard !path.isEmpty else { return nil }
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         let mtime = attrs?[.modificationDate] as? Date
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value
 
-        if let cached = imageCache.get(path: path, mtime: mtime) {
+        if let cached = imageCache.get(path: path, mtime: mtime, fileSize: fileSize) {
             return cached
         }
 
@@ -242,8 +277,23 @@ final class WatermarkRenderer {
         let url = URL(fileURLWithPath: path) as CFURL
         let loadedCG: CGImage? = {
             if let src = CGImageSourceCreateWithURL(url, nil),
-               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                return cg
+               let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+                let orientation = properties[kCGImagePropertyOrientation] as? UInt32 ?? 1
+                if orientation != 1 {
+                    let pixelWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+                    let pixelHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+                    let maxPixelSize = max(1, max(pixelWidth, pixelHeight))
+                    let options: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                    ]
+                    if let oriented = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) {
+                        return oriented
+                    }
+                } else if let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    return cg
+                }
             }
             guard let nsImage = NSImage(contentsOfFile: path) else { return nil }
             var rect = CGRect(origin: .zero, size: nsImage.size)
@@ -251,7 +301,7 @@ final class WatermarkRenderer {
         }()
         guard let cg = loadedCG else { return nil }
 
-        imageCache.set(path: path, mtime: mtime, image: cg)
+        imageCache.set(path: path, mtime: mtime, fileSize: fileSize, image: cg)
         return cg
     }
 
@@ -286,7 +336,7 @@ final class WatermarkRenderer {
 
         case .emoji:
             let content = config.emoji.isEmpty ? "✨" : config.emoji
-            let fontSize = max(16, min(260, config.emojiSize * clampedScale))
+            let fontSize = max(0.1, min(260, config.emojiSize * clampedScale))
             let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize)]
             let sz = (content as NSString).size(withAttributes: attrs)
             let side = max(ceil(sz.width), ceil(sz.height))
@@ -387,11 +437,6 @@ final class WatermarkRenderer {
         let rect = resolvedRect(for: config, override: override, in: canvasRect)
         let alpha = max(0.05, min(1.0, config.opacity))
         let baseScale = override?.scaleMultiplier ?? 1.0
-        let natural = intrinsicSize(for: config, scaleMultiplier: baseScale)
-        let shrinkRatio = (natural.width > 1 && natural.height > 1)
-            ? min(1.0, min(rect.width / natural.width, rect.height / natural.height))
-            : 1.0
-        let scale = max(0.15, baseScale * shrinkRatio)
 
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -400,10 +445,31 @@ final class WatermarkRenderer {
         switch config.kind {
         case .text:
             let content = config.text.isEmpty ? "WeSnap" : config.text
-            let font = config.resolvedFont(scaleMultiplier: scale)
-            let effectiveStroke = config.strokeEnabled ? config.clampedStrokeWidth * scale : 0.0
-            let pad = effectiveStroke > 0 ? ceil(effectiveStroke) : 0.0
-            let drawPt = CGPoint(x: rect.minX + 4 + pad, y: rect.minY + 2 + pad)
+            let baseStroke = config.strokeEnabled ? config.clampedStrokeWidth * baseScale : 0.0
+            let usesShadow = !config.strokeEnabled && rect.width >= 12 && rect.height >= 12
+            // Fit the actual glyph metrics (not just the nominal font size) inside the
+            // already canvas-clamped rect. Iterate twice for ceil/rounding stability.
+            var effectiveScale = baseScale
+            var font = config.resolvedFont(scaleMultiplier: effectiveScale)
+            var effectiveStroke = baseStroke
+            var textSize = (content as NSString).size(withAttributes: [.font: font])
+            for _ in 0..<3 {
+                // Shadow-blurred fill (stroke disabled) extends a few points beyond glyph
+                // metrics; reserve that halo so the painted ROI stays inside the rect.
+                let pad = effectiveStroke > 0 ? ceil(effectiveStroke) : (usesShadow ? 4.0 : 0.0)
+                let blockW = ceil(textSize.width) + pad * 2
+                let blockH = ceil(textSize.height) + pad * 2
+                let fit = min(1.0, rect.width / max(1, blockW), rect.height / max(1, blockH))
+                guard fit < 0.999 else { break }
+                effectiveScale *= fit
+                font = config.resolvedFont(scaleMultiplier: effectiveScale)
+                effectiveStroke = config.strokeEnabled ? config.clampedStrokeWidth * effectiveScale : 0.0
+                textSize = (content as NSString).size(withAttributes: [.font: font])
+            }
+            let drawPt = CGPoint(
+                x: rect.midX - textSize.width * 0.5,
+                y: rect.midY - textSize.height * 0.5
+            )
 
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
@@ -424,26 +490,36 @@ final class WatermarkRenderer {
                 ]
                 (content as NSString).draw(at: drawPt, withAttributes: fillAttrs)
             } else {
-                let shadow = NSShadow()
-                shadow.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.45)
-                shadow.shadowOffset = NSSize(width: 0, height: -1)
-                shadow.shadowBlurRadius = 3.0
-                let attrs: [NSAttributedString.Key: Any] = [
+                var attrs: [NSAttributedString.Key: Any] = [
                     .font: font,
-                    .foregroundColor: config.textColor,
-                    .shadow: shadow
+                    .foregroundColor: config.textColor
                 ]
+                if usesShadow {
+                    let shadow = NSShadow()
+                    shadow.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.45)
+                    shadow.shadowOffset = NSSize(width: 0, height: -1)
+                    shadow.shadowBlurRadius = 3.0
+                    attrs[.shadow] = shadow
+                }
                 (content as NSString).draw(at: drawPt, withAttributes: attrs)
             }
             NSGraphicsContext.restoreGraphicsState()
 
         case .emoji:
             let content = config.emoji.isEmpty ? "✨" : config.emoji
-            let fontSize = max(16, min(260, config.emojiSize * scale))
+            var effectiveScale = baseScale
+            var fontSize = max(0.1, min(260, config.emojiSize * effectiveScale))
+            var sz = (content as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+            for _ in 0..<2 {
+                let fit = min(1.0, rect.width / max(1, sz.width), rect.height / max(1, sz.height))
+                guard fit < 0.999 else { break }
+                effectiveScale *= fit
+                fontSize = max(0.1, min(260, config.emojiSize * effectiveScale))
+                sz = (content as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+            }
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: fontSize)
             ]
-            let sz = (content as NSString).size(withAttributes: attrs)
             let drawPt = CGPoint(x: rect.midX - sz.width * 0.5, y: rect.midY - sz.height * 0.5)
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)

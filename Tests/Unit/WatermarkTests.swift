@@ -1,4 +1,5 @@
 import Cocoa
+import ImageIO
 
 enum WatermarkTests {
     @MainActor
@@ -45,6 +46,40 @@ enum WatermarkTests {
             let decoded = try require(try? JSONDecoder().decode(WatermarkConfig.self, from: legacyJSON), "Legacy JSON must decode cleanly")
             expect(decoded.strokeEnabled && decoded.strokeColorHex == "#1F2329", "Legacy JSON must inherit default stroke config")
             expectEqual(decoded.text, "Legacy")
+        }
+
+        r.register(.unit, "WatermarkConfig: invalid fields fall back independently and numeric ranges normalize") {
+            let malformed = """
+            {
+              "enabledForGIF": true,
+              "enabledForVideo": "not-a-bool",
+              "kind": "future-kind",
+              "defaultPosition": null,
+              "text": "keep me",
+              "fontName": "   ",
+              "fontSize": "large",
+              "textColorHex": "not-a-color",
+              "emojiSize": -10,
+              "imageMaxDimension": 99999,
+              "strokeWidth": 0,
+              "opacity": 5
+            }
+            """.data(using: .utf8)!
+            let cfg = try require(
+                try? JSONDecoder().decode(WatermarkConfig.self, from: malformed),
+                "One bad field must not discard the whole watermark configuration"
+            )
+            expect(cfg.enabledForGIF && !cfg.enabledForVideo)
+            expectEqual(cfg.kind, .text)
+            expectEqual(cfg.defaultPosition, .bottomRight)
+            expectEqual(cfg.text, "keep me")
+            expectEqual(cfg.fontName, WatermarkConfig.default.fontName)
+            expectEqual(cfg.textColorHex, WatermarkConfig.default.textColorHex)
+            expectEqual(cfg.fontSize, WatermarkConfig.default.fontSize)
+            expectEqual(cfg.emojiSize, 20)
+            expectEqual(cfg.imageMaxDimension, 240)
+            expectEqual(cfg.strokeWidth, 0.5)
+            expectEqual(cfg.opacity, 1.0)
         }
 
         r.register(.unit, "WatermarkRenderer: all 5 positions, tiny canvas clamping, hit-test & session override isolation") {
@@ -148,7 +183,7 @@ enum WatermarkTests {
                 let redData = try require(ImageExportHelper.pngData(from: redLogo))
                 try redData.write(to: pngURL)
 
-                var imgCfg = WatermarkConfig.default
+            var imgCfg = WatermarkConfig.default
                 imgCfg.enabledForScreenshot = true
                 imgCfg.kind = .image
                 imgCfg.imagePath = pngURL.path
@@ -162,14 +197,40 @@ enum WatermarkTests {
                 let loaded1 = try require(WatermarkRenderer.loadWatermarkCGImage(path: pngURL.path))
                 expectEqual(loaded1.width, 80)
 
-                // Overwrite same path with new dimensions & bump modificationDate to verify mtime cache invalidation.
+                let originalDate = try require(
+                    (try FileManager.default.attributesOfItem(atPath: pngURL.path))[.modificationDate] as? Date
+                )
+                // Overwrite with new dimensions & size while restoring the exact old mtime:
+                // the cache must still invalidate on size.
                 let blueLogo = makeCanvas(width: 40, height: 40, fill: .blue)
-                try require(ImageExportHelper.pngData(from: blueLogo)).write(to: pngURL)
+                var blueData = try require(ImageExportHelper.pngData(from: blueLogo))
+                blueData.append(Data(repeating: 0, count: 256))
+                try blueData.write(to: pngURL)
+                try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: pngURL.path)
+                let loadedSameTimestamp = try require(WatermarkRenderer.loadWatermarkCGImage(path: pngURL.path))
+                expectEqual(loadedSameTimestamp.width, 40, "Cache must invalidate when file size changes despite identical mtime")
+
+                // Bump modificationDate to verify the mtime component also invalidates.
                 let futureDate = Date().addingTimeInterval(5)
                 try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: pngURL.path)
 
                 let loaded2 = try require(WatermarkRenderer.loadWatermarkCGImage(path: pngURL.path))
                 expectEqual(loaded2.width, 40, "Cache must invalidate when watermark file mtime changes")
+
+                // JPEG with EXIF orientation 6 must be decoded upright (80×40 raw becomes 40×80).
+                let orientedURL = dir.appendingPathComponent("oriented.jpg")
+                let rawJPEG = makeCanvas(width: 80, height: 40, fill: .systemOrange)
+                let dest = try require(CGImageDestinationCreateWithURL(
+                    orientedURL as CFURL, "public.jpeg" as CFString, 1, nil
+                ))
+                CGImageDestinationAddImage(
+                    dest, rawJPEG,
+                    [kCGImagePropertyOrientation: 6] as CFDictionary
+                )
+                expect(CGImageDestinationFinalize(dest), "Test JPEG must be written")
+                let oriented = try require(WatermarkRenderer.loadWatermarkCGImage(path: orientedURL.path))
+                expectEqual(oriented.width, 40, "EXIF-rotated watermark must apply orientation")
+                expectEqual(oriented.height, 80)
 
                 // Corrupt image file must fail gracefully without drawing a placeholder into a real capture.
                 let corruptURL = dir.appendingPathComponent("corrupt.png")
@@ -227,6 +288,31 @@ enum WatermarkTests {
             expect(overlay.roiWidth < overlay.width / 2 && overlay.roiHeight < overlay.height / 2, "Tight ROI must be a small fraction of full frame")
             expect(overlay.bytes.count < 256 * 1024, "Watermark tight-ROI buffer must stay < 256 KB (got \(overlay.bytes.count / 1024) KB)")
             expectEqual(overlay.bytes.count, overlay.roiWidth * overlay.roiHeight * 4, "Tight ROI buffer must match exact tightly-packed BGRA byte count")
+        }
+
+        r.register(.unit, "WatermarkRenderer: oversized text and emoji are fitted inside the 90% canvas rect") {
+            for kind: WatermarkKind in [.text, .emoji] {
+                var cfg = WatermarkConfig.default
+                cfg.kind = kind
+                cfg.fontSize = 64
+                cfg.emojiSize = 140
+                cfg.strokeEnabled = false
+                cfg.text = String(repeating: "超长水印文本", count: 20)
+                cfg.emoji = String(repeating: "😀", count: 40)
+                let pixelSize = CGSize(width: 360, height: 180)
+                let rect = WatermarkRenderer.resolvedRect(
+                    for: cfg, override: nil,
+                    in: CGRect(origin: .zero, size: pixelSize)
+                )
+                let overlay = try require(WatermarkRenderer.makeOverlayBGRA(
+                    config: cfg, override: nil, pixelSize: pixelSize, scaleFactor: 1.0
+                ))
+                expect(overlay.roiWidth > 0 && overlay.roiHeight > 0, "\(kind) watermark must actually draw")
+                expect(overlay.roiWidth <= Int(ceil(rect.width)) + 1,
+                       "\(kind) glyph width \(overlay.roiWidth) must not exceed resolved rect \(rect.width)")
+                expect(overlay.roiHeight <= Int(ceil(rect.height)) + 1,
+                       "\(kind) glyph height \(overlay.roiHeight) must not exceed resolved rect \(rect.height)")
+            }
         }
     }
 }

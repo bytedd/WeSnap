@@ -71,4 +71,64 @@ public sealed class AppSettingsTests
             Assert.Equal("#1F2329", legacy.Watermark.StrokeColorHex);
         });
     }
+
+    [Fact]
+    public void ValidJsonWithNullWatermark_DoesNotCrashStartupConsumers()
+    {
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            var path = Path.Combine(dir, "null-watermark.json");
+            File.WriteAllText(path, """{ "Watermark": null }""");
+            var settings = new AppSettings(path);
+
+            Assert.NotNull(settings.Watermark);
+            Assert.Equal("WeSnap", settings.Watermark.Text);
+            Assert.Equal(WatermarkKind.Text, settings.Watermark.Kind);
+            Assert.False(settings.Watermark.EnabledForScreenshot);
+        });
+    }
+
+    [Fact]
+    public void Load_NormalizesInvalidWatermarkFieldsAndNumericRanges()
+    {
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            var path = Path.Combine(dir, "normalize.json");
+            File.WriteAllText(path, """
+            {
+              "Watermark": {
+                "Kind": 999,
+                "DefaultPosition": 999,
+                "Text": null,
+                "FontName": null,
+                "TextColorHex": null,
+                "StrokeColorHex": "not-a-color",
+                "FontSize": 999,
+                "StrokeWidth": -5,
+                "Emoji": null,
+                "EmojiSize": 999,
+                "ImagePath": null,
+                "ImageMaxDimension": 1,
+                "Opacity": 5
+              }
+            }
+            """);
+            var settings = new AppSettings(path);
+            var wm = settings.Watermark;
+
+            Assert.Equal(WatermarkKind.Text, wm.Kind);
+            Assert.Equal(WatermarkPosition.BottomRight, wm.DefaultPosition);
+            Assert.Equal("WeSnap", wm.Text);
+            Assert.Equal(WatermarkConfig.PresetFonts[0], wm.FontName);
+            Assert.Equal("#FFFFFF", wm.TextColorHex);
+            Assert.Equal("#1F2329", wm.StrokeColorHex);
+            Assert.Equal(64f, wm.FontSize);
+            Assert.Equal(0.5f, wm.StrokeWidth);
+            Assert.Equal("✨", wm.Emoji);
+            Assert.Equal(140f, wm.EmojiSize);
+            Assert.Equal("", wm.ImagePath);
+            Assert.Equal(32f, wm.ImageMaxDimension);
+            Assert.Equal(1f, wm.Opacity);
+        });
+    }
 }

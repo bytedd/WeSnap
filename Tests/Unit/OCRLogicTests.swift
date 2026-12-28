@@ -75,6 +75,21 @@ enum OCRLogicTests {
             let emptySel = OCRTextSelectionHelper.selection(in: [], from: .zero, to: CGPoint(x: 1, y: 1))
             expectEqual(emptySel.text, "")
             expectEqual(emptySel.rects.count, 0)
+
+            // Separate Vision boxes on one visual row must join with a space, matching the side panel layout.
+            let sameRowFragments = [
+                makeOCRLine("Left", x: 0.10, y: 0.70, totalWidth: 0.08, height: 0.05),
+                makeOCRLine("Right", x: 0.30, y: 0.70, totalWidth: 0.10, height: 0.05)
+            ]
+            let rowSelection = OCRTextSelectionHelper.selection(
+                in: sameRowFragments,
+                from: CGPoint(x: 0.10, y: 0.72),
+                to: CGPoint(x: 0.40, y: 0.72)
+            )
+            expectEqual(rowSelection.text, "Left Right", "Same visual row must copy with a space, not a line break")
+
+            // Status counts exclude artificial indentation / column whitespace.
+            expectEqual(OCREngine.nonWhitespaceCharacterCount(in: "    你好   A\n  B"), 4)
         }
 
         r.register(.unit, "OCRTextSelectionHelper: sanitizedCharBox degenerate inputs & remapRect [0,1] clamp") {

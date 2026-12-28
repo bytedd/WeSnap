@@ -61,6 +61,12 @@ public sealed class RecordingService : IDisposable
     private Bitmap? _captureBmp;
     private Graphics? _captureGraphics;
     private byte[]? _workBgra;
+    // The newest captured frame is held until the next frame (or Stop) reveals its
+    // true display duration. This keeps interval attribution on the previous frame.
+    private byte[]? _pendingBgra;
+    private long _pendingTimestampMs = -1;
+    private long _recordingStartWallMs = -1;
+    private readonly System.Diagnostics.Stopwatch _wallClock = new();
     private List<MosaicProcessor.MaskRegion>? _cachedMaskRegions;
     private byte[]? _cachedWatermarkRoiBgra;
     private Rectangle _cachedWatermarkRoi;
@@ -91,12 +97,24 @@ public sealed class RecordingService : IDisposable
 
     public static bool HasRecordingDiskSpace(int width, int height)
     {
-        string? root = Path.GetPathRoot(Path.GetTempPath());
+        string tempPath = Path.GetTempPath();
+        string? root = Path.GetPathRoot(tempPath);
         if (string.IsNullOrEmpty(root)) return true;
+        // DriveInfo only accepts drive-letter roots. A UNC or redirected temp
+        // location cannot be queried safely here, so treat it as unknown rather
+        // than throwing from the recording start path.
+        if (root.StartsWith(@"\\", StringComparison.Ordinal)) return true;
         // Reserve enough space for several worst-case raw frames as well as finalization.
         long reserve = Math.Max(MinimumFreeBytes, (long)width * height * 4 * 8);
-        try { return new DriveInfo(root).AvailableFreeSpace >= reserve; }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return true; }
+        try
+        {
+            if (root.Length < 2 || root[1] != ':') return true;
+            return new DriveInfo(root).AvailableFreeSpace >= reserve;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
+        {
+            return true;
+        }
     }
 
     public static bool ShouldStopForDuration(RecordingFormat format, long elapsedMs) =>
@@ -110,6 +128,8 @@ public sealed class RecordingService : IDisposable
     public void Start()
     {
         if (IsRecording) return;
+        if (_captureTask is { IsCompleted: false }) return;
+        ResetSessionResources();
         var rect = _options.CaptureBoundsScreen;
         if (rect.Width < 16 || rect.Height < 16) return;
 
@@ -123,6 +143,9 @@ public sealed class RecordingService : IDisposable
         _captureBmp = new Bitmap(capW, capH, PixelFormat.Format32bppArgb);
         _captureGraphics = Graphics.FromImage(_captureBmp);
         _workBgra = new byte[capW * capH * 4];
+        _pendingBgra = new byte[capW * capH * 4];
+        _pendingTimestampMs = -1;
+        _recordingStartWallMs = -1;
 
         _cachedMaskRegions = ComputePixelMaskRegions(capW, capH, _options);
 
@@ -133,7 +156,9 @@ public sealed class RecordingService : IDisposable
 
         if (_options.Format == RecordingFormat.Gif)
         {
-            _gifEncoder = new FastGif89aEncoder(maxFrames: (GifMaxDurationSeconds + 1) * 12);
+            _gifEncoder = new FastGif89aEncoder(
+                maxFrames: (GifMaxDurationSeconds + 1) * 12,
+                maxDurationMs: GifMaxDurationSeconds * 1000);
         }
         else
         {
@@ -146,53 +171,57 @@ public sealed class RecordingService : IDisposable
         _isRecording = true;
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
+        _wallClock.Restart();
 
         int fps = _options.Format == RecordingFormat.Gif ? 12 : 24;
         int intervalMs = Math.Max(33, 1000 / fps);
 
         _captureTask = Task.Run(async () =>
         {
-            var wallClock = System.Diagnostics.Stopwatch.StartNew();
-            long lastCaptureMs = 0;
-            bool hasCaptured = false;
             long lastSuccessMs = 0;
             long nextDiskCheckMs = 0;
             while (!token.IsCancellationRequested)
             {
-                if (ShouldStopForDuration(_options.Format, wallClock.ElapsedMilliseconds))
+                if (ShouldStopForDuration(_options.Format, _wallClock.ElapsedMilliseconds))
                 {
                     StopReason = "GIF 已录制 60 秒，自动停止并保存。";
                     break;
                 }
-                if (wallClock.ElapsedMilliseconds >= nextDiskCheckMs)
+                if (_wallClock.ElapsedMilliseconds >= nextDiskCheckMs)
                 {
-                    nextDiskCheckMs = wallClock.ElapsedMilliseconds + 1000;
+                    nextDiskCheckMs = _wallClock.ElapsedMilliseconds + 1000;
                     if (!HasRecordingDiskSpace(capW, capH))
                     {
                         StopReason = "临时目录磁盘空间不足，自动停止；请保存已录制内容。";
                         break;
                     }
                 }
-                long frameStartMs = wallClock.ElapsedMilliseconds;
-                int actualDelayMs = hasCaptured
-                    ? Math.Clamp((int)(frameStartMs - lastCaptureMs), 20, 5000)
-                    : intervalMs;
+                long frameStartMs = _wallClock.ElapsedMilliseconds;
                 try
                 {
-                    CaptureSingleFrame(rect.Left, rect.Top, capW, capH, actualDelayMs);
-                    lastCaptureMs = frameStartMs;
-                    hasCaptured = true;
-                    lastSuccessMs = wallClock.ElapsedMilliseconds;
+                    CaptureScreenToWorkBuffer(rect.Left, rect.Top, capW, capH);
+                    if (_workBgra == null || _pendingBgra == null)
+                        throw new ObjectDisposedException(nameof(RecordingService));
+                    lock (_syncLock)
+                    {
+                        // The previous frame has now been visible for exactly the
+                        // wall-clock interval up to this capture.
+                        EmitPendingFrameLocked(frameStartMs);
+                        Buffer.BlockCopy(_workBgra, 0, _pendingBgra, 0, _workBgra.Length);
+                        _pendingTimestampMs = frameStartMs;
+                        if (_recordingStartWallMs < 0) _recordingStartWallMs = frameStartMs;
+                    }
+                    lastSuccessMs = _wallClock.ElapsedMilliseconds;
                 }
                 catch (Exception ex)
                 {
-                    if (wallClock.ElapsedMilliseconds - lastSuccessMs >= 3000 || ex is IOException)
+                    if (_wallClock.ElapsedMilliseconds - lastSuccessMs >= 3000 || ex is IOException)
                     {
                         StopReason = $"录制中断：{ex.Message}。可保存已录制的内容。";
                         break;
                     }
                 }
-                long elapsed = wallClock.ElapsedMilliseconds - frameStartMs;
+                long elapsed = _wallClock.ElapsedMilliseconds - frameStartMs;
                 int wait = Math.Max(4, intervalMs - (int)elapsed);
                 try { await Task.Delay(wait, token); } catch (TaskCanceledException) { break; }
             }
@@ -211,11 +240,13 @@ public sealed class RecordingService : IDisposable
         }
         lock (_syncLock)
         {
+            // Attribute the final frame's actual hold time up to StopAsync.
+            EmitPendingFrameLocked(_wallClock.ElapsedMilliseconds);
             _mp4SpoolStream?.Flush();
         }
     }
 
-    private void CaptureSingleFrame(int left, int top, int width, int height, int delayMs)
+    private void CaptureScreenToWorkBuffer(int left, int top, int width, int height)
     {
         if (_captureBmp == null || _captureGraphics == null || _workBgra == null) return;
 
@@ -244,39 +275,63 @@ public sealed class RecordingService : IDisposable
         {
             _captureBmp.UnlockBits(data);
         }
+    }
 
+    private void EmitPendingFrameLocked(long untilWallMs)
+    {
+        if (_pendingBgra == null || _pendingTimestampMs < 0) return;
+        long startMs = _pendingTimestampMs;
+        _pendingTimestampMs = -1;
+        long effectiveUntil = untilWallMs;
+        if (_options.Format == RecordingFormat.Gif && _recordingStartWallMs >= 0)
+        {
+            effectiveUntil = Math.Min(effectiveUntil, _recordingStartWallMs + GifMaxDurationSeconds * 1000L);
+        }
+        long duration = effectiveUntil - startMs;
+        if (duration <= 0) return;
+        // GIF decoders clamp very short delays; dropping a sub-20ms tail avoids
+        // pushing the already-complete recording past its hard 60s limit.
+        if (_options.Format == RecordingFormat.Gif && duration < 20) return;
+
+        int width = _captureBmp?.Width ?? 0;
+        int height = _captureBmp?.Height ?? 0;
+        if (width <= 0 || height <= 0) return;
+        EmitFrameLocked(_pendingBgra, width, height, duration);
+    }
+
+    private void EmitFrameLocked(byte[] bgra, int width, int height, long delayMs)
+    {
+        int clampedDelayMs = (int)Math.Clamp(delayMs, 0L, int.MaxValue);
         if (_options.Format == RecordingFormat.Gif)
         {
-            lock (_syncLock)
-            {
-                // Apply mosaic & watermark first, then let FastGif89aEncoder's exact 64-bit full-frame diff
-                // handle deduplication without dropping small UI changes (typing, cursors, spinners).
-                ApplyInPlaceMosaicAndWatermark(_workBgra, width, height);
-                ulong sig = FastGif89aEncoder.ComputeStrideHash64(_workBgra, width, height);
-                _gifEncoder?.AppendBgraFrame(_workBgra, width, height, delayMs, sig);
-            }
+            // Apply privacy masks and watermark before hashing so only encoded content
+            // participates in frame de-duplication, then keep the real interval on this frame.
+            ApplyInPlaceMosaicAndWatermark(bgra, width, height);
+            ulong sig = FastGif89aEncoder.ComputeStrideHash64(bgra, width, height);
+            _gifEncoder?.AppendBgraFrame(bgra, width, height, clampedDelayMs, sig);
             return;
         }
 
-        // MP4 pure-software VFR path: exact SIMD full-frame comparison (zero dropped cursor/typing frames)
-        lock (_syncLock)
+        // MP4 pure-software VFR path: exact full-frame comparison (zero dropped cursor/typing frames).
+        // Caller holds _syncLock; delayMs is this frame's real display duration, and its
+        // timestamp is the accumulated duration of all previously emitted frames.
         {
             long tsMs = _mp4ElapsedMs;
-            _mp4ElapsedMs += delayMs;
+            _mp4ElapsedMs += clampedDelayMs;
             if (_prevMp4Bgra != null
-                && ShouldSkipStaticMp4Frame(_workBgra, _prevMp4Bgra, tsMs - _lastMp4EncodedMs, _mp4Frames.Count))
+                && ShouldSkipStaticMp4Frame(bgra, _prevMp4Bgra, tsMs - _lastMp4EncodedMs, _mp4Frames.Count))
             {
                 var prev = _mp4Frames[^1];
-                _mp4Frames[^1] = prev with { DurationMs = prev.DurationMs + delayMs };
+                _mp4Frames[^1] = prev with { DurationMs = prev.DurationMs + clampedDelayMs };
                 return;
             }
 
-            if (_prevMp4Bgra == null || _prevMp4Bgra.Length != _workBgra.Length)
-                _prevMp4Bgra = new byte[_workBgra.Length];
-            Buffer.BlockCopy(_workBgra, 0, _prevMp4Bgra, 0, _workBgra.Length);
+            if (_prevMp4Bgra == null || _prevMp4Bgra.Length != bgra.Length)
+                _prevMp4Bgra = new byte[bgra.Length];
+            Buffer.BlockCopy(bgra, 0, _prevMp4Bgra, 0, bgra.Length);
 
-            ApplyInPlaceMosaicAndWatermark(_workBgra, width, height);
-            WriteCompressedMp4SpoolFrame(_workBgra, tsMs, delayMs);
+            ApplyInPlaceMosaicAndWatermark(bgra, width, height);
+            WriteCompressedMp4SpoolFrame(bgra, tsMs, clampedDelayMs);
             _lastMp4EncodedMs = tsMs;
         }
     }
@@ -619,9 +674,19 @@ public sealed class RecordingService : IDisposable
         if (_captureTask != null)
         {
             // Ensure capture thread exits before disposing GDI+ Graphics/Bitmap & stream handles.
-            try { _captureTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            bool exited = false;
+            try { exited = _captureTask.Wait(TimeSpan.FromSeconds(2)); } catch { exited = true; }
             _captureTask = null;
+            // Never free buffers while a stuck capture thread could still touch them.
+            // This path is only reachable when Dispose is called without StopAsync.
+            if (!exited) return;
         }
+        ResetSessionResources();
+    }
+
+    private void ResetSessionResources()
+    {
+        _wallClock.Stop();
         _cts?.Dispose();
         _cts = null;
 
@@ -638,14 +703,23 @@ public sealed class RecordingService : IDisposable
                 _mp4SpoolPath = null;
             }
             _mp4Frames.Clear();
+            _mp4Width = 0;
+            _mp4Height = 0;
+            _mp4ElapsedMs = 0;
+            _lastMp4EncodedMs = 0;
 
             _captureGraphics?.Dispose();
             _captureGraphics = null;
             _captureBmp?.Dispose();
             _captureBmp = null;
             _workBgra = null;
+            _pendingBgra = null;
+            _pendingTimestampMs = -1;
+            _recordingStartWallMs = -1;
             _prevMp4Bgra = null;
+            _cachedMaskRegions = null;
             _cachedWatermarkRoiBgra = null;
+            _cachedWatermarkRoi = Rectangle.Empty;
         }
     }
 }

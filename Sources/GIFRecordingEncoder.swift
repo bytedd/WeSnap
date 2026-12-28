@@ -280,16 +280,19 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         let top: Int
         let width: Int
         let height: Int
+        let frameStartFileOffset: UInt64
         let gceDelayFileOffset: UInt64
         let lzwFileOffset: UInt64
         let lzwByteLength: Int
         var delaySeconds: Double
+        var delayCentiseconds: UInt16
         let signature: UInt64
         let hasTransparency: Bool
     }
 
     private let baseDelay: Double
     private let maxFrames: Int
+    private let maxDurationSeconds: Double
 
     private var canvasWidth: Int = 0
     private var canvasHeight: Int = 0
@@ -304,11 +307,19 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     private var trailerWritten: Bool = false
     private var streamFailed: Bool = false
     private(set) var lastErrorMessage: String?
+    /// First write failure observed while streaming. Kept separately from export errors so the
+    /// controller can warn that only the already-written prefix is recoverable.
+    private(set) var streamFailureMessage: String?
+    /// Total planned duration before GIF's 10 ms quantization and the actual written total.
+    private var exactDurationSeconds: Double = 0
+    private var quantizedDurationCentiseconds: Int = 0
+    private var timingFinished: Bool = false
     private var lastFramePTS: CMTime = .invalid
 
     init(fps: Double = 12.0, maxDurationSeconds: Double = 60.0) {
         self.baseDelay = 1.0 / max(4.0, fps)
         self.maxFrames = Int((fps * maxDurationSeconds).rounded())
+        self.maxDurationSeconds = max(0.02, maxDurationSeconds)
     }
 
     deinit {
@@ -316,6 +327,9 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     }
 
     var frameCount: Int { frameMetas.count }
+    var canRetryExport: Bool {
+        frameMetas.count > 0 && tempStreamURL != nil && !streamFailed
+    }
 
     /// Fast direct path from ScreenCaptureKit CVPixelBuffer (zero CGImage allocation).
     /// Accepts true presentation timestamp (`pts`) so event-driven static pauses preserve real wall-clock timing.
@@ -554,7 +568,9 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
     private func markStreamFailure(_ error: Error) {
         streamFailed = true
-        lastErrorMessage = error.localizedDescription
+        let message = error.localizedDescription
+        lastErrorMessage = message
+        if streamFailureMessage == nil { streamFailureMessage = message }
         try? fileHandle?.close()
         fileHandle = nil
     }
@@ -639,6 +655,13 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         lzw: [UInt8], delaySeconds: Double, signature: UInt64, hasTransparency: Bool
     ) {
         guard !streamFailed, let fh = fileHandle else { return }
+        let effectiveDelay = delaySeconds.isFinite ? max(0.02, delaySeconds) : baseDelay
+        let proposedExactDuration = exactDurationSeconds + effectiveDelay
+        guard proposedExactDuration.isFinite else { return }
+        // Quantize the cumulative timeline rather than each frame independently. This carries the
+        // remainder into the next frame and keeps long recordings within +/-5 ms of real time.
+        let targetCentiseconds = Int((proposedExactDuration * 100.0).rounded())
+        let delayCS = UInt16(max(2, min(65535, targetCentiseconds - quantizedDurationCentiseconds)))
         do {
             if trailerWritten {
                 // Rewind 1-byte trailer if another frame arrives after a previous export
@@ -646,7 +669,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                 try fh.seek(toOffset: currentFileOffset)
                 trailerWritten = false
             }
-            let delayCS = UInt16(max(2, min(65535, Int((delaySeconds * 100.0).rounded()))))
+            let frameStartFileOffset = currentFileOffset
             let hdr = Self.makeFrameHeader(
                 left: left, top: top, width: width, height: height,
                 delayCS: delayCS, hasTransparency: hasTransparency
@@ -660,13 +683,17 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
             frameMetas.append(StreamFrameMeta(
                 left: left, top: top, width: width, height: height,
+                frameStartFileOffset: frameStartFileOffset,
                 gceDelayFileOffset: gceDelayOffset,
                 lzwFileOffset: lzwOffset,
                 lzwByteLength: lzw.count,
-                delaySeconds: delaySeconds,
+                delaySeconds: effectiveDelay,
+                delayCentiseconds: delayCS,
                 signature: signature,
                 hasTransparency: hasTransparency
             ))
+            exactDurationSeconds = proposedExactDuration
+            quantizedDurationCentiseconds += Int(delayCS)
         } catch {
             markStreamFailure(error)
         }
@@ -674,14 +701,22 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
     private func mergeDelayIntoLastFrame(addSeconds: Double) {
         guard !streamFailed, let lastIdx = frameMetas.indices.last, let fh = fileHandle else { return }
-        let updatedDelay = max(0.02, min(650, frameMetas[lastIdx].delaySeconds + addSeconds))
-        let delayCS = UInt16(max(2, min(65535, Int((updatedDelay * 100.0).rounded()))))
+        let oldDelay = frameMetas[lastIdx].delaySeconds
+        let oldCentiseconds = Int(frameMetas[lastIdx].delayCentiseconds)
+        let updatedDelay = max(0.02, min(650, oldDelay + (addSeconds.isFinite ? addSeconds : 0)))
+        let proposedExactDuration = max(0, exactDurationSeconds - oldDelay + updatedDelay)
+        let previousQuantized = max(0, quantizedDurationCentiseconds - oldCentiseconds)
+        let targetCentiseconds = Int((proposedExactDuration * 100.0).rounded())
+        let delayCS = UInt16(max(2, min(65535, targetCentiseconds - previousQuantized)))
         let bytes: [UInt8] = [UInt8(delayCS & 0xFF), UInt8((delayCS >> 8) & 0xFF)]
         do {
             try fh.seek(toOffset: frameMetas[lastIdx].gceDelayFileOffset)
             try fh.write(contentsOf: bytes)
             try fh.seek(toOffset: currentFileOffset)
             frameMetas[lastIdx].delaySeconds = updatedDelay
+            frameMetas[lastIdx].delayCentiseconds = delayCS
+            exactDurationSeconds = proposedExactDuration
+            quantizedDurationCentiseconds = previousQuantized + Int(delayCS)
         } catch {
             markStreamFailure(error)
         }
@@ -689,14 +724,78 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
     func finishTiming(elapsedSeconds: Double) {
         guard elapsedSeconds.isFinite, elapsedSeconds > 0 else { return }
-        let encodedDuration = frameMetas.reduce(0.0) { $0 + $1.delaySeconds }
-        if elapsedSeconds > encodedDuration {
-            mergeDelayIntoLastFrame(addSeconds: elapsedSeconds - encodedDuration)
+        timingFinished = true
+        trimTimelineIfNeeded(to: maxDurationSeconds)
+        let target = min(elapsedSeconds, maxDurationSeconds)
+        if target > exactDurationSeconds + 0.0005 {
+            mergeDelayIntoLastFrame(addSeconds: target - exactDurationSeconds)
+        }
+    }
+
+    /// Enforces the configured duration cap by shortening the last frame or dropping tail frames.
+    /// The on-disk stream is truncated alongside metadata so the GIF trailer is written at the
+    /// exact end of the retained data.
+    private func trimTimelineIfNeeded(to limit: Double) {
+        guard exactDurationSeconds > limit + 0.0005, !streamFailed, fileHandle != nil else { return }
+        while exactDurationSeconds > limit + 0.0005, let last = frameMetas.last {
+            let excess = exactDurationSeconds - limit
+            if frameMetas.count == 1 {
+                let shortened = max(0.02, min(last.delaySeconds, limit))
+                mergeDelayIntoLastFrame(addSeconds: shortened - last.delaySeconds)
+                break
+            }
+            if last.delaySeconds - excess >= 0.02 {
+                mergeDelayIntoLastFrame(addSeconds: -excess)
+                break
+            }
+            guard removeLastFrameFromStream() else { break }
+            exactDurationSeconds = max(0, exactDurationSeconds - last.delaySeconds)
+            quantizedDurationCentiseconds = max(0, quantizedDurationCentiseconds - Int(last.delayCentiseconds))
+        }
+    }
+
+    private func removeLastFrameFromStream() -> Bool {
+        guard let last = frameMetas.last, let fh = fileHandle else { return false }
+        // Truncate at the removed frame's GCE/header start, not at the end of its
+        // LZW payload. Truncating at the payload end would leave an orphan frame in
+        // the original GIF while only removing its metadata, bypassing the hard cap.
+        let endOffset = last.frameStartFileOffset
+        do {
+            try fh.truncate(atOffset: endOffset)
+            currentFileOffset = endOffset
+            trailerWritten = false
+            frameMetas.removeLast()
+            return true
+        } catch {
+            markStreamFailure(error)
+            return false
         }
     }
 
     private func finalizeStreamFileIfNeeded() -> Bool {
-        guard !streamFailed, let fh = fileHandle else { return !streamFailed && trailerWritten }
+        if streamFailed {
+            // A failed write only invalidates the partially written frame. Complete prefix frames
+            // remain recoverable: reopen, discard the partial tail, then append a fresh trailer.
+            guard !frameMetas.isEmpty, let url = tempStreamURL else { return false }
+            do {
+                let recoveredHandle = try FileHandle(forUpdating: url)
+                try recoveredHandle.truncate(atOffset: currentFileOffset)
+                fileHandle = recoveredHandle
+                trailerWritten = false
+                streamFailed = false
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                markStreamFailure(error)
+                return false
+            }
+        }
+        guard let fh = fileHandle else { return false }
+        // Callers that only exercise the frame-count limit may export without finishTiming();
+        // enforce the wall-clock cap only after the recording timeline was explicitly finalized.
+        if timingFinished {
+            trimTimelineIfNeeded(to: maxDurationSeconds)
+        }
+        guard !streamFailed else { return false }
         guard !trailerWritten else { return true }
         do {
             try fh.seek(toOffset: currentFileOffset)
@@ -704,6 +803,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             currentFileOffset += 1
             trailerWritten = true
             try fh.synchronize()
+            lastErrorMessage = nil
             return true
         } catch {
             markStreamFailure(error)
@@ -744,15 +844,15 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         let srcH = canvasHeight
 
         var emitIndices: [Int] = []
-        var emitDelays: [Double] = []
+        var emitDelaysCS: [Int] = []
         emitIndices.reserveCapacity((frameMetas.count + stride - 1) / stride)
-        emitDelays.reserveCapacity((frameMetas.count + stride - 1) / stride)
+        emitDelaysCS.reserveCapacity((frameMetas.count + stride - 1) / stride)
         for (idx, meta) in frameMetas.enumerated() {
             if (idx % stride == 0) || (idx == frameMetas.count - 1 && emitIndices.isEmpty) {
                 emitIndices.append(idx)
-                emitDelays.append(meta.delaySeconds)
-            } else if !emitDelays.isEmpty {
-                emitDelays[emitDelays.count - 1] += meta.delaySeconds
+                emitDelaysCS.append(Int(meta.delayCentiseconds))
+            } else if !emitDelaysCS.isEmpty {
+                emitDelaysCS[emitDelaysCS.count - 1] += Int(meta.delayCentiseconds)
             }
         }
         guard !emitIndices.isEmpty else { return false }
@@ -814,9 +914,9 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                 }
 
                 guard idx == emitIndices[nextEmitCursor] else { continue }
-                let delaySeconds = emitDelays[nextEmitCursor]
+                let combinedDelayCS = emitDelaysCS[nextEmitCursor]
                 nextEmitCursor += 1
-                let delayCS = UInt16(max(2, min(65535, Int((delaySeconds * 100.0).rounded()))))
+                let delayCS = UInt16(max(2, min(65535, combinedDelayCS)))
 
                 curScaled.withUnsafeMutableBufferPointer { sBuf in
                     canvas.withUnsafeBufferPointer { cBuf in
@@ -929,6 +1029,10 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         trailerWritten = false
         streamFailed = false
         lastErrorMessage = nil
+        streamFailureMessage = nil
+        exactDurationSeconds = 0
+        quantizedDurationCentiseconds = 0
+        timingFinished = false
         lastFramePTS = .invalid
     }
 
@@ -944,4 +1048,3 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         return (max(2, Int(tw.rounded())), max(2, Int(th.rounded())))
     }
 }
-

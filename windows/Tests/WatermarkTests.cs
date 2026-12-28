@@ -180,4 +180,51 @@ public sealed class WatermarkTests
         Assert.False(cfg.EnabledForGif);
         Assert.True(cfg.EnabledForVideo);
     }
+
+    [Fact]
+    public void LongTextAndEmojiWatermarks_StayWithinResolvedTinyCanvasRect()
+    {
+        var canvas = new RectangleF(0, 0, 80, 32);
+        var configs = new[]
+        {
+            new WatermarkConfig
+            {
+                Kind = WatermarkKind.Text,
+                Text = new string('W', 120),
+                FontSize = 64f,
+                Opacity = 1f
+            },
+            new WatermarkConfig
+            {
+                Kind = WatermarkKind.Emoji,
+                Emoji = "🚀✨🔥📌🚀✨🔥📌🚀✨🔥📌",
+                EmojiSize = 140f,
+                Opacity = 1f
+            }
+        };
+
+        foreach (var cfg in configs)
+        {
+            using var bmp = new Bitmap((int)canvas.Width, (int)canvas.Height, PixelFormat.Format32bppArgb);
+            using var g = Graphics.FromImage(bmp);
+            g.Clear(Color.Transparent);
+            var rect = WatermarkRenderer.ResolveRect(cfg, null, canvas, g);
+            WatermarkRenderer.Draw(g, cfg, null, canvas);
+
+            bool painted = false;
+            for (int y = 0; y < bmp.Height; y++)
+            {
+                for (int x = 0; x < bmp.Width; x++)
+                {
+                    if (bmp.GetPixel(x, y).A == 0) continue;
+                    painted = true;
+                    Assert.True(
+                        x >= rect.Left - 2f && x <= rect.Right + 2f &&
+                        y >= rect.Top - 2f && y <= rect.Bottom + 2f,
+                        $"{cfg.Kind} watermark painted at ({x},{y}) outside resolved rect {rect}");
+                }
+            }
+            Assert.True(painted, $"{cfg.Kind} watermark should remain visible after shrinking to fit");
+        }
+    }
 }

@@ -68,6 +68,44 @@ enum RecordingLogicTests {
                 "Top solid region must win over underlying pixel mosaic in overlapping center"
             )
             expectNotEqual(zBuf1, zBuf2, "Surrounding pixel mosaic must remain non-deterministic anti-Depix across passes")
+
+            // A mosaic block crossing a solid-mask boundary must average the known cover
+            // color, never the original sensitive pixels hidden beneath the solid mask.
+            let bw = 64, bh = 32
+            var privacyBuf = [UInt8](repeating: 10, count: bw * bh * 4)
+            for i in stride(from: 3, to: privacyBuf.count, by: 4) { privacyBuf[i] = 255 }
+            let privacyRegions: [RecordingMaskRegion] = [
+                RecordingMaskRegion(
+                    rectNormalized: CGRect(x: 0, y: 0, width: 0.125, height: 1),
+                    isSolid: true,
+                    solidBGRA: (0, 0, 255, 255)
+                ),
+                RecordingMaskRegion(
+                    rectNormalized: CGRect(x: 0, y: 0, width: 1, height: 1),
+                    isSolid: false,
+                    blockSize: 16
+                )
+            ]
+            let privacyOpts = RecordingOptions(
+                format: .gif, captureSystemAudio: false, maskRegions: privacyRegions,
+                watermarkConfig: .default, watermarkOverride: nil
+            )
+            let privacyProc = RecordingFrameProcessor(options: privacyOpts, scaleFactor: 1.0)
+            privacyBuf.withUnsafeMutableBufferPointer {
+                privacyProc.processInPlaceBGRA($0.baseAddress!, width: bw, height: bh, bytesPerRow: bw * 4)
+            }
+            let solidOff = (8 * bw + 4) * 4
+            expect(
+                privacyBuf[solidOff] == 0 && privacyBuf[solidOff + 1] == 0
+                    && privacyBuf[solidOff + 2] == 255 && privacyBuf[solidOff + 3] == 255,
+                "Solid mask must remain the exact final top layer after mosaic processing"
+            )
+            let boundaryBlockOff = (8 * bw + 12) * 4
+            let boundaryRed = Int(privacyBuf[boundaryBlockOff + 2])
+            expect(
+                boundaryRed >= 100,
+                "Mosaic block straddling the solid boundary must only sample the known cover color (red=\(boundaryRed))"
+            )
         }
 
         r.register(.unit, "RecordingFrameProcessor: mosaic-before-watermark ordering & copyAndProcess(CVPixelBuffer)") {
@@ -206,6 +244,23 @@ enum RecordingLogicTests {
             expect(!ScreenRecordingController.shouldStopForDuration(format: .gif, elapsed: 59.999))
             expect(ScreenRecordingController.shouldStopForDuration(format: .gif, elapsed: 60))
             expect(!ScreenRecordingController.shouldStopForDuration(format: .mp4, elapsed: 86_400))
+        }
+
+        r.register(.unit, "RecordingStartError: pure preflight reports active-session and disk blockers") {
+            let minimum = ScreenRecordingController.minimumRecordingFreeBytes
+            expect(ScreenRecordingController.preflightIssue(isRecording: false, availableBytes: minimum) == nil,
+                   "Enough disk space and no active session must allow recording")
+            expectEqual(
+                ScreenRecordingController.preflightIssue(isRecording: true, availableBytes: minimum),
+                .alreadyRecording
+            )
+            expectEqual(
+                ScreenRecordingController.preflightIssue(isRecording: false, availableBytes: minimum - 1),
+                .insufficientDiskSpace(availableBytes: minimum - 1)
+            )
+            expect(ScreenRecordingController.preflightIssue(
+                isRecording: false, availableBytes: nil, minimumBytes: minimum
+            ) == nil, "Unavailable filesystem metadata must not fabricate a disk-full error")
         }
     }
 }

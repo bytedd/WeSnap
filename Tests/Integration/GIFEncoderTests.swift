@@ -239,5 +239,91 @@ enum GIFEncoderTests {
                 expectEqual(leftovers.count, 0, "No .WeSnap_gif_stage_* temp files may remain after export")
             }
         }
+
+        r.register(.integration, "GIFRecordingEncoder: cumulative delay quantization does not drift at 12fps") {
+            let enc = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: 10.0)
+            defer { enc.clear() }
+            let white = try require(makeCVPixelBuffer(width: 16, height: 16, fillBGRA: (255, 255, 255, 255)))
+            let black = try require(makeCVPixelBuffer(width: 16, height: 16, fillBGRA: (0, 0, 0, 255)))
+            for i in 0..<120 {
+                enc.append(pixelBuffer: i % 2 == 0 ? white : black, processor: nil)
+            }
+            expectEqual(enc.frameCount, 120)
+            enc.finishTiming(elapsedSeconds: 10.0)
+
+            try withTempDirectory { dir in
+                let url = dir.appendingPathComponent("timing_12fps.gif")
+                expect(enc.writeGIF(to: url, preset: .original))
+                let src = try require(CGImageSourceCreateWithURL(url as CFURL, nil))
+                var total = 0.0
+                for index in 0..<CGImageSourceGetCount(src) {
+                    let props = try require(CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [String: Any])
+                    let gif = try require(props[kCGImagePropertyGIFDictionary as String] as? [String: Any])
+                    let delay = try require((gif[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double)
+                        ?? (gif[kCGImagePropertyGIFDelayTime as String] as? Double))
+                    total += delay
+                }
+                expectClose(total, 10.0, accuracy: 0.011,
+                            "120 frames at 12fps must quantize to ~10s instead of 9.6s (got \(total))")
+            }
+        }
+
+        r.register(.integration, "GIFRecordingEncoder: finishTiming enforces hard duration cap and keeps valid prefix") {
+            let enc = GIFRecordingEncoder(fps: 10.0, maxDurationSeconds: 0.25)
+            defer { enc.clear() }
+            let white = try require(makeCVPixelBuffer(width: 24, height: 24, fillBGRA: (255, 255, 255, 255)))
+            let black = try require(makeCVPixelBuffer(width: 24, height: 24, fillBGRA: (0, 0, 0, 255)))
+            enc.append(pixelBuffer: white, processor: nil)
+            enc.append(pixelBuffer: black, processor: nil)
+            enc.append(pixelBuffer: white, processor: nil)
+            enc.finishTiming(elapsedSeconds: 5.0)
+
+            try withTempDirectory { dir in
+                let url = dir.appendingPathComponent("hard_cap.gif")
+                expect(enc.writeGIF(to: url, preset: .original))
+                let src = try require(CGImageSourceCreateWithURL(url as CFURL, nil))
+                expect(CGImageSourceGetCount(src) <= 3)
+                var total = 0.0
+                for index in 0..<CGImageSourceGetCount(src) {
+                    let props = try require(CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [String: Any])
+                    let gif = try require(props[kCGImagePropertyGIFDictionary as String] as? [String: Any])
+                    let delay = try require((gif[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double)
+                        ?? (gif[kCGImagePropertyGIFDelayTime as String] as? Double))
+                    total += delay
+                }
+                expect(total <= 0.251, "GIF duration must never exceed the configured hard cap (got \(total))")
+                expectClose(total, 0.25, accuracy: 0.011, "Trimmed prefix should use the full allowed duration")
+            }
+        }
+
+        r.register(.integration, "GIFRecordingEncoder: trimming tail frames removes their bytes from original export") {
+            let enc = GIFRecordingEncoder(fps: 10.0, maxDurationSeconds: 0.25)
+            defer { enc.clear() }
+            let white = try require(makeCVPixelBuffer(width: 24, height: 24, fillBGRA: (255, 255, 255, 255)))
+            let black = try require(makeCVPixelBuffer(width: 24, height: 24, fillBGRA: (0, 0, 0, 255)))
+            // Large PTS gaps make the encoded timeline far exceed the cap, forcing
+            // removeLastFrameFromStream rather than merely shortening the final delay.
+            enc.append(pixelBuffer: white, pts: CMTime(seconds: 0, preferredTimescale: 600), processor: nil)
+            enc.append(pixelBuffer: black, pts: CMTime(seconds: 1, preferredTimescale: 600), processor: nil)
+            enc.append(pixelBuffer: white, pts: CMTime(seconds: 2, preferredTimescale: 600), processor: nil)
+            enc.finishTiming(elapsedSeconds: 2.1)
+
+            try withTempDirectory { dir in
+                let url = dir.appendingPathComponent("hard_cap_tail.gif")
+                expect(enc.writeGIF(to: url, preset: .original))
+                let src = try require(CGImageSourceCreateWithURL(url as CFURL, nil))
+                expectEqual(CGImageSourceGetCount(src), enc.frameCount,
+                            "Original export frame count must match trimmed metadata (no orphan tail frame)")
+                var total = 0.0
+                for index in 0..<CGImageSourceGetCount(src) {
+                    let props = try require(CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [String: Any])
+                    let gif = try require(props[kCGImagePropertyGIFDictionary as String] as? [String: Any])
+                    let delay = try require((gif[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double)
+                        ?? (gif[kCGImagePropertyGIFDelayTime as String] as? Double))
+                    total += delay
+                }
+                expect(total <= 0.251, "Original export must honor the hard cap after tail-frame trimming (got \(total))")
+            }
+        }
     }
 }

@@ -15,6 +15,13 @@ public sealed class AppSettingsData
     public bool SolidMosaicMode { get; set; } = false;
     public string HotKeyDisplay { get; set; } = "Ctrl+Alt+A";
     public WatermarkConfig Watermark { get; set; } = new();
+
+    public void Normalize()
+    {
+        HotKeyDisplay = string.IsNullOrWhiteSpace(HotKeyDisplay) ? "Ctrl+Alt+A" : HotKeyDisplay;
+        Watermark ??= new WatermarkConfig();
+        Watermark.Normalize();
+    }
 }
 
 /// <summary>
@@ -120,7 +127,7 @@ public sealed class AppSettings
         get => _data.Watermark;
         set
         {
-            _data.Watermark = value;
+            _data.Watermark = (value ?? new WatermarkConfig()).Normalize();
             Save();
             WatermarkChanged?.Invoke();
         }
@@ -128,6 +135,7 @@ public sealed class AppSettings
 
     public void NotifyWatermarkChanged()
     {
+        _data.Watermark.Normalize();
         Save();
         WatermarkChanged?.Invoke();
     }
@@ -164,7 +172,9 @@ public sealed class AppSettings
                 if (File.Exists(_settingsPath))
                 {
                     var json = File.ReadAllText(_settingsPath);
-                    return JsonSerializer.Deserialize<AppSettingsData>(json, JsonOptions) ?? new AppSettingsData();
+                    var loaded = JsonSerializer.Deserialize<AppSettingsData>(json, JsonOptions) ?? new AppSettingsData();
+                    loaded.Normalize();
+                    return loaded;
                 }
             }
             catch
@@ -172,6 +182,47 @@ public sealed class AppSettings
                 // Fall back to clean defaults if settings file is corrupted
             }
             return new AppSettingsData();
+        }
+    }
+
+    /// <summary>
+    /// Reconciles the persisted launch-at-login choice with the actual Run registration.
+    /// This repairs deleted/stale entries after an executable move and removes orphaned
+    /// registrations when settings say the option is disabled.
+    /// </summary>
+    public void ReconcileLaunchAtLogin()
+    {
+        bool shouldEnable;
+        lock (_ioLock)
+        {
+            shouldEnable = _data.LaunchAtLogin;
+        }
+
+        try
+        {
+            if (shouldEnable)
+            {
+                // Always rewrite so the registered executable and arguments are current.
+                ApplyRegistryStartup(true);
+            }
+            else
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable: true);
+                key?.DeleteValue("WeSnap", throwOnMissingValue: false);
+            }
+        }
+        catch
+        {
+            if (shouldEnable)
+            {
+                // Keep UI state truthful when the registry cannot be repaired.
+                lock (_ioLock)
+                {
+                    _data.LaunchAtLogin = false;
+                }
+                Save();
+            }
         }
     }
 

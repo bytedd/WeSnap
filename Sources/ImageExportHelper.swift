@@ -12,7 +12,10 @@ final class LazyPNGClipboardProvider: NSObject, NSPasteboardItemDataProvider, @u
     private var encodedTIFF: Data?
     private let encodeGroup = DispatchGroup()
 
-    init(cgImage: CGImage) {
+    init(
+        cgImage: CGImage,
+        pngEncoder: @escaping @Sendable (CGImage) -> Data? = { ImageExportHelper.pngData(from: $0) }
+    ) {
         self.cgImage = cgImage
         super.init()
         let group = encodeGroup
@@ -20,7 +23,7 @@ final class LazyPNGClipboardProvider: NSObject, NSPasteboardItemDataProvider, @u
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             defer { group.leave() }
             guard let self = self else { return }
-            let data = ImageExportHelper.pngData(from: cgImage)
+            let data = pngEncoder(cgImage)
             self.lock.lock()
             self.encodedPNG = data
             self.lock.unlock()
@@ -32,6 +35,15 @@ final class LazyPNGClipboardProvider: NSObject, NSPasteboardItemDataProvider, @u
         lock.lock()
         defer { lock.unlock() }
         return encodedPNG
+    }
+
+    /// Suspends the caller until background PNG encoding settles without blocking a thread.
+    func encodedPNGData() async -> Data? {
+        await withCheckedContinuation { continuation in
+            encodeGroup.notify(queue: .global(qos: .userInitiated)) { [self] in
+                continuation.resume(returning: resolvedPNGData())
+            }
+        }
     }
 
     func resolvedTIFFData() -> Data? {
@@ -161,12 +173,24 @@ enum ImageExportHelper {
         return f.string(from: Date())
     }
 
-    /// Non-blocking clipboard copy: registers a lazy `NSPasteboardItemDataProvider` immediately (<1 ms on main thread)
-    /// while kicking off background PNG encoding on `.userInitiated` QoS.
+    /// Starts PNG encoding off-main, but only replaces the pasteboard after valid bytes
+    /// exist. This preserves the previous clipboard and truthful success reporting if
+    /// encoding fails; the pasteboard itself is still populated lazily on paste.
     @discardableResult
-    static func copyToClipboard(_ cgImage: CGImage, scaleFactor: CGFloat = 2.0) -> Bool {
+    static func copyToClipboard(
+        _ cgImage: CGImage,
+        scaleFactor: CGFloat = 2.0,
+        pngEncoder: (@Sendable (CGImage) -> Data?)? = nil
+    ) -> Bool {
         let pb = providerStore.client()
-        let provider = LazyPNGClipboardProvider(cgImage: cgImage)
+        let provider = LazyPNGClipboardProvider(
+            cgImage: cgImage,
+            pngEncoder: pngEncoder ?? { ImageExportHelper.pngData(from: $0) }
+        )
+        // Do not clear the user's pasteboard or report success until encoding has
+        // actually produced bytes. The encode still starts off-main in the provider;
+        // this gate only waits for that already-running work to settle.
+        guard let pngData = provider.resolvedPNGData() else { return false }
         let item = NSPasteboardItem()
         let registered = item.setDataProvider(provider, forTypes: [.png, .tiff])
         pb.clearContents()
@@ -176,16 +200,38 @@ enum ImageExportHelper {
             return true
         }
 
-        // Fallback to synchronous write if pasteboard declined lazy provider
-        if let pngData = pngData(from: cgImage) {
-            return pb.setData(pngData, forType: .png)
-        } else {
-            let safeScale = max(1.0, scaleFactor)
-            let size = NSSize(
-                width: CGFloat(cgImage.width) / safeScale,
-                height: CGFloat(cgImage.height) / safeScale
-            )
-            return pb.writeImage(NSImage(cgImage: cgImage, size: size))
+        // Fallback to the already encoded bytes if the pasteboard declined the lazy item.
+        return pb.setData(pngData, forType: .png)
+    }
+
+    /// Non-blocking UI entry point: encodes off-main, then writes the pasteboard and reports
+    /// success only after bytes actually exist. The previous clipboard remains untouched on failure.
+    @MainActor
+    static func copyToClipboardWhenReady(
+        _ cgImage: CGImage,
+        scaleFactor: CGFloat = 2.0,
+        pngEncoder: (@Sendable (CGImage) -> Data?)? = nil,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let provider = LazyPNGClipboardProvider(
+            cgImage: cgImage,
+            pngEncoder: pngEncoder ?? { ImageExportHelper.pngData(from: $0) }
+        )
+        Task { @MainActor in
+            guard let pngData = await provider.encodedPNGData() else {
+                completion(false)
+                return
+            }
+            let pb = providerStore.client()
+            let item = NSPasteboardItem()
+            let registered = item.setDataProvider(provider, forTypes: [.png, .tiff])
+            pb.clearContents()
+            if registered, pb.writeItem(item) {
+                providerStore.set(provider: provider, changeCount: pb.changeCount)
+                completion(true)
+            } else {
+                completion(pb.setData(pngData, forType: .png))
+            }
         }
     }
 
@@ -217,6 +263,34 @@ enum ImageExportHelper {
         return data as Data
     }
 
+    enum SaveError: LocalizedError {
+        case encodingFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .encodingFailed:
+                return "无法将截图编码为 PNG，请重试或释放部分内存。"
+            }
+        }
+    }
+
+    /// Testable PNG file write shared by every save-panel entry point.
+    static func writePNG(_ cgImage: CGImage, to url: URL) throws {
+        guard let data = pngData(from: cgImage) else { throw SaveError.encodingFailed }
+        try data.write(to: url, options: .atomic)
+    }
+
+    @MainActor
+    private static func showSaveError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "保存图片失败"
+        alert.informativeText = "\(error.localizedDescription)\n请检查目标目录权限和可用磁盘空间。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
     @MainActor
     @discardableResult
     static func saveWithPanel(_ cgImage: CGImage, defaultPrefix: String = "WeSnap") -> Bool {
@@ -231,13 +305,11 @@ enum ImageExportHelper {
 
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
-            guard let data = pngData(from: cgImage) else {
-                return false
-            }
             do {
-                try data.write(to: url, options: .atomic)
+                try writePNG(cgImage, to: url)
                 return true
             } catch {
+                showSaveError(error)
                 return false
             }
         }

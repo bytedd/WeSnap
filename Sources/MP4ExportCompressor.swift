@@ -11,6 +11,14 @@ enum MP4ExportCompressor {
         let bitrate: Int
     }
 
+    static func isExportResultSuccessful(
+        writerStatus: AVAssetWriter.Status,
+        readerStatus: AVAssetReader.Status,
+        aborted: Bool
+    ) -> Bool {
+        !aborted && writerStatus == .completed && readerStatus != .failed
+    }
+
     static func computeTargetSpec(
         naturalSize: CGSize,
         estimatedDataRate: Float,
@@ -135,6 +143,7 @@ enum MP4ExportCompressor {
                     private var videoFinished = false
                     private var audioFinished: Bool
                     private var aborted = false
+                    var wasAborted: Bool { aborted }
 
                     init(
                         reader: AVAssetReader,
@@ -250,20 +259,25 @@ enum MP4ExportCompressor {
                     coord.pumpAudio()
                 }
 
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let didAbort: Bool = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                     coord.group.notify(queue: pumpQueue) {
+                        let aborted = coord.wasAborted
                         if coord.writer.status == .writing {
                             coord.writer.finishWriting {
-                                cont.resume()
+                                cont.resume(returning: aborted)
                             }
                         } else {
                             coord.writer.cancelWriting()
-                            cont.resume()
+                            cont.resume(returning: true)
                         }
                     }
                 }
 
-                let ok = (writer.status == .completed && reader.status != .failed)
+                let ok = Self.isExportResultSuccessful(
+                    writerStatus: writer.status,
+                    readerStatus: reader.status,
+                    aborted: didAbort
+                )
                 if ok {
                     try ImageExportHelper.installStagedFile(stagingURL, at: destinationURL)
                     await MainActor.run { completion(true, nil) }

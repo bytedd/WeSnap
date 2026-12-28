@@ -51,6 +51,7 @@ public partial class App : System.Windows.Application
         SessionEnding += (_, _) => IsShuttingDown = true;
 
         var settings = AppSettings.Shared;
+        settings.ReconcileLaunchAtLogin();
         settings.TrayVisibilityChanged += visible =>
         {
             if (_trayIcon != null) _trayIcon.Visible = visible;
@@ -163,6 +164,15 @@ public partial class App : System.Windows.Application
 
     public void RequestShutdown()
     {
+        if (_activeOverlay?.HasActiveRecording == true)
+        {
+            System.Windows.MessageBox.Show(
+                "正在录制或导出。请先完成保存（或取消录制/导出）后再退出 WeSnap。",
+                "WeSnap 正在录制或导出",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
         IsShuttingDown = true;
         Shutdown();
     }
@@ -170,6 +180,7 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         IsShuttingDown = true;
+        try { _activeOverlay?.AbortActiveRecordingForExit(); } catch { }
         try { _activeOverlay?.Close(); } catch { }
         _activeOverlay = null;
         _reopenWait?.Unregister(null);

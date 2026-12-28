@@ -278,10 +278,13 @@ final class HotKeyManager {
             if let prevToken = registrar.registerHotKey(keyCode: prev.keyCode, modifiers: prev.modifiers) {
                 self.hotKeyToken = prevToken
                 self.currentCombo = prev
+                onComboChanged?(prev)
             } else {
                 self.currentCombo = nil
                 onComboChanged?(nil)
             }
+        } else {
+            onComboChanged?(nil)
         }
         return false
     }

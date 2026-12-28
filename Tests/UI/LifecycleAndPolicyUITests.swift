@@ -65,5 +65,20 @@ enum LifecycleAndPolicyUITests {
                 weakPin1 == nil && weakPin2 == nil && weakOCR == nil && weakTooltip == nil
             }
         }
+
+        r.register(.ui, "PinnedWindow: zoom preserves aspect ratio for very thin screenshots") {
+            let img = makeCanvas(width: 600, height: 30, fill: .white)
+            let pin = PinnedWindow(
+                cgImage: img, scaleFactor: 1.0,
+                screenRect: NSRect(x: 0, y: 0, width: 600, height: 30)
+            )
+            defer { pin.close() }
+            pin.applyZoom(scale: 0.5)
+            expectClose(pin.frame.width, 300, accuracy: 1.0)
+            expectClose(pin.frame.height, 15, accuracy: 1.0,
+                        "Thin pinned images must not be clamped to a 40pt minimum height")
+            expectClose(pin.frame.width / pin.frame.height, 20, accuracy: 0.1,
+                        "Zooming must preserve the original aspect ratio")
+        }
     }
 }

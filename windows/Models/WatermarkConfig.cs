@@ -104,6 +104,48 @@ public sealed class WatermarkConfig
     public float ClampedStrokeWidth => Math.Clamp(StrokeWidth, 0.5f, 8.0f);
 
     public WatermarkConfig Clone() => (WatermarkConfig)MemberwiseClone();
+
+    /// <summary>
+    /// Repairs nullable/corrupt JSON values and clamps numeric settings to the ranges
+    /// exposed by the preferences UI so preview and output always use the same values.
+    /// </summary>
+    public WatermarkConfig Normalize()
+    {
+        if (!Enum.IsDefined(typeof(WatermarkKind), Kind)) Kind = WatermarkKind.Text;
+        if (!Enum.IsDefined(typeof(WatermarkPosition), DefaultPosition)) DefaultPosition = WatermarkPosition.BottomRight;
+
+        Text ??= "WeSnap";
+        Emoji ??= "✨";
+        ImagePath ??= "";
+        if (string.IsNullOrWhiteSpace(FontName) || !PresetFonts.Contains(FontName))
+            FontName = PresetFonts[0];
+        TextColorHex = NormalizeHex(TextColorHex, "#FFFFFF");
+        StrokeColorHex = NormalizeHex(StrokeColorHex, "#1F2329");
+
+        FontSize = NormalizeFinite(FontSize, 20f, 12f, 64f);
+        StrokeWidth = NormalizeFinite(StrokeWidth, 2f, 0.5f, 8f);
+        EmojiSize = NormalizeFinite(EmojiSize, 44f, 20f, 140f);
+        ImageMaxDimension = NormalizeFinite(ImageMaxDimension, 96f, 32f, 240f);
+        Opacity = NormalizeFinite(Opacity, 0.78f, 0.15f, 1f);
+        return this;
+    }
+
+    private static float NormalizeFinite(float value, float fallback, float min, float max) =>
+        float.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
+
+    private static string NormalizeHex(string? value, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        try
+        {
+            _ = ColorTranslator.FromHtml(value);
+            return value.Trim().ToUpperInvariant();
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
 }
 
 /// <summary>

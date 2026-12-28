@@ -125,6 +125,16 @@ enum SettingsAndClipboardTests {
             expectEqual(AppSettings.shared.watermarkConfig.kind, .emoji)
             expectEqual(AppSettings.shared.watermarkConfig.emoji, "🚀")
 
+            // The menu-bar OFF->ON format memory must survive relaunch, not just the live all-off config.
+            let remembered = WatermarkFormatMask(screenshot: true, gif: false, video: true)
+            AppSettings.shared.rememberedWatermarkFormatMask = remembered
+            AppSettings.shared.configureStorageForTesting(defaults)
+            expectEqual(AppSettings.shared.rememberedWatermarkFormatMask, remembered,
+                        "Granular watermark selection must survive restart while the global toggle is off")
+            AppSettings.shared.rememberedWatermarkFormatMask = nil
+            AppSettings.shared.configureStorageForTesting(defaults)
+            expect(AppSettings.shared.rememberedWatermarkFormatMask == nil)
+
             // Corrupt watermark JSON must gracefully fall back to .default
             defaults.set(Data("{invalid-json".utf8), forKey: "WeSnap.WatermarkConfig")
             AppSettings.shared.configureStorageForTesting(defaults)
@@ -211,6 +221,44 @@ enum SettingsAndClipboardTests {
             fakePB.declineLazyItem = true
             ImageExportHelper.copyToClipboard(img, scaleFactor: 2.0)
             expect(fakePB.storedData[.png] != nil, "Declined lazy item must fall back to synchronous PNG write")
+
+            // 6. Encoding failure must not report success or destroy the existing clipboard.
+            fakePB.declineLazyItem = false
+            fakePB.simulateExternalUserCopy(text: "keep-my-clipboard")
+            let changeCountBeforeFailure = fakePB.changeCount
+            let failedCopy = ImageExportHelper.copyToClipboard(
+                img, scaleFactor: 2.0, pngEncoder: { _ in nil }
+            )
+            expect(!failedCopy, "PNG encoding failure must return false")
+            expectEqual(fakePB.changeCount, changeCountBeforeFailure, "Failed copy must not clear or rewrite the clipboard")
+            expectEqual(fakePB.storedData[.string], Data("keep-my-clipboard".utf8))
+
+            // 6b. The non-blocking UI copy reports success/failure on the main actor and
+            // preserves the previous clipboard when background encoding fails.
+            var asyncResult: Bool?
+            ImageExportHelper.copyToClipboardWhenReady(img, scaleFactor: 2.0) { asyncResult = $0 }
+            expectEventually(timeout: 2.0, "Non-blocking clipboard copy must complete") {
+                asyncResult == true && fakePB.lastWrittenItem != nil
+            }
+            asyncResult = nil
+            let changeCountBeforeAsyncFailure = fakePB.changeCount
+            ImageExportHelper.copyToClipboardWhenReady(
+                img, scaleFactor: 2.0, pngEncoder: { _ in nil }
+            ) { asyncResult = $0 }
+            expectEventually(timeout: 2.0, "Failed non-blocking copy must report failure") { asyncResult == false }
+            expectEqual(fakePB.changeCount, changeCountBeforeAsyncFailure,
+                        "Failed non-blocking copy must leave the clipboard untouched")
+
+            // 7. The shared save helper surfaces real write errors instead of swallowing them.
+            try withTempDirectory { dir in
+                var didThrow = false
+                do {
+                    try ImageExportHelper.writePNG(img, to: dir)
+                } catch {
+                    didThrow = true
+                }
+                expect(didThrow, "Writing PNG over a directory must throw a readable error to the save panel path")
+            }
         }
 
         r.register(.integration, "LazyPNGClipboardProvider: rapid alloc & early dealloc (0 DispatchGroup crash)") {

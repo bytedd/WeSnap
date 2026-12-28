@@ -49,6 +49,22 @@ enum AnnotationItem {
     case solidMask(points: [CGPoint], brushWidth: CGFloat, color: NSColor)
     case text(origin: CGPoint, text: String, color: NSColor, fontSize: CGFloat)
 
+    /// Whether the gesture produced a visible, editable annotation.
+    /// Clicking without dragging must not leave invisible items in undo history or hit-testing.
+    var isMeaningful: Bool {
+        switch self {
+        case .rectangle(let rect, _, _), .ellipse(let rect, _, _):
+            let r = rect.standardized
+            return r.width >= 2 && r.height >= 2
+        case .arrow(let start, let end, _, _):
+            return hypot(end.x - start.x, end.y - start.y) >= 2
+        case .brush(let points, _, _), .mosaic(let points, _, _), .solidMask(let points, _, _):
+            return !points.isEmpty
+        case .text(_, let text, _, _):
+            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     /// Returns a copy of this annotation shifted by `(dx, dy)` in view points.
     func translated(by dx: CGFloat, dy: CGFloat) -> AnnotationItem {
         switch self {
@@ -343,6 +359,36 @@ final class AnnotationRenderer {
         return smallCtx.makeImage()
     }
 
+    /// Returns a full-size source with solid privacy masks already painted.
+    /// Mosaic blocks that cross a solid-mask boundary must never average pixels
+    /// hidden beneath that mask; sampling this sanitized source only sees the
+    /// known cover colour, while the caller still paints the exact solid layer last.
+    static func makeSanitizedMosaicSource(
+        from baseImage: CGImage,
+        viewSize: CGSize,
+        solidMasks: [AnnotationItem]
+    ) -> CGImage? {
+        guard !solidMasks.isEmpty, baseImage.width > 0, baseImage.height > 0,
+              viewSize.width > 0, viewSize.height > 0 else { return baseImage }
+        guard let ctx = CGContext(
+            data: nil,
+            width: baseImage.width,
+            height: baseImage.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: WeSnapTheme.sRGBColorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        let viewBounds = CGRect(origin: .zero, size: viewSize)
+        ctx.scaleBy(x: CGFloat(baseImage.width) / viewSize.width,
+                    y: CGFloat(baseImage.height) / viewSize.height)
+        ctx.draw(baseImage, in: viewBounds)
+        for mask in solidMasks {
+            draw(item: mask, in: ctx, viewBounds: viewBounds, pixelatedCache: [:])
+        }
+        return ctx.makeImage()
+    }
+
     static func drawAnnotations(
         _ items: [AnnotationItem], in ctx: CGContext,
         viewBounds: CGRect, pixelatedCache: [Int: CGImage]
@@ -523,6 +569,35 @@ final class AnnotationRenderer {
         let rect = selectionRect.standardized.intersection(CGRect(origin: .zero, size: viewSize))
         guard rect.width >= 1, rect.height >= 1 else { return nil }
 
+        // When both mask kinds coexist, rebuild mosaic caches from a source that already
+        // contains the solid cover. This prevents a block straddling a solid boundary from
+        // carrying an average derived from the original protected pixels into visible output.
+        var effectivePixelatedCache = pixelatedCache
+        if includeAnnotations, !AppSettings.shared.solidMosaicMode {
+            let solidMasks = annotations.filter {
+                if case .solidMask = $0 { return true }
+                return false
+            }
+            let mosaicBlockSizes = Set(annotations.compactMap { item -> Int? in
+                if case .mosaic(_, _, let blockSize) = item { return Int(blockSize.rounded()) }
+                return nil
+            })
+            if !solidMasks.isEmpty, !mosaicBlockSizes.isEmpty,
+               let sanitized = makeSanitizedMosaicSource(
+                   from: baseImage, viewSize: viewSize, solidMasks: solidMasks
+               ) {
+                let fullViewBounds = CGRect(origin: .zero, size: viewSize)
+                for size in mosaicBlockSizes {
+                    effectivePixelatedCache[size] = makePixelatedImage(
+                        from: sanitized,
+                        blockSize: CGFloat(size),
+                        scaleFactor: CGFloat(baseImage.width) / fullViewBounds.width,
+                        solidRedaction: false
+                    )
+                }
+            }
+        }
+
         let pixelW = max(1, Int((rect.width * scaleFactor).rounded()))
         let pixelH = max(1, Int((rect.height * scaleFactor).rounded()))
         let shouldDrawWatermark = (watermarkConfig != nil)
@@ -565,7 +640,7 @@ final class AnnotationRenderer {
 
         ctx.clip(to: rect)
         if includeAnnotations {
-            drawAnnotations(annotations, in: ctx, viewBounds: fullBounds, pixelatedCache: pixelatedCache)
+            drawAnnotations(annotations, in: ctx, viewBounds: fullBounds, pixelatedCache: effectivePixelatedCache)
         }
         if let wmConfig = watermarkConfig {
             WatermarkRenderer.draw(config: wmConfig, override: watermarkOverride, in: ctx, canvasRect: rect)

@@ -27,12 +27,16 @@ public sealed class FastGif89aEncoder : IDisposable
         public long LzwFileOffset;
         public int LzwByteLength;
         public int DelayMs;
+        public int DelayCs;
         public ulong Signature;
         public bool HasTransparency;
     }
 
     private readonly int _maxFrames;
+    private readonly long _maxDurationCs;
     private readonly List<StreamFrameMeta> _metas = new();
+    private long _timelineMs;
+    private long _emittedCs;
     private int _canvasWidth;
     private int _canvasHeight;
     private byte[]? _prevBgra;
@@ -44,9 +48,10 @@ public sealed class FastGif89aEncoder : IDisposable
 
     public int FrameCount => _metas.Count;
 
-    public FastGif89aEncoder(int maxFrames = 450)
+    public FastGif89aEncoder(int maxFrames = 450, int maxDurationMs = -1)
     {
         _maxFrames = maxFrames;
+        _maxDurationCs = maxDurationMs > 0 ? Math.Max(2L, maxDurationMs / 10L) : long.MaxValue;
     }
 
     /// <summary>
@@ -80,27 +85,45 @@ public sealed class FastGif89aEncoder : IDisposable
 
     public void AppendBgraFrame(byte[] curBgra, int width, int height, int delayMs, ulong precomputedHash)
     {
-        if (_metas.Count >= _maxFrames || width < 2 || height < 2) return;
+        if (_metas.Count >= _maxFrames || width < 2 || height < 2 || _emittedCs >= _maxDurationCs) return;
 
         if (_metas.Count == 0)
         {
             _canvasWidth = width;
             _canvasHeight = height;
             OpenStreamFile(width, height);
-            _prevBgra = new byte[width * height * 4];
-            Buffer.BlockCopy(curBgra, 0, _prevBgra, 0, _prevBgra.Length);
-            _prevIndices = new byte[width * height];
+            var firstIndices = new byte[width * height];
 
             var lut = Lut555;
             int total = width * height;
             for (int i = 0; i < total; i++)
             {
                 int off = i * 4;
-                _prevIndices[i] = lut[((curBgra[off + 2] >> 3) << 10) | ((curBgra[off + 1] >> 3) << 5) | (curBgra[off] >> 3)];
+                firstIndices[i] = lut[((curBgra[off + 2] >> 3) << 10) | ((curBgra[off + 1] >> 3) << 5) | (curBgra[off] >> 3)];
             }
 
-            var lzw = EncodeLzw(_prevIndices, total);
-            WriteFrameBlock(0, 0, width, height, lzw, delayMs, precomputedHash, hasTransparency: false);
+            var lzw = EncodeLzw(firstIndices, total);
+            if (WriteFrameBlock(0, 0, width, height, lzw, delayMs, precomputedHash, hasTransparency: false))
+            {
+                _prevBgra = new byte[width * height * 4];
+                Buffer.BlockCopy(curBgra, 0, _prevBgra, 0, _prevBgra.Length);
+                _prevIndices = firstIndices;
+            }
+            else
+            {
+                // The first frame must not leave an open orphan stream whose state
+                // disagrees with the (empty) frame list.
+                _stream?.Dispose();
+                _stream = null;
+                if (!string.IsNullOrEmpty(_tempStreamPath))
+                {
+                    try { File.Delete(_tempStreamPath); } catch { }
+                }
+                _tempStreamPath = null;
+                _currentOffset = 0;
+                _canvasWidth = 0;
+                _canvasHeight = 0;
+            }
             return;
         }
 
@@ -177,14 +200,9 @@ public sealed class FastGif89aEncoder : IDisposable
                 int off = rowBase + sx * 4;
                 if (curBgra[off] != _prevBgra[off] || curBgra[off + 1] != _prevBgra[off + 1] || curBgra[off + 2] != _prevBgra[off + 2])
                 {
-                    _prevBgra[off] = curBgra[off];
-                    _prevBgra[off + 1] = curBgra[off + 1];
-                    _prevBgra[off + 2] = curBgra[off + 2];
-                    _prevBgra[off + 3] = curBgra[off + 3];
                     byte newIdx = lut555[((curBgra[off + 2] >> 3) << 10) | ((curBgra[off + 1] >> 3) << 5) | (curBgra[off] >> 3)];
                     if (newIdx != _prevIndices[idxRow + sx])
                     {
-                        _prevIndices[idxRow + sx] = newIdx;
                         subIndices[dstRow + dx] = newIdx;
                         anyChange = true;
                     }
@@ -199,21 +217,52 @@ public sealed class FastGif89aEncoder : IDisposable
         }
 
         var lzwData = EncodeLzw(subIndices, dw * dh);
-        WriteFrameBlock(minX, minY, dw, dh, lzwData, delayMs, precomputedHash, hasTransparency: true);
+        if (!WriteFrameBlock(minX, minY, dw, dh, lzwData, delayMs, precomputedHash, hasTransparency: true))
+        {
+            // Duration quantization may intentionally skip this frame. Keep the
+            // reference state on the last actually emitted frame so its changes are
+            // included in a later frame instead of being silently lost.
+            return;
+        }
+        for (int dy = 0; dy < dh; dy++)
+        {
+            int sy = minY + dy;
+            int rowBase = sy * width * 4;
+            int idxRow = sy * width;
+            for (int dx = 0; dx < dw; dx++)
+            {
+                int sx = minX + dx;
+                int off = rowBase + sx * 4;
+                if (curBgra[off] != _prevBgra[off] || curBgra[off + 1] != _prevBgra[off + 1] || curBgra[off + 2] != _prevBgra[off + 2])
+                {
+                    _prevBgra[off] = curBgra[off];
+                    _prevBgra[off + 1] = curBgra[off + 1];
+                    _prevBgra[off + 2] = curBgra[off + 2];
+                    _prevBgra[off + 3] = curBgra[off + 3];
+                    _prevIndices[idxRow + sx] = lut555[((curBgra[off + 2] >> 3) << 10) | ((curBgra[off + 1] >> 3) << 5) | (curBgra[off] >> 3)];
+                }
+            }
+        }
     }
 
     public void MergeDelayIntoLastFrame(int addDelayMs)
     {
-        if (_metas.Count == 0 || _stream == null) return;
+        if (_metas.Count == 0 || _stream == null || addDelayMs <= 0) return;
         var last = _metas[^1];
-        // GIF GCE supports up to 65535 centiseconds (655.35s); avoid silently discarding pauses >2.5s.
-        if (last.DelayMs >= 650_000) return;
-        last.DelayMs += Math.Max(0, addDelayMs);
-        ushort delayCs = (ushort)Math.Clamp((int)Math.Round(last.DelayMs / 10.0), 2, 65535);
+        _timelineMs += addDelayMs;
+        long priorCs = _emittedCs - last.DelayCs;
+        long targetCs = Math.Min(_maxDurationCs, QuantizeCentiseconds(_timelineMs));
+        long newCs = Math.Min(65535L, targetCs - priorCs);
+        if (priorCs + newCs > _maxDurationCs) newCs = _maxDurationCs - priorCs;
+        if (newCs <= last.DelayCs) return;
+        ushort delayCs = (ushort)newCs;
         _stream.Seek(last.GceDelayFileOffset, SeekOrigin.Begin);
         _stream.WriteByte((byte)(delayCs & 0xFF));
         _stream.WriteByte((byte)((delayCs >> 8) & 0xFF));
         _stream.Seek(_currentOffset, SeekOrigin.Begin);
+        last.DelayCs = delayCs;
+        last.DelayMs = checked(delayCs * 10);
+        _emittedCs = priorCs + delayCs;
     }
 
     public bool Export(string outputPath, ExportCompressionPreset preset)
@@ -410,17 +459,22 @@ public sealed class FastGif89aEncoder : IDisposable
         _trailerWritten = false;
     }
 
-    private void WriteFrameBlock(int left, int top, int width, int height, byte[] lzw, int delayMs, ulong sig, bool hasTransparency)
+    private bool WriteFrameBlock(int left, int top, int width, int height, byte[] lzw, int delayMs, ulong sig, bool hasTransparency)
     {
-        if (_stream == null) return;
+        if (_stream == null || _emittedCs >= _maxDurationCs) return false;
+        _timelineMs += Math.Max(0, delayMs);
+        long targetCs = Math.Min(_maxDurationCs, QuantizeCentiseconds(_timelineMs));
+        long wantedCs = targetCs - _emittedCs;
+        if (wantedCs <= 0) return false;
+        int delayCs = (int)Math.Min(65535L, Math.Max(2L, wantedCs));
+        if (_emittedCs + delayCs > _maxDurationCs) return false;
         if (_trailerWritten)
         {
             _currentOffset = Math.Max(0, _currentOffset - 1);
             _stream.Seek(_currentOffset, SeekOrigin.Begin);
             _trailerWritten = false;
         }
-        ushort delayCs = (ushort)Math.Clamp((int)Math.Round(delayMs / 10.0), 2, 65535);
-        var hdr = MakeFrameHeader(left, top, width, height, delayCs, hasTransparency);
+        var hdr = MakeFrameHeader(left, top, width, height, (ushort)delayCs, hasTransparency);
         long delayOffset = _currentOffset + 4;
         long lzwOffset = _currentOffset + hdr.Length;
         _stream.Seek(_currentOffset, SeekOrigin.Begin);
@@ -434,11 +488,17 @@ public sealed class FastGif89aEncoder : IDisposable
             GceDelayFileOffset = delayOffset,
             LzwFileOffset = lzwOffset,
             LzwByteLength = lzw.Length,
-            DelayMs = delayMs,
+            DelayMs = checked(delayCs * 10),
+            DelayCs = delayCs,
             Signature = sig,
             HasTransparency = hasTransparency
         });
+        _emittedCs += delayCs;
+        return true;
     }
+
+    private static long QuantizeCentiseconds(long milliseconds) =>
+        (long)Math.Round(Math.Max(0L, milliseconds) / 10.0);
 
     private void FinalizeStreamIfNeeded()
     {

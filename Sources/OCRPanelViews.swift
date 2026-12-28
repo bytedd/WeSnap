@@ -33,7 +33,11 @@ final class OCRSidePanelView: NSView {
         let contentW = max(120, scrollView.contentSize.width)
         if abs(textView.frame.width - contentW) > 0.5 {
             textView.frame.size.width = contentW
-            textView.textContainer?.containerSize = NSSize(width: contentW, height: CGFloat.greatestFiniteMagnitude)
+            let inset = textView.textContainerInset.width
+            textView.textContainer?.containerSize = NSSize(
+                width: max(1, contentW - inset * 2),
+                height: CGFloat.greatestFiniteMagnitude
+            )
         }
     }
 
@@ -211,7 +215,7 @@ final class OCRSidePanelView: NSView {
             statusLabel.stringValue = "未检测到文字"
             textView.string = ""
         } else {
-            statusLabel.stringValue = "共 \(formatted.count) 字 · 保留原排版"
+            statusLabel.stringValue = "共 \(OCREngine.nonWhitespaceCharacterCount(in: formatted)) 字 · 保留原排版"
             textView.string = formatted
         }
     }
@@ -232,7 +236,7 @@ final class OCRSidePanelView: NSView {
                         self.statusLabel.stringValue = "未检测到文字"
                         self.textView.string = ""
                     } else {
-                        self.statusLabel.stringValue = "共 \(text.count) 字 · 保留原排版"
+                        self.statusLabel.stringValue = "共 \(OCREngine.nonWhitespaceCharacterCount(in: text)) 字 · 保留原排版"
                         self.textView.string = text
                     }
                 case .failure(let error):
@@ -311,7 +315,7 @@ final class OCRResultPanel: NSPanel {
                         self.statusLabel.stringValue = "未检测到文字"
                         self.textView.string = ""
                     } else {
-                        self.statusLabel.stringValue = "识别完成 · 共 \(text.count) 字（保留原排版）"
+                        self.statusLabel.stringValue = "识别完成 · 共 \(OCREngine.nonWhitespaceCharacterCount(in: text)) 字（保留原排版）"
                         self.textView.string = text
                     }
                 case .failure(let error):

@@ -112,6 +112,21 @@ enum MP4CompressorTests {
             }
         }
 
+        r.register(.unit, "MP4ExportCompressor: aborted export is never reported successful") {
+            expect(!MP4ExportCompressor.isExportResultSuccessful(
+                writerStatus: .completed, readerStatus: .completed, aborted: true
+            ), "An explicitly aborted pump must fail even if the writer reaches .completed")
+            expect(MP4ExportCompressor.isExportResultSuccessful(
+                writerStatus: .completed, readerStatus: .completed, aborted: false
+            ))
+            expect(!MP4ExportCompressor.isExportResultSuccessful(
+                writerStatus: .failed, readerStatus: .completed, aborted: false
+            ))
+            expect(!MP4ExportCompressor.isExportResultSuccessful(
+                writerStatus: .completed, readerStatus: .failed, aborted: false
+            ))
+        }
+
         r.register(.e2e, "MP4ExportCompressor (Live H.264 Codec): balanced & compact real VideoToolbox transcode") {
             try withTempDirectory { dir in
                 let srcURL = dir.appendingPathComponent("source.mp4")

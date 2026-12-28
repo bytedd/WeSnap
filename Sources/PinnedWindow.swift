@@ -6,7 +6,7 @@ final class PinnedWindow: NSPanel {
     private let cgImage: CGImage
     private let scaleFactor: CGFloat
     private let baseSize: NSSize
-    private var zoomScale: CGFloat = 1.0
+    private(set) var zoomScale: CGFloat = 1.0
     private let imageView = NSImageView()
     private var dragStartScreenPoint: NSPoint?
     private var dragStartWindowOrigin: NSPoint?
@@ -41,7 +41,7 @@ final class PinnedWindow: NSPanel {
 
         imageView.frame = container.bounds
         imageView.autoresizingMask = [.width, .height]
-        imageView.imageScaling = .scaleAxesIndependently
+        imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.image = NSImage(cgImage: cgImage, size: screenRect.size)
         container.addSubview(imageView)
 
@@ -87,11 +87,18 @@ final class PinnedWindow: NSPanel {
         let factor: CGFloat = delta > 0 ? 1.06 : 0.94
         let newZoom = min(4.0, max(0.25, zoomScale * factor))
         guard abs(newZoom - zoomScale) > 0.001 else { return }
-        zoomScale = newZoom
+        applyZoom(scale: newZoom)
+    }
 
+    /// Applies an absolute zoom while preserving the screenshot's aspect ratio.
+    /// Very thin screenshots are allowed to shrink below the old 40pt minimum.
+    func applyZoom(scale: CGFloat) {
+        guard scale.isFinite else { return }
+        let clamped = min(4.0, max(0.25, scale))
+        zoomScale = clamped
         let newSize = NSSize(
-            width: max(40, (baseSize.width * zoomScale).rounded()),
-            height: max(40, (baseSize.height * zoomScale).rounded())
+            width: max(1, (baseSize.width * zoomScale).rounded()),
+            height: max(1, (baseSize.height * zoomScale).rounded())
         )
         let center = NSPoint(x: frame.midX, y: frame.midY)
         let newFrame = NSRect(
@@ -129,7 +136,16 @@ final class PinnedWindow: NSPanel {
     }
 
     @objc private func copyImage() {
-        ImageExportHelper.copyToClipboard(cgImage, scaleFactor: scaleFactor)
+        ImageExportHelper.copyToClipboardWhenReady(cgImage, scaleFactor: scaleFactor) { success in
+            guard !success else { return }
+            let alert = NSAlert()
+            alert.messageText = "复制图片失败"
+            alert.informativeText = "无法生成图片，原剪贴板内容已保留。请重试。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "好")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 
     @objc private func saveImage() {

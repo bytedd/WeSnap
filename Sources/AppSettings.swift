@@ -1,6 +1,13 @@
 import Cocoa
 import ServiceManagement
 
+/// Per-format watermark selection remembered while the global menu-bar toggle is off.
+struct WatermarkFormatMask: Codable, Equatable {
+    var screenshot: Bool
+    var gif: Bool
+    var video: Bool
+}
+
 /// Persistent user preferences for WeSnap's system-level background, recording & watermark behavior.
 /// Thread-safe in-memory cache backed by `UserDefaults` so 120 Hz overlay loops never hit disk or JSONDecoder.
 final class AppSettings: @unchecked Sendable {
@@ -13,6 +20,7 @@ final class AppSettings: @unchecked Sendable {
     private static let recordSystemAudioKey = "WeSnap.RecordSystemAudio"
     private static let solidMosaicModeKey = "WeSnap.SolidMosaicMode"
     private static let watermarkConfigKey = "WeSnap.WatermarkConfig"
+    private static let rememberedWatermarkFormatsKey = "WeSnap.WatermarkFormatsBeforeDisable"
 
     static let watermarkConfigDidChangeNotification = Notification.Name("WeSnap.WatermarkConfigDidChange")
 
@@ -117,6 +125,27 @@ final class AppSettings: @unchecked Sendable {
                 }
             }
             NotificationCenter.default.post(name: Self.watermarkConfigDidChangeNotification, object: nil)
+        }
+    }
+
+    /// The format selection restored when the global watermark switch is turned back on.
+    /// Persisted separately from the live config so turning the switch off does not erase it on restart.
+    var rememberedWatermarkFormatMask: WatermarkFormatMask? {
+        get {
+            lock.withLock {
+                guard let data = defaults.data(forKey: Self.rememberedWatermarkFormatsKey) else { return nil }
+                return try? JSONDecoder().decode(WatermarkFormatMask.self, from: data)
+            }
+        }
+        set {
+            let encoded = newValue.flatMap { try? JSONEncoder().encode($0) }
+            lock.withLock {
+                if let encoded {
+                    defaults.set(encoded, forKey: Self.rememberedWatermarkFormatsKey)
+                } else {
+                    defaults.removeObject(forKey: Self.rememberedWatermarkFormatsKey)
+                }
+            }
         }
     }
 

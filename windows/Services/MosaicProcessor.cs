@@ -39,18 +39,24 @@ public static class MosaicProcessor
 
         if (clipped.Count == 0) return;
 
-        // Preserve exact user Z-order across interleaved solid masks and pixel mosaics.
-        foreach (var m in clipped.OrderBy(m => m.IsSolid))
+        // Solid masks are painted before mosaics so block averages can never sample the
+        // original pixels hidden underneath a solid mask. They are painted once more
+        // afterwards so a solid mask always remains the final, exact top layer.
+        var solidRegions = clipped
+            .Where(m => IsSolidRegion(m, m.Bounds))
+            .ToList();
+        var mosaicRegions = clipped
+            .Where(m => !IsSolidRegion(m, m.Bounds))
+            .ToList();
+
+        foreach (var m in solidRegions)
+        {
+            FillSolid(bitmap, m.Bounds, m.SolidColor);
+        }
+
+        foreach (var m in mosaicRegions)
         {
             var region = m.Bounds;
-            if (m.IsSolid || region.Width == 1 || region.Height == 1)
-            {
-                using var g = Graphics.FromImage(bitmap);
-                using var brush = new SolidBrush(Color.FromArgb(255, m.SolidColor.R, m.SolidColor.G, m.SolidColor.B));
-                g.FillRectangle(brush, region);
-                continue;
-            }
-
             int safeBlock = Math.Max(12, m.BlockSize);
             int blocksX = (region.Width + safeBlock - 1) / safeBlock;
             int blocksY = (region.Height + safeBlock - 1) / safeBlock;
@@ -125,6 +131,11 @@ public static class MosaicProcessor
                 bitmap.UnlockBits(data);
             }
         }
+
+        foreach (var m in solidRegions)
+        {
+            FillSolid(bitmap, m.Bounds, m.SolidColor);
+        }
     }
 
     /// <summary>
@@ -156,31 +167,29 @@ public static class MosaicProcessor
         var bounds = new Rectangle(0, 0, width, height);
         int stride = width * 4;
 
-        foreach (var m in regions.OrderBy(m => m.IsSolid))
+        var clipped = regions
+            .Select(m => m with { Bounds = Rectangle.Intersect(m.Bounds, bounds) })
+            .Where(m => m.Bounds.Width >= 1 && m.Bounds.Height >= 1)
+            .ToList();
+        if (clipped.Count == 0) return;
+
+        // Pre-paint solid regions, run mosaics against those already-redacted pixels,
+        // then restore the solid regions as the exact final top layer.
+        var solidRegions = clipped
+            .Where(m => IsSolidRegion(m, m.Bounds))
+            .ToList();
+        var mosaicRegions = clipped
+            .Where(m => !IsSolidRegion(m, m.Bounds))
+            .ToList();
+
+        foreach (var m in solidRegions)
         {
-            var r = Rectangle.Intersect(m.Bounds, bounds);
-            if (r.Width < 1 || r.Height < 1) continue;
+            FillSolidInPlace(bgra, width, m.Bounds, m.SolidColor);
+        }
 
-            if (m.IsSolid || r.Width == 1 || r.Height == 1)
-            {
-                byte sb = m.SolidColor.B;
-                byte sg = m.SolidColor.G;
-                byte sr = m.SolidColor.R;
-                for (int y = r.Top; y < r.Bottom; y++)
-                {
-                    int row = y * stride;
-                    for (int x = r.Left; x < r.Right; x++)
-                    {
-                        int off = row + x * 4;
-                        bgra[off] = sb;
-                        bgra[off + 1] = sg;
-                        bgra[off + 2] = sr;
-                        bgra[off + 3] = 255;
-                    }
-                }
-                continue;
-            }
-
+        foreach (var m in mosaicRegions)
+        {
+            var r = m.Bounds;
             int safeBlock = Math.Max(12, m.BlockSize);
             int blocksX = (r.Width + safeBlock - 1) / safeBlock;
             int blocksY = (r.Height + safeBlock - 1) / safeBlock;
@@ -230,6 +239,41 @@ public static class MosaicProcessor
                         }
                     }
                 }
+            }
+        }
+
+        foreach (var m in solidRegions)
+        {
+            FillSolidInPlace(bgra, width, m.Bounds, m.SolidColor);
+        }
+    }
+
+    private static bool IsSolidRegion(MaskRegion mask, Rectangle clippedBounds) =>
+        mask.IsSolid || clippedBounds.Width == 1 || clippedBounds.Height == 1;
+
+    private static void FillSolid(Bitmap bitmap, Rectangle region, Color color)
+    {
+        using var g = Graphics.FromImage(bitmap);
+        using var brush = new SolidBrush(Color.FromArgb(255, color.R, color.G, color.B));
+        g.FillRectangle(brush, region);
+    }
+
+    private static void FillSolidInPlace(byte[] bgra, int width, Rectangle region, Color color)
+    {
+        int stride = width * 4;
+        byte sb = color.B;
+        byte sg = color.G;
+        byte sr = color.R;
+        for (int y = region.Top; y < region.Bottom; y++)
+        {
+            int row = y * stride;
+            for (int x = region.Left; x < region.Right; x++)
+            {
+                int off = row + x * 4;
+                bgra[off] = sb;
+                bgra[off + 1] = sg;
+                bgra[off + 2] = sr;
+                bgra[off + 3] = 255;
             }
         }
     }

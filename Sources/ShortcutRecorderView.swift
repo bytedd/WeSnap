@@ -167,7 +167,9 @@ final class ShortcutRecorderView: NSView {
             onShortcutChanged?(newCombo)
         } else {
             HotKeyManager.shared.resumeAfterRecording()
+            currentCombo = HotKeyManager.shared.currentCombo
             refreshUI()
+            onShortcutChanged?(currentCombo)
         }
         return nil
     }

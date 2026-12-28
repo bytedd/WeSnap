@@ -42,6 +42,17 @@ public partial class CaptureOverlayWindow : Window
     private readonly List<MaskMark> _maskMarks = new();
     private System.Drawing.Color _solidMaskColor = System.Drawing.Color.FromArgb(255, 245, 66, 54);
     private WatermarkSessionOverride _wmOverride = new();
+    private RecordingService? _activeRecorder;
+
+    // Kept assigned through StopAsync, quality selection and ExportAsync; exit must
+    // wait for the whole recording/export session, not only active frame capture.
+    public bool HasActiveRecording => _activeRecorder != null;
+
+    public void AbortActiveRecordingForExit()
+    {
+        // Best-effort cleanup for OS shutdown/session end paths that bypass RequestShutdown.
+        _activeRecorder?.Dispose();
+    }
 
     public CaptureOverlayWindow(Action? onOpenPreferences = null)
     {
@@ -567,6 +578,7 @@ public partial class CaptureOverlayWindow : Window
         try
         {
             using var recorder = new RecordingService(options);
+            _activeRecorder = recorder;
             var selGlobalDips = new WpfRect(Left + _selection.X, Top + _selection.Y, _selection.Width, _selection.Height);
             var virtDips = new WpfRect(Left, Top, Width, Height);
             var hud = new RecordingHudWindow(format, selGlobalDips, virtDips);
@@ -616,6 +628,7 @@ public partial class CaptureOverlayWindow : Window
         }
         finally
         {
+            _activeRecorder = null;
             if (!IsVisible) Close();
         }
     }

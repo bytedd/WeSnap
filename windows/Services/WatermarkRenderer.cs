@@ -148,7 +148,7 @@ public static class WatermarkRenderer
         var shrinkRatio = (natural.Width > 1f && natural.Height > 1f)
             ? Math.Min(1.0f, Math.Min(rect.Width / natural.Width, rect.Height / natural.Height))
             : 1.0f;
-        var scale = Math.Max(0.15f, baseScale * shrinkRatio);
+        var scale = baseScale * shrinkRatio;
         var alpha = (int)Math.Round(Math.Clamp(config.Opacity, 0.05f, 1.0f) * 255);
 
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -159,10 +159,14 @@ public static class WatermarkRenderer
             case WatermarkKind.Text:
             {
                 var content = string.IsNullOrEmpty(config.Text) ? "WeSnap" : config.Text;
-                var ptSize = Math.Clamp(config.FontSize * scale, 10f, 180f);
+                var ptSize = Math.Clamp(config.FontSize * scale, 0.5f, 180f);
                 var effectiveStroke = config.StrokeEnabled ? config.ClampedStrokeWidth * scale : 0f;
-                var pad = effectiveStroke > 0f ? MathF.Ceiling(effectiveStroke) : 0f;
-                var drawPt = new PointF(rect.Left + 4f + pad, rect.Top + 2f + pad);
+                // Padding and stroke scale with the fitted rectangle; fixed padding would
+                // push tiny watermarks outside their own rect and off the canvas.
+                var pad = effectiveStroke > 0f ? effectiveStroke : 0f;
+                var drawPt = new PointF(
+                    rect.Left + 4f * shrinkRatio + pad,
+                    rect.Top + 2f * shrinkRatio + pad);
                 var baseColor = config.GetTextColor();
                 using var fillBrush = new SolidBrush(Color.FromArgb(alpha, baseColor));
 
@@ -192,7 +196,7 @@ public static class WatermarkRenderer
             case WatermarkKind.Emoji:
             {
                 var content = string.IsNullOrEmpty(config.Emoji) ? "✨" : config.Emoji;
-                var ptSize = Math.Clamp(config.EmojiSize * scale, 12f, 260f);
+                var ptSize = Math.Clamp(config.EmojiSize * scale, 0.5f, 260f);
                 using var font = new Font("Segoe UI Emoji", ptSize, FontStyle.Regular, GraphicsUnit.Pixel);
                 using var brush = new SolidBrush(Color.FromArgb(alpha, Color.White));
                 using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };

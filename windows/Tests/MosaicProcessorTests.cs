@@ -75,4 +75,72 @@ public sealed class MosaicProcessorTests
         Assert.InRange((int)a[ringOff + 2], 120 - 22, 120 + 22);
         Assert.Equal(255, a[ringOff + 3]);
     }
+
+    [Fact]
+    public void ApplyMaskRegions_OverlappingMosaic_DoesNotSampleOriginalPixelsBehindSolidMask()
+    {
+        using var bmp = new Bitmap(64, 64, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.White);
+            // Highly identifying original pixels that sit underneath the final solid mask.
+            using var hidden = new SolidBrush(Color.FromArgb(255, 255, 0, 0));
+            g.FillRectangle(hidden, 8, 0, 16, 32);
+        }
+
+        var green = Color.FromArgb(255, 0, 200, 0);
+        var regions = new[]
+        {
+            new MosaicProcessor.MaskRegion(new Rectangle(0, 0, 32, 32), IsSolid: false, Color.Black, BlockSize: 16),
+            new MosaicProcessor.MaskRegion(new Rectangle(8, 0, 16, 32), IsSolid: true, green, BlockSize: 16)
+        };
+        MosaicProcessor.ApplyMaskRegions(bmp, regions);
+
+        // This pixel is outside the solid mask but shares a mosaic block with it.
+        // Safe average is white + green (R~127, G~227), never white + hidden red (R~255, G~127).
+        var exposed = bmp.GetPixel(4, 4);
+        Assert.InRange((int)exposed.R, 0, 160);
+        Assert.InRange((int)exposed.G, 185, 255);
+
+        // The solid region itself must remain the exact final top layer.
+        var solid = bmp.GetPixel(12, 4);
+        Assert.Equal(green.R, solid.R);
+        Assert.Equal(green.G, solid.G);
+        Assert.Equal(green.B, solid.B);
+    }
+
+    [Fact]
+    public void ApplyInPlaceBgra_OverlappingMosaic_DoesNotSampleOriginalPixelsBehindSolidMask()
+    {
+        int w = 64, h = 64;
+        var frame = TestFixtures.MakeSolidBgra(w, h, 255, 255, 255);
+        for (int y = 0; y < 32; y++)
+        {
+            for (int x = 8; x < 24; x++)
+            {
+                int off = (y * w + x) * 4;
+                frame[off] = 0;
+                frame[off + 1] = 0;
+                frame[off + 2] = 255;
+                frame[off + 3] = 255;
+            }
+        }
+
+        var green = Color.FromArgb(255, 0, 200, 0);
+        MosaicProcessor.ApplyMaskRegionsInPlaceBgra(frame, w, h, new[]
+        {
+            new MosaicProcessor.MaskRegion(new Rectangle(0, 0, 32, 32), IsSolid: false, Color.Black, BlockSize: 16),
+            new MosaicProcessor.MaskRegion(new Rectangle(8, 0, 16, 32), IsSolid: true, green, BlockSize: 16)
+        });
+
+        int exposedOff = (4 * w + 4) * 4;
+        Assert.InRange((int)frame[exposedOff + 2], 0, 160);   // R
+        Assert.InRange((int)frame[exposedOff + 1], 185, 255);  // G
+
+        int solidOff = (4 * w + 12) * 4;
+        Assert.Equal(0, frame[solidOff]);
+        Assert.Equal(200, frame[solidOff + 1]);
+        Assert.Equal(0, frame[solidOff + 2]);
+        Assert.Equal(255, frame[solidOff + 3]);
+    }
 }

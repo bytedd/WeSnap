@@ -199,6 +199,12 @@ private final class ToolbarIconButton: NSButton {
 final class ToolbarView: NSView {
     weak var delegate: ToolbarViewDelegate?
 
+    /// The toolbar is chrome, not part of the selection. Right-clicks inside it
+    /// must not bubble to the overlay's clear-selection gesture.
+    override func rightMouseDown(with event: NSEvent) {
+        tooltipController.cancelAndHide()
+    }
+
     private(set) var activeTool: AnnotationTool = .none
     private(set) var style: AnnotationStyle = .default
     private(set) var isAnnotationDragEnabled: Bool = true

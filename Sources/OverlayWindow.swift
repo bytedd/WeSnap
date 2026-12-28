@@ -90,36 +90,30 @@ enum CaptureOverlayGeometry {
         )
         var minX = orig.minX, maxX = orig.maxX, minY = orig.minY, maxY = orig.maxY
         switch handle {
-        case .topLeft: minX = clampedPt.x; maxY = clampedPt.y
-        case .top: maxY = clampedPt.y
-        case .topRight: maxX = clampedPt.x; maxY = clampedPt.y
-        case .right: maxX = clampedPt.x
-        case .bottomRight: maxX = clampedPt.x; minY = clampedPt.y
-        case .bottom: minY = clampedPt.y
-        case .bottomLeft: minX = clampedPt.x; minY = clampedPt.y
-        case .left: minX = clampedPt.x
+        case .topLeft:
+            minX = min(clampedPt.x, maxX - minSide)
+            maxY = max(clampedPt.y, minY + minSide)
+        case .top:
+            maxY = max(clampedPt.y, minY + minSide)
+        case .topRight:
+            maxX = max(clampedPt.x, minX + minSide)
+            maxY = max(clampedPt.y, minY + minSide)
+        case .right:
+            maxX = max(clampedPt.x, minX + minSide)
+        case .bottomRight:
+            maxX = max(clampedPt.x, minX + minSide)
+            minY = min(clampedPt.y, maxY - minSide)
+        case .bottom:
+            minY = min(clampedPt.y, maxY - minSide)
+        case .bottomLeft:
+            minX = min(clampedPt.x, maxX - minSide)
+            minY = min(clampedPt.y, maxY - minSide)
+        case .left:
+            minX = min(clampedPt.x, maxX - minSide)
         }
-        var x0 = min(minX, maxX)
-        var x1 = max(minX, maxX)
-        if x1 - x0 < minSide {
-            switch handle {
-            case .left, .topLeft, .bottomLeft:
-                x0 = x1 - minSide
-            default:
-                x1 = x0 + minSide
-            }
-        }
-        var y0 = min(minY, maxY)
-        var y1 = max(minY, maxY)
-        if y1 - y0 < minSide {
-            switch handle {
-            case .bottom, .bottomLeft, .bottomRight:
-                y0 = y1 - minSide
-            default:
-                y1 = y0 + minSide
-            }
-        }
-        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).intersection(bounds)
+        // Clamp only the axes the dragged handle actually changes. This keeps the
+        // opposite edge anchored and never changes the untouched dimension.
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).intersection(bounds)
     }
 
     static func buildRecordingMaskRegions(
@@ -132,37 +126,150 @@ enum CaptureOverlayGeometry {
         var maskRegions: [RecordingMaskRegion] = []
         for item in annotations {
             switch item {
-            case .mosaic(_, let bw, let bs):
-                let expanded = item.boundingRect().insetBy(dx: -bw * 0.5, dy: -bw * 0.5)
-                let clipped = expanded.intersection(rect)
-                guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { continue }
-                let norm = CGRect(
-                    x: (clipped.minX - rect.minX) / rect.width,
-                    y: (clipped.minY - rect.minY) / rect.height,
-                    width: clipped.width / rect.width,
-                    height: clipped.height / rect.height
-                )
-                maskRegions.append(RecordingMaskRegion(rectNormalized: norm, isSolid: solidMosaicMode, blockSize: bs))
-            case .solidMask(_, let bw, let color):
-                let expanded = item.boundingRect().insetBy(dx: -bw * 0.5, dy: -bw * 0.5)
-                let clipped = expanded.intersection(rect)
-                guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { continue }
-                let norm = CGRect(
-                    x: (clipped.minX - rect.minX) / rect.width,
-                    y: (clipped.minY - rect.minY) / rect.height,
-                    width: clipped.width / rect.width,
-                    height: clipped.height / rect.height
-                )
+            case .mosaic(let points, let bw, let bs):
+                for clipped in brushStrokeBoundingRects(points: points, brushWidth: bw, clipping: rect) {
+                    maskRegions.append(RecordingMaskRegion(
+                        rectNormalized: normalize(clipped, in: rect),
+                        isSolid: solidMosaicMode,
+                        blockSize: bs
+                    ))
+                }
+            case .solidMask(let points, let bw, let color):
                 let srgb = color.usingColorSpace(.sRGB) ?? color.usingColorSpace(.deviceRGB)
                 let b = UInt8(max(0, min(255, Int(((srgb?.blueComponent ?? 0.12) * 255).rounded()))))
                 let g = UInt8(max(0, min(255, Int(((srgb?.greenComponent ?? 0.11) * 255).rounded()))))
                 let r = UInt8(max(0, min(255, Int(((srgb?.redComponent ?? 0.11) * 255).rounded()))))
-                maskRegions.append(RecordingMaskRegion(rectNormalized: norm, isSolid: true, solidBGRA: (b, g, r, 255)))
+                for clipped in brushStrokeBoundingRects(points: points, brushWidth: bw, clipping: rect) {
+                    maskRegions.append(RecordingMaskRegion(
+                        rectNormalized: normalize(clipped, in: rect),
+                        isSolid: true,
+                        solidBGRA: (b, g, r, 255)
+                    ))
+                }
             default:
                 break
             }
         }
         return maskRegions
+    }
+
+    private static func normalize(_ rect: CGRect, in selection: CGRect) -> CGRect {
+        CGRect(
+            x: (rect.minX - selection.minX) / selection.width,
+            y: (rect.minY - selection.minY) / selection.height,
+            width: rect.width / selection.width,
+            height: rect.height / selection.height
+        )
+    }
+
+    /// Approximates a round brush stroke as a small union of axis-aligned rectangles.
+    /// Recording masks only support rectangles; using the whole polyline's bounding
+    /// box for a diagonal stroke would cover a large unrelated area. Splitting by
+    /// short segment chunks keeps every original stroke pixel covered while limiting
+    /// over-masking to a narrow neighbourhood around the stroke.
+    private static func brushStrokeBoundingRects(
+        points: [CGPoint], brushWidth: CGFloat, clipping selection: CGRect
+    ) -> [CGRect] {
+        guard !points.isEmpty, brushWidth > 0 else { return [] }
+        let radius = brushWidth * 0.5
+
+        func clipped(_ rect: CGRect) -> CGRect {
+            rect.intersection(selection)
+        }
+
+        if points.count == 1 {
+            let p = points[0]
+            let rect = clipped(CGRect(x: p.x - radius, y: p.y - radius, width: brushWidth, height: brushWidth))
+            return (!rect.isNull && rect.width >= 1 && rect.height >= 1) ? [rect] : []
+        }
+
+        var result: [CGRect] = []
+        let maxChunk = max(8, brushWidth * 2)
+        for index in 1..<points.count {
+            let start = points[index - 1]
+            let end = points[index]
+            let dx = end.x - start.x
+            let dy = end.y - start.y
+            let length = hypot(dx, dy)
+            if length < 0.001 {
+                let rect = clipped(CGRect(x: start.x - radius, y: start.y - radius, width: brushWidth, height: brushWidth))
+                if !rect.isNull, rect.width >= 1, rect.height >= 1 { result.append(rect) }
+                continue
+            }
+            let steps = max(1, Int(ceil(length / maxChunk)))
+            for step in 0..<steps {
+                let t0 = CGFloat(step) / CGFloat(steps)
+                let t1 = CGFloat(step + 1) / CGFloat(steps)
+                let ax = start.x + dx * t0
+                let ay = start.y + dy * t0
+                let bx = start.x + dx * t1
+                let by = start.y + dy * t1
+                let rect = clipped(CGRect(
+                    x: min(ax, bx) - radius,
+                    y: min(ay, by) - radius,
+                    width: abs(bx - ax) + brushWidth,
+                    height: abs(by - ay) + brushWidth
+                ))
+                if !rect.isNull, rect.width >= 1, rect.height >= 1 {
+                    result.append(rect)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Keeps the inline text editor inside the selected crop and reserves horizontal
+    /// room for the editor's internal text inset so committed text cannot spill out.
+    static func textEditorFrame(
+        at point: CGPoint,
+        selectionRect: CGRect?,
+        bounds: CGRect,
+        fontSize: CGFloat
+    ) -> CGRect {
+        let selection = (selectionRect?.standardized ?? bounds)
+        let inset: CGFloat = 4
+        let availableWidth = max(1, selection.width - inset * 2)
+        let minWidth = min(140, availableWidth)
+        let x = max(selection.minX + inset, min(point.x, selection.maxX - inset - minWidth))
+        let width = min(220, max(minWidth, selection.maxX - inset - x))
+        let height = max(1, min(fontSize + 14, selection.height))
+        let preferredY = min(point.y - fontSize - 8, selection.maxY - height)
+        let y = max(selection.minY, preferredY)
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    /// Converts NSTextView's visual soft wraps into explicit newlines before the
+    /// text is stored as an annotation. Annotation rendering is a single attributed
+    /// string draw and has no wrap width, so soft wraps would otherwise disappear
+    /// on commit and the long line would be clipped by the selection.
+    @MainActor
+    static func wrappedTextForStorage(from textView: NSTextView) -> String {
+        let source = textView.string
+        guard !source.isEmpty, let layoutManager = textView.layoutManager,
+              let container = textView.textContainer else { return source }
+        layoutManager.ensureLayout(for: container)
+        let glyphCount = layoutManager.numberOfGlyphs
+        guard glyphCount > 0 else { return source }
+        let nsText = source as NSString
+        var lines: [String] = []
+        var glyphIndex = 0
+        while glyphIndex < glyphCount {
+            var effectiveGlyphRange = NSRange(location: 0, length: 0)
+            _ = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &effectiveGlyphRange)
+            guard effectiveGlyphRange.length > 0 else { break }
+            let charRange = layoutManager.characterRange(forGlyphRange: effectiveGlyphRange, actualGlyphRange: nil)
+            var line = charRange.location < nsText.length && NSMaxRange(charRange) <= nsText.length
+                ? nsText.substring(with: charRange)
+                : ""
+            if line.hasSuffix("\r\n") {
+                line.removeLast(2)
+            } else if line.hasSuffix("\n") || line.hasSuffix("\r") {
+                line.removeLast()
+            }
+            lines.append(line)
+            glyphIndex = NSMaxRange(effectiveGlyphRange)
+        }
+        return lines.joined(separator: "\n")
     }
 
     static func toolbarPlacement(selectionRect: CGRect, toolbarSize: NSSize, bounds: CGRect) -> (frame: NSRect, styleBarBelow: Bool) {
@@ -187,7 +294,11 @@ enum CaptureOverlayGeometry {
         return (NSRect(x: tx, y: ty, width: toolbarSize.width, height: toolbarSize.height), styleBelow)
     }
 
-    static func ocrSidePanelFrame(beside rect: CGRect, bounds: CGRect) -> NSRect {
+    static func ocrSidePanelFrame(
+        beside rect: CGRect,
+        bounds: CGRect,
+        avoiding obstructions: [CGRect] = []
+    ) -> NSRect {
         let panelW: CGFloat = min(380, max(300, bounds.width * 0.28))
         let panelH: CGFloat = min(bounds.height - 80, max(280, rect.height))
         let gap: CGFloat = 10
@@ -201,8 +312,23 @@ enum CaptureOverlayGeometry {
             px = max(12, bounds.width - panelW - 16)
         }
 
-        var py = rect.maxY - panelH
-        py = max(16, min(py, bounds.height - panelH - 16))
+        let preferredY = max(16, min(rect.maxY - panelH, bounds.height - panelH - 16))
+        var candidates: [CGFloat] = [preferredY]
+        for obstruction in obstructions {
+            candidates.append(obstruction.minY - gap - panelH)
+            candidates.append(obstruction.maxY + gap)
+        }
+        candidates.append(16)
+        candidates.append(bounds.height - panelH - 16)
+        var py = preferredY
+        for candidate in candidates {
+            let y = max(16, min(candidate, bounds.height - panelH - 16))
+            let frame = NSRect(x: px, y: y, width: panelW, height: panelH)
+            if !obstructions.contains(where: { frame.intersects($0) }) {
+                py = y
+                break
+            }
+        }
         return NSRect(x: px, y: py, width: panelW, height: panelH)
     }
 }
@@ -302,6 +428,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private var liveTextLines: [OCRRecognizedLine] = []
     private var liveTextCompleted = false
+    private var liveTextPending = false
     private var liveTextRequestID = UUID()
     private var liveTextDebounceWorkItem: DispatchWorkItem?
     private var liveTextOCRToken: OCRRequestToken?
@@ -810,7 +937,10 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         case .none: showMagnifier = (selectionRect == nil)
         default: showMagnifier = false
         }
-        if showMagnifier {
+        // The loupe samples the immutable original capture. Once a privacy mask
+        // exists, allowing it to run while resizing would reveal pixels the user
+        // explicitly covered (including the HEX value underneath the mask).
+        if showMagnifier && privacyMasks.isEmpty {
             drawMagnifier(in: ctx, at: currentMousePoint)
         }
     }
@@ -863,7 +993,26 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     func hitTestAnnotation(at pt: CGPoint) -> Int? {
         guard isAnnotationDragEnabled, activeTextView == nil else { return nil }
         let hasValidCache = (annotationBoundsCache.count == annotations.count)
-        for idx in annotations.indices.reversed() {
+        // Match AnnotationRenderer.drawAnnotations: ordinary marks are on top,
+        // then solid masks, then pixel mosaics. Within each layer the most
+        // recently created item wins. Using creation order alone would allow a
+        // visually buried mask to steal drags from the annotation above it.
+        let orderedIndices =
+            annotations.indices.reversed().filter { idx in
+                switch annotations[idx] {
+                case .mosaic, .solidMask: return false
+                default: return true
+                }
+            } +
+            annotations.indices.reversed().filter { idx in
+                if case .solidMask = annotations[idx] { return true }
+                return false
+            } +
+            annotations.indices.reversed().filter { idx in
+                if case .mosaic = annotations[idx] { return true }
+                return false
+            }
+        for idx in orderedIndices {
             if hasValidCache && !annotationBoundsCache[idx].insetBy(dx: -24, dy: -24).contains(pt) {
                 continue
             }
@@ -901,6 +1050,10 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         movingAnnotationIndex = nil
         rebuildCommittedAnnotationsLayer()
         invalidateInteractiveOverlay()
+    }
+
+    func setLiveTextPendingForTesting(_ pending: Bool) {
+        liveTextPending = pending
     }
 
     func commitAnnotationForTesting(_ item: AnnotationItem) {
@@ -1190,8 +1343,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 return
             }
 
-            // Double-click inside non-text area of selection -> Done & copy (WeChat behavior)
-            if event.clickCount == 2 && rect.contains(pt) {
+            // Double-click inside non-text area of selection -> Done & copy (WeChat behavior).
+            // Only an actually-running OCR request blocks this; completed OCR (with or
+            // without text), failed OCR, tiny selections and privacy-masked regions all
+            // allow the blank-area shortcut to keep working.
+            if event.clickCount == 2 && rect.contains(pt) && !liveTextPending {
                 toolbarDidTapDone()
                 return
             }
@@ -1331,7 +1487,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             invalidateInteractiveOverlay()
 
         case .drawingAnnotation:
-            if let draft = draftAnnotation {
+            if let draft = draftAnnotation, draft.isMeaningful {
                 annotations.append(draft)
                 annotationBoundsCache.append(draft.boundingRect())
                 undoStack.append(.add(draft))
@@ -1340,6 +1496,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
                 rebuildCommittedAnnotationsLayer()
                 if !privacyMasks.isEmpty { refreshOCRForPrivacyChange() }
+            } else {
+                draftAnnotation = nil
             }
             dragMode = .none
             invalidateInteractiveOverlay()
@@ -1454,12 +1612,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func beginTextEditor(at pt: CGPoint) {
         commitActiveTextEditor()
-        let minW: CGFloat = 140
-        let initH = style.fontSize + 14
-        let clampedX = max(8, min(pt.x, max(8, bounds.width - minW - 12)))
-        let initW = min(220, max(minW, bounds.width - clampedX - 12))
-        let clampedY = max(8, min(pt.y - style.fontSize - 8, max(8, bounds.height - initH - 8)))
-        let tv = NSTextView(frame: NSRect(x: clampedX, y: clampedY, width: initW, height: initH))
+        let frame = CaptureOverlayGeometry.textEditorFrame(
+            at: pt,
+            selectionRect: selectionRect,
+            bounds: bounds,
+            fontSize: style.fontSize
+        )
+        let tv = NSTextView(frame: frame)
         tv.font = NSFont.systemFont(ofSize: style.fontSize, weight: .semibold)
         tv.textColor = style.color
         tv.insertionPointColor = style.color
@@ -1491,12 +1650,20 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         guard let tv = activeTextView, let layoutManager = tv.layoutManager, let container = tv.textContainer else { return }
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
-        let availW = max(120, bounds.width - tv.frame.minX - 12)
-        let newW = min(max(min(220, availW), used.width + 24), availW)
-        let newH = max(style.fontSize + 14, used.height + 10)
+        let selection = selectionRect?.standardized ?? bounds
+        let inset: CGFloat = 4
+        let availW = max(1, selection.maxX - inset - tv.frame.minX)
+        let minW = min(140, availW)
+        let newW = min(availW, max(minW, min(220, used.width + 24)))
+        let newH = max(1, min(selection.height, max(style.fontSize + 14, used.height + 10)))
         if abs(tv.frame.width - newW) > 1 || abs(tv.frame.height - newH) > 1 {
             let topY = tv.frame.maxY
-            tv.frame = NSRect(x: tv.frame.minX, y: max(8, topY - newH), width: newW, height: newH)
+            tv.frame = NSRect(
+                x: tv.frame.minX,
+                y: max(selection.minY, topY - newH),
+                width: newW,
+                height: newH
+            )
         }
     }
 
@@ -1519,6 +1686,14 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        // Right-clicking toolbar/side-panel chrome must not bubble into the
+        // overlay's "clear selection" gesture and destroy the user's marks.
+        if (!toolbar.isHidden && toolbar.frame.contains(pt))
+            || (ocrSidePanel?.frame.contains(pt) == true)
+            || (copyTextPillButton?.frame.contains(pt) == true) {
+            return
+        }
         if case .movingAnnotation(let index, _, let originalItem) = dragMode {
             if annotations.indices.contains(index) {
                 annotations[index] = originalItem
@@ -1552,6 +1727,10 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             dragMode = .none
             draftAnnotation = nil
             selectionRect = nil
+            // Refresh the hovered window for the pointer's current location so
+            // the next click locks what is actually under the cursor instead of
+            // an unrelated window highlighted before the selection existed.
+            hoveredWindowRect = captured.windowRects.first(where: { $0.contains(pt) })
             resetLiveTextLayout()
             annotations.removeAll()
             annotationBoundsCache.removeAll()
@@ -1616,6 +1795,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         liveTextOCRToken = nil
         liveTextRequestID = UUID()
         liveTextCompleted = false
+        liveTextPending = false
         liveTextLines.removeAll()
         clearLiveTextSelection()
     }
@@ -1634,6 +1814,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         )
         liveTextLines = OCRTextSelectionHelper.filterLines(fullScreenOCRLines, toNormalizedCrop: normCrop)
         liveTextCompleted = true
+        liveTextPending = false
         if rect.contains(currentMousePoint) {
             updateCursorForSelection(at: currentMousePoint, in: rect)
         }
@@ -1651,16 +1832,31 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
         // 150 ms debounce + cooperative cancellation if full-screen OCR is still running
         let reqID = liveTextRequestID
+        liveTextPending = true
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self = self, self.liveTextRequestID == reqID, self.privacyMasks.isEmpty else { return }
-            guard let currentRect = self.selectionRect?.standardized, currentRect.width >= 20, currentRect.height >= 16 else { return }
+            guard let self = self, self.liveTextRequestID == reqID else { return }
+            guard self.privacyMasks.isEmpty else {
+                self.liveTextPending = false
+                return
+            }
+            guard let currentRect = self.selectionRect?.standardized,
+                  currentRect.width >= 20, currentRect.height >= 16 else {
+                self.liveTextPending = false
+                return
+            }
             if self.fullScreenOCRCompleted {
                 self.applyFullScreenOCRCache(for: currentRect)
                 return
             }
-            guard let cleanImage = self.renderedFinalImage(includeAnnotations: false) else { return }
+            // Background OCR must not commit/interrupt an in-progress text
+            // annotation as a side effect of taking its own clean snapshot.
+            guard let cleanImage = self.renderedFinalImage(includeAnnotations: false, commitActiveText: false) else {
+                self.liveTextPending = false
+                return
+            }
             self.liveTextOCRToken = OCREngine.shared.recognizeTextLayout(in: cleanImage) { [weak self] result in
                 guard let self = self, self.liveTextRequestID == reqID else { return }
+                self.liveTextPending = false
                 if case .success(let lines) = result {
                     self.liveTextLines = lines
                     self.liveTextCompleted = true
@@ -1726,7 +1922,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func commitActiveTextEditor() {
         guard let tv = activeTextView else { return }
-        let text = tv.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = CaptureOverlayGeometry.wrappedTextForStorage(from: tv)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let origin = CGPoint(x: tv.frame.minX + 4, y: tv.frame.minY + 4)
         tv.removeFromSuperview()
         activeTextView = nil
@@ -1795,8 +1992,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         syncWatermarkLayer(allowRasterize: true)
     }
 
-    private func renderedFinalImage(includeAnnotations: Bool = true) -> CGImage? {
-        commitActiveTextEditor()
+    private func renderedFinalImage(includeAnnotations: Bool = true, commitActiveText: Bool = true) -> CGImage? {
+        if commitActiveText { commitActiveTextEditor() }
         guard let rect = selectionRect?.standardized else { return nil }
         refreshWatermarkAvailability(forceRevalidate: true)
         let wmActive = includeAnnotations && isWatermarkAvailable &&
@@ -1886,9 +2083,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
         commitActiveTextEditor()
         guard let rect = selectionRect?.standardized, rect.width >= 16, rect.height >= 16 else {
+            presentRecordingStartError(.invalidSelection)
             return
         }
-        guard !ScreenRecordingController.isRecording else {
+        if let issue = ScreenRecordingController.preflight() {
+            presentRecordingStartError(issue)
             return
         }
 
@@ -1909,11 +2108,31 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         let displayID = captured.displayID
         let screenFrame = captured.screenFrame
         let scaleFactor = captured.scaleFactor
-        onFinish?()
-        ScreenRecordingController.start(
+        // Keep the capture overlay (selection + annotations) alive until the
+        // recorder has actually accepted the session. A low-disk/conflict/startup
+        // failure must never leave the user with neither a capture nor a video.
+        if let issue = ScreenRecordingController.start(
             displayID: displayID, screenFrame: screenFrame, selectionRectLocal: rect,
             scaleFactor: scaleFactor, options: options
-        )
+        ) {
+            presentRecordingStartError(issue)
+            return
+        }
+        onFinish?()
+    }
+
+    @MainActor
+    private func presentRecordingStartError(_ error: RecordingStartError) {
+        let alert = NSAlert()
+        alert.messageText = "无法开始录制"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        // The capture overlay lives at screen-saver level; keep the alert above
+        // it so the failure message is visible and the selection remains intact.
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     func toolbarDidTapUndo() {
@@ -1977,7 +2196,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private func showOCRSidePanel(beside rect: CGRect, precomputedLines: [OCRRecognizedLine]?, fallbackImage: CGImage?) {
         dismissOCRSidePanel()
 
-        let frame = CaptureOverlayGeometry.ocrSidePanelFrame(beside: rect, bounds: bounds)
+        let frame = CaptureOverlayGeometry.ocrSidePanelFrame(
+            beside: rect,
+            bounds: bounds,
+            avoiding: toolbar.isHidden ? [] : [toolbar.frame]
+        )
         let panel = OCRSidePanelView(frame: frame)
         panel.onClose = { [weak self] in
             self?.dismissOCRSidePanel()
@@ -2030,8 +2253,20 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     func toolbarDidTapDone() {
         guard let finalImg = renderedFinalImage(includeAnnotations: true) else { return }
-        if ImageExportHelper.copyToClipboard(finalImg, scaleFactor: captured.scaleFactor) {
-            onFinish?()
+        ImageExportHelper.copyToClipboardWhenReady(finalImg, scaleFactor: captured.scaleFactor) { [weak self] success in
+            guard let self else { return }
+            if success {
+                self.onFinish?()
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "复制到剪贴板失败"
+                alert.informativeText = "无法生成截图图像，原剪贴板内容已保留。请重试。"
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "好")
+                alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
         }
     }
 

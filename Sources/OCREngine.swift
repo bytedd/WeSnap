@@ -270,7 +270,7 @@ enum OCRTextSelectionHelper {
             endPos = p1
         }
 
-        var selectedLines: [String] = []
+        var selectedLines: [(text: String, box: CGRect)] = []
         var highlightRects: [CGRect] = []
 
         for li in startPos.line...endPos.line {
@@ -294,7 +294,7 @@ enum OCRTextSelectionHelper {
                 }
             }
             if !lineStr.isEmpty {
-                selectedLines.append(lineStr)
+                selectedLines.append((lineStr, lineBox))
             }
             if minX <= maxX {
                 let clampedMaxX = max(lineBox.minX, min(lineBox.maxX, maxX))
@@ -304,7 +304,18 @@ enum OCRTextSelectionHelper {
             }
         }
 
-        return (selectedLines.joined(separator: "\n"), highlightRects)
+        var joined = ""
+        var previousBox: CGRect?
+        for selected in selectedLines {
+            if let previous = previousBox {
+                let avgHeight = max(0.008, (previous.height + selected.box.height) * 0.5)
+                let sameVisualLine = abs(previous.midY - selected.box.midY) <= avgHeight * 0.55
+                joined += sameVisualLine ? " " : "\n"
+            }
+            joined += selected.text
+            previousBox = selected.box
+        }
+        return (joined, highlightRects)
     }
 
     /// Remaps a rect from full-image normalized coords (0...1) into a sub-crop's normalized coords (0...1).
@@ -390,6 +401,12 @@ final class OCREngine: @unchecked Sendable {
     private let interactiveQueue = DispatchQueue(label: "com.wesnap.ocr.interactive", qos: .userInitiated)
     private let backgroundQueue = DispatchQueue(label: "com.wesnap.ocr.background", qos: .utility)
     private init() {}
+
+    /// Counts visible grapheme clusters for the OCR status line, excluding layout-only whitespace
+    /// inserted for indentation, column alignment and paragraph breaks.
+    static func nonWhitespaceCharacterCount(in text: String) -> Int {
+        text.filter { !$0.isWhitespace }.count
+    }
 
     /// Formats recognized text boxes while preserving the visual layout of the source screenshot:
     /// - Groups fragments on the same horizontal line and preserves column spacing

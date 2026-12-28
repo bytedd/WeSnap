@@ -10,6 +10,14 @@ final class MenuBarPanelModel: ObservableObject {
     @Published private(set) var enabledFormatCount = 0
     private var watermarkPolicy = WatermarkTogglePolicy()
 
+    init() {
+        if let saved = AppSettings.shared.rememberedWatermarkFormatMask {
+            watermarkPolicy = WatermarkTogglePolicy(
+                savedFormatMask: (saved.screenshot, saved.gif, saved.video)
+            )
+        }
+    }
+
     var onCapture: (() -> Void)?
     var onOpenPreferences: (() -> Void)?
     var onOpenPermissions: (() -> Void)?
@@ -24,6 +32,13 @@ final class MenuBarPanelModel: ObservableObject {
 
     func setWatermarkEnabled(_ enabled: Bool) {
         var config = AppSettings.shared.watermarkConfig
+        if !enabled, config.isAnyEnabled {
+            AppSettings.shared.rememberedWatermarkFormatMask = WatermarkFormatMask(
+                screenshot: config.enabledForScreenshot,
+                gif: config.enabledForGIF,
+                video: config.enabledForVideo
+            )
+        }
         watermarkPolicy.applyToggle(enabled: enabled, to: &config)
         AppSettings.shared.watermarkConfig = config
         refresh()

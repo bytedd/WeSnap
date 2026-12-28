@@ -21,6 +21,13 @@ enum OverlayStateMachineTests {
             let outClamped = CaptureOverlayGeometry.resizedRect(from: orig, handle: .bottomLeft, to: CGPoint(x: -50, y: -30), bounds: bounds)
             expect(outClamped.minX >= 0 && outClamped.minY >= 0 && outClamped.maxX <= bounds.maxX && outClamped.maxY <= bounds.maxY)
 
+            // 3a. A single-axis handle must not change the untouched dimension; crossing the
+            // opposite edge clamps at the minimum width while keeping the fixed edge anchored.
+            let rightOnly = CaptureOverlayGeometry.resizedRect(from: orig, handle: .right, to: CGPoint(x: 650, y: 350), bounds: bounds)
+            expectEqual(rightOnly, CGRect(x: 200, y: 200, width: 450, height: 200))
+            let crossedRight = CaptureOverlayGeometry.resizedRect(from: orig, handle: .right, to: CGPoint(x: 195, y: 300), bounds: bounds)
+            expectEqual(crossedRight, CGRect(x: 200, y: 200, width: 12, height: 200))
+
             // 4. Extract RecordingMaskRegions from mosaic + colored solidMask annotations (clipping & BGRA order)
             let sel = CGRect(x: 100, y: 100, width: 200, height: 100)
             let items: [AnnotationItem] = [
@@ -40,6 +47,39 @@ enum OverlayStateMachineTests {
             let masksSolid = CaptureOverlayGeometry.buildRecordingMaskRegions(from: items, selectionRect: sel, solidMosaicMode: true)
             expect(masksSolid[0].isSolid, "Mosaic must upgrade to solid when solidMosaicMode == true")
 
+            // 4a. A diagonal brush stroke is split into small bounding rectangles instead of
+            // one selection-sized rectangle; all stroke points remain covered and in-bounds.
+            let diagonal: [AnnotationItem] = [
+                .solidMask(points: [CGPoint(x: 110, y: 120), CGPoint(x: 290, y: 180)],
+                           brushWidth: 20, color: NSColor(srgbRed: 0.2, green: 0.4, blue: 0.8, alpha: 1.0))
+            ]
+            let diagonalPieces = CaptureOverlayGeometry.buildRecordingMaskRegions(
+                from: diagonal, selectionRect: sel, solidMosaicMode: false
+            )
+            expect(diagonalPieces.count > 1, "Diagonal mask must be split into multiple regions")
+            var maxPieceWidth: CGFloat = 0
+            var maxPieceHeight: CGFloat = 0
+            var viewPieces: [CGRect] = []
+            for piece in diagonalPieces {
+                let n = piece.rectNormalized
+                expect(n.minX >= -0.001 && n.minY >= -0.001 && n.maxX <= 1.001 && n.maxY <= 1.001,
+                       "Split mask rectangles must stay inside the selection")
+                maxPieceWidth = max(maxPieceWidth, n.width)
+                maxPieceHeight = max(maxPieceHeight, n.height)
+                viewPieces.append(CGRect(
+                    x: sel.minX + n.minX * sel.width,
+                    y: sel.minY + n.minY * sel.height,
+                    width: n.width * sel.width,
+                    height: n.height * sel.height
+                ))
+            }
+            expect(maxPieceWidth < 0.5 && maxPieceHeight < 0.5,
+                   "Split diagonal pieces must be far smaller than the whole selection")
+            for sample in [CGPoint(x: 110, y: 120), CGPoint(x: 200, y: 150), CGPoint(x: 290, y: 180)] {
+                expect(viewPieces.contains(where: { $0.contains(sample) }),
+                       "Every point of the original brush stroke must remain masked")
+            }
+
             // 5. Toolbar placement: normal below, flip above near bottom edge, stay inside bounds
             let tbSize = NSSize(width: 650, height: 50)
             let pBelow = CaptureOverlayGeometry.toolbarPlacement(selectionRect: CGRect(x: 200, y: 300, width: 400, height: 200), toolbarSize: tbSize, bounds: bounds)
@@ -54,6 +94,68 @@ enum OverlayStateMachineTests {
 
             let ocrLeft = CaptureOverlayGeometry.ocrSidePanelFrame(beside: CGRect(x: 680, y: 200, width: 300, height: 300), bounds: bounds)
             expect(ocrLeft.maxX <= 680 && ocrLeft.minX >= 0, "OCR side panel must flip to left near screen right edge")
+            let toolbarFrame = NSRect(x: 10, y: 340, width: 875, height: 50)
+            let ocrAvoidingToolbar = CaptureOverlayGeometry.ocrSidePanelFrame(
+                beside: CGRect(x: 500, y: 400, width: 300, height: 100),
+                bounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                avoiding: [toolbarFrame]
+            )
+            expect(!ocrAvoidingToolbar.intersects(toolbarFrame),
+                   "OCR side panel must not cover toolbar controls when avoidable")
+        }
+
+        r.register(.integration, "CaptureOverlayText: editor stays inside selection, soft wraps become durable newlines & empty gestures are rejected") {
+            let selection = CGRect(x: 100, y: 100, width: 200, height: 100)
+            let nearBottomRight = CaptureOverlayGeometry.textEditorFrame(
+                at: CGPoint(x: 295, y: 102), selectionRect: selection,
+                bounds: CGRect(x: 0, y: 0, width: 1000, height: 700), fontSize: 22
+            )
+            expect(nearBottomRight.minX >= selection.minX && nearBottomRight.minY >= selection.minY,
+                   "Editor origin (and committed text origin) must stay inside the selection")
+            expect(nearBottomRight.maxX <= selection.maxX && nearBottomRight.maxY <= selection.maxY,
+                   "Editor frame must not extend outside the selection")
+
+            let narrow = CaptureOverlayGeometry.textEditorFrame(
+                at: CGPoint(x: 250, y: 150), selectionRect: CGRect(x: 100, y: 100, width: 20, height: 80),
+                bounds: CGRect(x: 0, y: 0, width: 1000, height: 700), fontSize: 22
+            )
+            expect(narrow.minX >= 100 && narrow.maxX <= 120,
+                   "Even a narrow selection must contain the editor horizontally")
+
+            let short = CaptureOverlayGeometry.textEditorFrame(
+                at: CGPoint(x: 150, y: 104), selectionRect: CGRect(x: 100, y: 100, width: 100, height: 8),
+                bounds: CGRect(x: 0, y: 0, width: 1000, height: 700), fontSize: 22
+            )
+            expect(short.minY >= 100 && short.maxY <= 108 && short.height > 0,
+                   "A selection shorter than the default editor height must clip the editor instead of overflowing")
+
+            let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 240))
+            tv.font = NSFont.systemFont(ofSize: 22, weight: .semibold)
+            tv.isHorizontallyResizable = false
+            tv.textContainer?.widthTracksTextView = true
+            tv.textContainer?.containerSize = NSSize(width: 120, height: CGFloat.greatestFiniteMagnitude)
+            tv.string = "这是一段超过编辑框宽度、必须自动折行保存的标注文字 long wrapping text"
+            if let lm = tv.layoutManager, let tc = tv.textContainer { lm.ensureLayout(for: tc) }
+            let wrapped = CaptureOverlayGeometry.wrappedTextForStorage(from: tv)
+            expect(wrapped.contains("\n"), "Visual soft wraps must become explicit newlines before commit")
+            expectEqual(wrapped.replacingOccurrences(of: "\n", with: ""),
+                        tv.string.replacingOccurrences(of: "\n", with: ""),
+                        "Converting wraps must not drop any typed characters")
+            let item = AnnotationItem.text(origin: .zero, text: wrapped, color: .red, fontSize: 22)
+            expect(item.boundingRect().height > 30,
+                   "Committed wrapped text must measure as multiple lines")
+
+            expect(!AnnotationItem.arrow(start: CGPoint(x: 10, y: 10), end: CGPoint(x: 10, y: 10),
+                                         color: .red, lineWidth: 2).isMeaningful,
+                   "Zero-length arrow must not be committed")
+            expect(!AnnotationItem.rectangle(rect: CGRect(x: 10, y: 10, width: 0, height: 20),
+                                             color: .red, lineWidth: 2).isMeaningful,
+                   "Zero-width rectangle must not be committed")
+            expect(!AnnotationItem.ellipse(rect: CGRect(x: 10, y: 10, width: 1, height: 1),
+                                           color: .red, lineWidth: 2).isMeaningful,
+                   "Sub-visible ellipse must not be committed")
+            expect(AnnotationItem.mosaic(points: [CGPoint(x: 10, y: 10)], brushWidth: 16, blockSize: 10).isMeaningful,
+                   "Single-click mosaic dot is a real privacy mark and must remain committable")
         }
 
         r.register(.integration, "CaptureOverlayView: Undo/Redo invariants, annotation drag gating, tool/watermark mutual exclusion, Esc & teardown") {
@@ -163,9 +265,50 @@ enum OverlayStateMachineTests {
             expect(!watermarkButton.isEnabled, "Disabling all watermark formats must reset the edit control")
             expect(!overlay.hasWatermarkContent, "Disabling the watermark must clear the previous raster")
 
+            // Hit-testing follows visual layering: a normal mark above a later
+            // privacy mask must win the click instead of dragging the buried mask.
+            let topRect = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 100, height: 100),
+                                                   color: .red, lineWidth: 3)
+            let buriedMask = AnnotationItem.solidMask(points: [CGPoint(x: 100, y: 150)],
+                                                      brushWidth: 40, color: .blue)
+            overlay.setAnnotationsForTesting([topRect, buriedMask])
+            expectEqual(overlay.hitTestAnnotation(at: CGPoint(x: 100, y: 150)), 0,
+                        "Visible ordinary annotation must be hit before a mask rendered underneath it")
+
             // 4. Esc vs Cmd+Esc & right-click progressive unwind
             var finishCount = 0
             overlay.onFinish = { finishCount += 1 }
+            // Double-clicking while OCR is not ready must not auto-finish/copy the capture.
+            overlay.toolbarDidSelectTool(.none)
+            overlay.setLiveTextPendingForTesting(true)
+            let earlyDoubleClick = try require(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: CGPoint(x: 300, y: 100), modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0,
+                clickCount: 2, pressure: 1.0
+            ), "Failed to create early double-click event")
+            overlay.mouseDown(with: earlyDoubleClick)
+            expectEqual(finishCount, 0, "Pending OCR must never turn a double-click into Done")
+            expect(overlay.currentSelectionRect != nil, "Pending OCR double-click must keep the selection")
+            overlay.toolbarDidSelectTool(.none)
+            // Right-click inside toolbar chrome must not clear selection/annotations.
+            let toolbar = try require(
+                overlay.subviews.compactMap({ $0 as? ToolbarView }).first,
+                "Overlay must host ToolbarView"
+            )
+            let gapClick = try require(NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: CGPoint(x: toolbar.frame.minX + 2, y: toolbar.frame.minY + 2),
+                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1.0
+            ), "Failed to create toolbar right-click event")
+            let annotationCount = overlay.currentAnnotations.count
+            overlay.rightMouseDown(with: gapClick)
+            expect(overlay.currentSelectionRect != nil,
+                   "Right-click on toolbar chrome must not clear the selection")
+            expectEqual(overlay.currentAnnotations.count, annotationCount,
+                        "Right-click on toolbar chrome must not delete annotations")
+            expectEqual(finishCount, 0,
+                        "Right-click on toolbar chrome must not dismiss the overlay")
             if let cmdEsc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53) {
                 overlay.keyDown(with: cmdEsc)
                 expectEqual(finishCount, 0, "Modified Cmd+Esc must not exit overlay")

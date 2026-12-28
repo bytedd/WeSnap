@@ -140,6 +140,9 @@ enum ToolbarAndOCRUITests {
             lm.ensureLayout(for: tc)
             let used = lm.usedRect(for: tc)
             expect(used.width <= panel.bounds.width, "Wrapped OCR text width (\(used.width)) must not exceed panel width (\(panel.bounds.width))")
+            let inset = tv.textContainerInset.width
+            expect(inset + used.maxX <= panel.bounds.width + 0.5,
+                   "Wrapped glyph right edge (\(inset + used.maxX)) must account for textContainerInset and stay inside panel")
             expect(used.height > 40, "Long OCR text must wrap onto multiple lines")
 
             // Precomputed lines reuse populates formatted text & status label immediately.
@@ -147,6 +150,11 @@ enum ToolbarAndOCRUITests {
             panel.displayPrecomputedLines([sampleLine])
             expectEqual(tv.string, "WeSnap Instant OCR")
             expect(statusLbl.stringValue.contains("共"), "Status label must report recognized character count")
+
+            let spacedLine = makeOCRLine("   你好   WeSnap   ", x: 0.1, y: 0.8, totalWidth: 0.5, height: 0.05)
+            panel.displayPrecomputedLines([spacedLine])
+            expect(statusLbl.stringValue.contains("共 8 字"),
+                   "Status count must exclude indentation/column whitespace, got: \(statusLbl.stringValue)")
 
             panel.displayPrecomputedLines([])
             expectEqual(tv.string, "")

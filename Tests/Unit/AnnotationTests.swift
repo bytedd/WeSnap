@@ -169,6 +169,42 @@ enum AnnotationTests {
                 "Later mosaic must never recover original image inside solid privacy mask")
         }
 
+        r.register(.unit, "AnnotationRenderer: mosaic never samples pixels hidden beneath a solid mask") {
+            let viewSize = CGSize(width: 64, height: 32)
+            let base = makeCanvas(width: 64, height: 32, fill: .black)
+            let solid = AnnotationItem.solidMask(
+                points: [CGPoint(x: 4, y: 0), CGPoint(x: 4, y: 32)],
+                brushWidth: 8,
+                color: .red
+            )
+            let mosaic = AnnotationItem.mosaic(
+                points: [CGPoint(x: 0, y: 16), CGPoint(x: 64, y: 16)],
+                brushWidth: 16,
+                blockSize: 16
+            )
+            let unsafeCache = try require(
+                AnnotationRenderer.makePixelatedImage(from: base, blockSize: 16, scaleFactor: 1.0)
+            )
+            let rendered = try require(
+                AnnotationRenderer.renderCroppedImage(
+                    baseImage: base, viewSize: viewSize, scaleFactor: 1.0,
+                    selectionRect: CGRect(origin: .zero, size: viewSize),
+                    annotations: [solid, mosaic],
+                    pixelatedCache: [16: unsafeCache],
+                    includeAnnotations: true
+                )
+            )
+            let solidPixel = readPixelRGBA(from: rendered, x: 4, yTop: 12)
+            expect(solidPixel.r > 200 && solidPixel.g < 30 && solidPixel.b < 30,
+                   "Solid mask must remain the exact final top layer")
+            // The first 16x16 mosaic block contains 8 solid-covered columns and 8 original
+            // black columns. Its visible half must average the known cover colour, not the
+            // hidden black source; with the old cache the red channel is at most ~22.
+            let boundaryPixel = readPixelRGBA(from: rendered, x: 12, yTop: 12)
+            expect(boundaryPixel.r > 80,
+                   "Cross-boundary mosaic block must not be sampled from hidden original pixels (r=\(boundaryPixel.r))")
+        }
+
         r.register(.unit, "AnnotationItem: hit-test, exact hover handles & drag translation across all shapes") {
             let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 120, height: 80), color: .red, lineWidth: 3)
             expect(rectItem.hitTest(point: CGPoint(x: 100, y: 140)), "Rectangle edge must hit-test true")

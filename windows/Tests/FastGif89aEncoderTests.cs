@@ -188,4 +188,104 @@ public sealed class FastGif89aEncoderTests
             Assert.Equal((3, w, h), TestFixtures.DecodeGifMetadata(secondExport));
         });
     }
+
+    [Fact]
+    public void FrameDelays_UseCumulativeQuantization_ToAvoidSystematicShortening()
+    {
+        int w = 80, h = 60;
+        using var enc = new FastGif89aEncoder(maxFrames: 200);
+        for (int i = 0; i < 61; i++)
+        {
+            var frame = TestFixtures.MakeHighEntropyBgra(w, h, seed: (ulong)i + 1);
+            enc.AppendBgraFrame(frame, w, h, 83, FastGif89aEncoder.ComputeStrideHash64(frame, w, h));
+        }
+        Assert.Equal(61, enc.FrameCount);
+
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            var path = Path.Combine(dir, "timing.gif");
+            Assert.True(enc.Export(path, ExportCompressionPreset.Original));
+            using var img = Image.FromFile(path);
+            var dim = new FrameDimension(img.FrameDimensionsList[0]);
+            AssertFrameCount(img, dim, 61);
+            int totalCs = 0;
+            for (int i = 0; i < 61; i++)
+            {
+                img.SelectActiveFrame(dim, i);
+                var delay = img.GetPropertyItem(0x5100).Value!;
+                totalCs += BitConverter.ToInt32(delay, 0);
+            }
+            // 61 * 83ms = 5063ms. Cumulative rounding should land on 506cs (5060ms),
+            // not 61 independently-rounded 8cs delays (4880ms).
+            Assert.InRange(totalCs, 505, 507);
+        });
+    }
+
+    [Fact]
+    public void FrameDelays_AreHardCappedByMaxDuration()
+    {
+        int w = 80, h = 60;
+        using var enc = new FastGif89aEncoder(maxFrames: 1000, maxDurationMs: 1000);
+        for (int i = 0; i < 30; i++)
+        {
+            var frame = TestFixtures.MakeHighEntropyBgra(w, h, seed: (ulong)i + 101);
+            enc.AppendBgraFrame(frame, w, h, 100, FastGif89aEncoder.ComputeStrideHash64(frame, w, h));
+        }
+        Assert.Equal(10, enc.FrameCount);
+
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            var path = Path.Combine(dir, "capped.gif");
+            Assert.True(enc.Export(path, ExportCompressionPreset.Original));
+            using var img = Image.FromFile(path);
+            var dim = new FrameDimension(img.FrameDimensionsList[0]);
+            AssertFrameCount(img, dim, 10);
+            int totalCs = 0;
+            for (int i = 0; i < 10; i++)
+            {
+                img.SelectActiveFrame(dim, i);
+                var delay = img.GetPropertyItem(0x5100).Value!;
+                totalCs += BitConverter.ToInt32(delay, 0);
+            }
+            Assert.Equal(100, totalCs);
+        });
+    }
+
+    [Fact]
+    public void SkippedShortFrame_DoesNotAdvanceDeduplicationReference()
+    {
+        int w = 16, h = 16;
+        var first = TestFixtures.MakeSolidBgra(w, h, 0, 0, 0, 255);
+        var skipped = (byte[])first.Clone();
+        skipped[0] = 255; skipped[1] = 0; skipped[2] = 0; skipped[3] = 255; // pixel (0,0) blue
+        var last = (byte[])skipped.Clone();
+        last[4] = 0; last[5] = 0; last[6] = 255; last[7] = 255; // pixel (1,0) red
+
+        using var enc = new FastGif89aEncoder(maxFrames: 10);
+        enc.AppendBgraFrame(first, w, h, 100, FastGif89aEncoder.ComputeStrideHash64(first, w, h));
+        // 1ms cannot advance the cumulative GIF timeline, so this frame is not emitted.
+        enc.AppendBgraFrame(skipped, w, h, 1, FastGif89aEncoder.ComputeStrideHash64(skipped, w, h));
+        enc.AppendBgraFrame(last, w, h, 100, FastGif89aEncoder.ComputeStrideHash64(last, w, h));
+        Assert.Equal(2, enc.FrameCount);
+
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            var path = Path.Combine(dir, "skipped.gif");
+            Assert.True(enc.Export(path, ExportCompressionPreset.Original));
+            using var img = Image.FromFile(path);
+            var dim = new FrameDimension(img.FrameDimensionsList[0]);
+            img.SelectActiveFrame(dim, 1);
+            using var bmp = new Bitmap(img);
+            var blue = bmp.GetPixel(0, 0);
+            var red = bmp.GetPixel(1, 0);
+            Assert.True(blue.B > 220 && blue.R < 30,
+                $"Change from a skipped frame must be included in the next emitted frame, got {blue}");
+            Assert.True(red.R > 220 && red.B < 30, $"New change in the emitted frame must be present, got {red}");
+        });
+    }
+
+    private static void AssertFrameCount(Image img, FrameDimension dim, int expected)
+    {
+        Assert.Equal(expected, img.GetFrameCount(dim));
+    }
 }

@@ -88,6 +88,7 @@ enum PolicyAndHotKeyTests {
             expectEqual(HotKeyManager.shared.currentCombo, comboA, "Failed registration must roll back currentCombo to previous working shortcut")
             expectEqual(fake.activeTokens.count, 1, "Rollback must re-register previous hotkey token")
             expectEqual(fake.activeTokens.first?.keyCode, comboA.keyCode)
+            expect(observedChanges.last == .some(comboA), "Rollback must notify UI with the restored shortcut")
 
             // Suspend during recording unregisters active token; resume restores it without mutating combo.
             HotKeyManager.shared.suspendForRecording()

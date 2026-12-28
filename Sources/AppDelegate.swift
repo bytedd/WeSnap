@@ -7,6 +7,10 @@ import SwiftUI
 struct WatermarkTogglePolicy {
     private(set) var savedFormatMask: (screenshot: Bool, gif: Bool, video: Bool)?
 
+    init(savedFormatMask: (screenshot: Bool, gif: Bool, video: Bool)? = nil) {
+        self.savedFormatMask = savedFormatMask
+    }
+
     mutating func applyToggle(enabled: Bool, to config: inout WatermarkConfig) {
         if !enabled {
             if config.isAnyEnabled {
@@ -282,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.captureTask = nil
                     if case ScreenCaptureError.permissionDenied = error {
                         self.showPermissionAlert(message: error.localizedDescription)
+                    } else {
+                        self.showCaptureFailureAlert(message: error.localizedDescription)
                     }
                 }
             }
@@ -305,6 +311,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if alert.runModal() == .alertFirstButtonReturn {
             openScreenRecordingPrefs()
         }
+    }
+
+    private func showCaptureFailureAlert(message: String) {
+        let alert = NSAlert()
+        alert.messageText = "截图失败"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc private func quitApp() {

@@ -186,7 +186,8 @@ enum FastFrameHash {
 /// Pure-CPU in-place ROI frame processor applying anti-Depix mosaic / solid redaction and cached BGRA watermark
 /// directly on locked BGRA buffers (<0.2 ms/frame, zero GPU/Metal dependency, 100% compatible across all Macs/VMs).
 final class RecordingFrameProcessor {
-    private let maskRegions: [RecordingMaskRegion]
+    private let mosaicRegions: [RecordingMaskRegion]
+    private let solidRegions: [RecordingMaskRegion]
     private let watermarkConfig: WatermarkConfig
     private let watermarkOverride: WatermarkSessionOverride?
     private let watermarkEnabled: Bool
@@ -197,7 +198,8 @@ final class RecordingFrameProcessor {
     private var rngState: UInt64
 
     init(options: RecordingOptions, scaleFactor: CGFloat) {
-        self.maskRegions = options.maskRegions.filter { !$0.isSolid } + options.maskRegions.filter { $0.isSolid }
+        self.mosaicRegions = options.maskRegions.filter { !$0.isSolid }
+        self.solidRegions = options.maskRegions.filter { $0.isSolid }
         self.watermarkConfig = options.watermarkConfig
         self.watermarkOverride = options.watermarkOverride
         self.watermarkEnabled = options.watermarkActiveForFormat
@@ -208,7 +210,7 @@ final class RecordingFrameProcessor {
     }
 
     var needsProcessing: Bool {
-        !maskRegions.isEmpty || watermarkEnabled
+        !mosaicRegions.isEmpty || !solidRegions.isEmpty || watermarkEnabled
     }
 
     /// Pre-renders the watermark overlay on the main thread before capture starts so `sampleQueue`
@@ -235,6 +237,87 @@ final class RecordingFrameProcessor {
         return UInt8(truncatingIfNeeded: rngState >> 32)
     }
 
+    private func pixelBounds(
+        of region: RecordingMaskRegion, width: Int, height: Int
+    ) -> (x0: Int, x1: Int, y0: Int, y1: Int)? {
+        let norm = region.rectNormalized
+        let x0 = max(0, min(width, Int((norm.minX * CGFloat(width)).rounded(.down))))
+        let x1 = max(x0, min(width, Int((norm.maxX * CGFloat(width)).rounded(.up))))
+        let y0 = max(0, min(height, Int(((1.0 - norm.maxY) * CGFloat(height)).rounded(.down))))
+        let y1 = max(y0, min(height, Int(((1.0 - norm.minY) * CGFloat(height)).rounded(.up))))
+        return x1 > x0 && y1 > y0 ? (x0, x1, y0, y1) : nil
+    }
+
+    private func fillSolid(
+        _ region: RecordingMaskRegion,
+        base: UnsafeMutablePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) {
+        guard let bounds = pixelBounds(of: region, width: width, height: height) else { return }
+        let (sb, sg, sr, sa) = region.solidBGRA
+        var pattern: UInt32 = UInt32(sb)
+            | (UInt32(sg) << 8)
+            | (UInt32(sr) << 16)
+            | (UInt32(sa) << 24)
+        let spanBytes = (bounds.x1 - bounds.x0) * 4
+        let xByteOffset = bounds.x0 * 4
+        for py in bounds.y0..<bounds.y1 {
+            memset_pattern4(base + py * bytesPerRow + xByteOffset, &pattern, spanBytes)
+        }
+    }
+
+    private func applyMosaic(
+        _ region: RecordingMaskRegion,
+        base: UnsafeMutablePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) {
+        guard let bounds = pixelBounds(of: region, width: width, height: height) else { return }
+        let bs = max(12, Int((max(10.0, region.blockSize) * scaleFactor).rounded()))
+        var by = bounds.y0
+        while by < bounds.y1 {
+            let yEnd = min(by + bs, bounds.y1)
+            var bx = bounds.x0
+            while bx < bounds.x1 {
+                let xEnd = min(bx + bs, bounds.x1)
+                var sumB = 0, sumG = 0, sumR = 0, cnt = 0
+                for py in by..<yEnd {
+                    let row = base + py * bytesPerRow
+                    for px in bx..<xEnd {
+                        let off = px * 4
+                        sumB += Int(row[off])
+                        sumG += Int(row[off + 1])
+                        sumR += Int(row[off + 2])
+                        cnt += 1
+                    }
+                }
+                if cnt > 0 {
+                    let jB = Int(nextRandomByte() % 45) - 22
+                    let jG = Int(nextRandomByte() % 45) - 22
+                    let jR = Int(nextRandomByte() % 45) - 22
+                    let b = UInt8(clamping: (sumB / cnt) + jB)
+                    let g = UInt8(clamping: (sumG / cnt) + jG)
+                    let r = UInt8(clamping: (sumR / cnt) + jR)
+                    for py in by..<yEnd {
+                        let row = base + py * bytesPerRow
+                        for px in bx..<xEnd {
+                            let off = px * 4
+                            row[off] = b
+                            row[off + 1] = g
+                            row[off + 2] = r
+                            row[off + 3] = 255
+                        }
+                    }
+                }
+                bx += bs
+            }
+            by += bs
+        }
+    }
+
     /// In-place pure-CPU ROI pixel mosaic / colored solid mask + cached ROI watermark alpha blend on a top-left BGRA buffer.
     func processInPlaceBGRA(
         _ base: UnsafeMutablePointer<UInt8>,
@@ -244,72 +327,22 @@ final class RecordingFrameProcessor {
     ) {
         guard needsProcessing, width > 0, height > 0 else { return }
 
-        // 1. Destructive Anti-Depix pixel mosaic or colored opaque solid mask (ROI-only, zero full-frame copy)
-        if !maskRegions.isEmpty {
+        // 1. Destructive Anti-Depix pixel mosaic or colored opaque solid mask (ROI-only, zero full-frame copy).
+        // Pre-paint solids so a mosaic block crossing the mask boundary averages only the
+        // known cover color, never the original sensitive pixels beneath it. Repaint solids
+        // afterwards so the solid mask remains the exact top layer.
+        if !mosaicRegions.isEmpty || !solidRegions.isEmpty {
             var sysRng = SystemRandomNumberGenerator()
             rngState ^= sysRng.next() | 1
 
-            for region in maskRegions {
-                let norm = region.rectNormalized
-                let x0 = max(0, min(width, Int((norm.minX * CGFloat(width)).rounded(.down))))
-                let x1 = max(x0, min(width, Int((norm.maxX * CGFloat(width)).rounded(.up))))
-                let y0 = max(0, min(height, Int(((1.0 - norm.maxY) * CGFloat(height)).rounded(.down))))
-                let y1 = max(y0, min(height, Int(((1.0 - norm.minY) * CGFloat(height)).rounded(.up))))
-                guard x1 > x0, y1 > y0 else { continue }
-
-                if region.isSolid {
-                    let (sb, sg, sr, sa) = region.solidBGRA
-                    var pattern: UInt32 = UInt32(sb)
-                        | (UInt32(sg) << 8)
-                        | (UInt32(sr) << 16)
-                        | (UInt32(sa) << 24)
-                    let spanBytes = (x1 - x0) * 4
-                    let xByteOffset = x0 * 4
-                    for py in y0..<y1 {
-                        memset_pattern4(base + py * bytesPerRow + xByteOffset, &pattern, spanBytes)
-                    }
-                } else {
-                    let bs = max(12, Int((max(10.0, region.blockSize) * scaleFactor).rounded()))
-                    var by = y0
-                    while by < y1 {
-                        let yEnd = min(by + bs, y1)
-                        var bx = x0
-                        while bx < x1 {
-                            let xEnd = min(bx + bs, x1)
-                            var sumB = 0, sumG = 0, sumR = 0, cnt = 0
-                            for py in by..<yEnd {
-                                let row = base + py * bytesPerRow
-                                for px in bx..<xEnd {
-                                    let off = px * 4
-                                    sumB += Int(row[off])
-                                    sumG += Int(row[off + 1])
-                                    sumR += Int(row[off + 2])
-                                    cnt += 1
-                                }
-                            }
-                            if cnt > 0 {
-                                let jB = Int(nextRandomByte() % 45) - 22
-                                let jG = Int(nextRandomByte() % 45) - 22
-                                let jR = Int(nextRandomByte() % 45) - 22
-                                let b = UInt8(clamping: (sumB / cnt) + jB)
-                                let g = UInt8(clamping: (sumG / cnt) + jG)
-                                let r = UInt8(clamping: (sumR / cnt) + jR)
-                                for py in by..<yEnd {
-                                    let row = base + py * bytesPerRow
-                                    for px in bx..<xEnd {
-                                        let off = px * 4
-                                        row[off] = b
-                                        row[off + 1] = g
-                                        row[off + 2] = r
-                                        row[off + 3] = 255
-                                    }
-                                }
-                            }
-                            bx += bs
-                        }
-                        by += bs
-                    }
-                }
+            for region in solidRegions {
+                fillSolid(region, base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+            }
+            for region in mosaicRegions {
+                applyMosaic(region, base: base, width: width, height: height, bytesPerRow: bytesPerRow)
+            }
+            for region in solidRegions {
+                fillSolid(region, base: base, width: width, height: height, bytesPerRow: bytesPerRow)
             }
         }
 
@@ -511,6 +544,24 @@ struct MP4TimestampGate {
     }
 }
 
+enum RecordingStartError: LocalizedError, Equatable {
+    case alreadyRecording
+    case insufficientDiskSpace(availableBytes: Int64?)
+    case invalidSelection
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyRecording:
+            return "已有录制正在进行，请先停止或保存当前录制。"
+        case .insufficientDiskSpace(let availableBytes):
+            let available = availableBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "未知"
+            return "临时目录可用空间不足：至少需要 256 MB，当前可用 \(available)。请释放磁盘空间后重试。"
+        case .invalidSelection:
+            return "录制选区至少需要 16×16 点，请重新框选。"
+        }
+    }
+}
+
 /// Manages a live ScreenCaptureKit regional recording session (GIF or MP4) with mouse-transparent border and mini control HUD.
 final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let gifMaxDurationSeconds = 60
@@ -520,11 +571,39 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         format == .gif && elapsed >= Double(gifMaxDurationSeconds)
     }
 
-    private static func hasRecordingDiskSpace() -> Bool {
+    private static func availableTemporaryBytes() -> Int64? {
         let path = FileManager.default.temporaryDirectory.path
         guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path),
-              let free = attributes[.systemFreeSize] as? NSNumber else { return true }
-        return free.int64Value >= minimumRecordingFreeBytes
+              let free = attributes[.systemFreeSize] as? NSNumber else { return nil }
+        return free.int64Value
+    }
+
+    private static func hasRecordingDiskSpace() -> Bool {
+        guard let available = availableTemporaryBytes() else { return true }
+        return available >= minimumRecordingFreeBytes
+    }
+
+    /// Pure precondition check shared by production preflight and unit tests.
+    static func preflightIssue(
+        isRecording: Bool,
+        availableBytes: Int64?,
+        minimumBytes: Int64 = minimumRecordingFreeBytes
+    ) -> RecordingStartError? {
+        if isRecording { return .alreadyRecording }
+        if let availableBytes, availableBytes < minimumBytes {
+            return .insufficientDiskSpace(availableBytes: availableBytes)
+        }
+        return nil
+    }
+
+    /// Call before closing the capture overlay so failures never discard the user's selection.
+    @MainActor
+    static func preflight() -> RecordingStartError? {
+        preflightIssue(
+            isRecording: activeController != nil,
+            availableBytes: availableTemporaryBytes(),
+            minimumBytes: minimumRecordingFreeBytes
+        )
     }
 
     @MainActor
@@ -551,9 +630,14 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     private var timestampGate = MP4TimestampGate()
     private let stateLock = NSLock()
     private var _isStopping = false
+    private var _fatalRecordingErrorMessage: String?
     private var isStopping: Bool {
         get { stateLock.withLock { _isStopping } }
         set { stateLock.withLock { _isStopping = newValue } }
+    }
+    private var fatalRecordingErrorMessage: String? {
+        get { stateLock.withLock { _fatalRecordingErrorMessage } }
+        set { stateLock.withLock { _fatalRecordingErrorMessage = newValue } }
     }
     private var startTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var durationTimer: Timer?
@@ -583,28 +667,29 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     @MainActor
+    @discardableResult
     static func start(
         displayID: CGDirectDisplayID,
         screenFrame: CGRect,
         selectionRectLocal: CGRect,
         scaleFactor: CGFloat,
         options: RecordingOptions
-    ) {
-        guard activeController == nil else {
-            return
-        }
-        guard hasRecordingDiskSpace() else {
-            return
+    ) -> RecordingStartError? {
+        if let issue = preflight() { return issue }
+        let normalizedSelection = selectionRectLocal.standardized
+        guard normalizedSelection.width >= 16, normalizedSelection.height >= 16 else {
+            return .invalidSelection
         }
         let controller = ScreenRecordingController(
             displayID: displayID,
             screenFrame: screenFrame,
-            selectionRectLocal: selectionRectLocal.standardized,
+            selectionRectLocal: normalizedSelection,
             scaleFactor: scaleFactor,
             options: options
         )
         activeController = controller
         controller.begin()
+        return nil
     }
 
     private init(
@@ -724,7 +809,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 }
 
                 if isGIF {
-                    self.gifEncoder = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: Double(Self.gifMaxDurationSeconds + 1))
+                    self.gifEncoder = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: Double(Self.gifMaxDurationSeconds))
                 } else {
                     try self.setupMP4Writer(width: cfg.width, height: cfg.height, includeAudio: cfg.capturesAudio)
                 }
@@ -755,6 +840,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     self.startTimer()
                 }
             } catch {
+                let shouldReportFailure = !self.isStopping
                 let failingStream = self.stream
                 self.stream = nil
                 if let s = failingStream {
@@ -770,6 +856,12 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     self.teardownWindows()
                     if Self.activeController === self {
                         Self.activeController = nil
+                    }
+                    if shouldReportFailure {
+                        self.presentRecordingError(
+                            title: "\(self.options.format.displayName) 录制启动失败",
+                            message: "\(error.localizedDescription)\n\n本次未生成录制文件。"
+                        )
                     }
                 }
             }
@@ -857,8 +949,30 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
     // MARK: - SCStreamOutput
 
+    private func failMP4Writer(_ writer: AVAssetWriter?, _ fallbackMessage: String) {
+        guard !mp4WriterFailed else { return }
+        mp4WriterFailed = true
+        let message = writer?.error?.localizedDescription ?? fallbackMessage
+        fatalRecordingErrorMessage = message
+        Task { @MainActor [weak self] in self?.stopForRuntimeFailure() }
+    }
+
+    @MainActor
+    private func stopForRuntimeFailure() {
+        guard !isStopping else { return }
+        if captureStarted {
+            stopAndSaveClicked()
+        } else {
+            cancelRecording()
+        }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !isStopping, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        if options.format == .mp4, let writer = assetWriter, writer.status == .failed {
+            failMP4Writer(writer, "MP4 写入器意外失败")
+            return
+        }
 
         if type == .audio {
             guard !mp4WriterFailed, sessionStarted,
@@ -868,8 +982,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             guard timestampGate.shouldAcceptAudio(pts: pts) else { return }
             if aInput.append(sampleBuffer) {
                 timestampGate.recordAppendedAudio(pts: pts, duration: CMSampleBufferGetDuration(sampleBuffer))
-            } else if writer.status == .failed {
-                mp4WriterFailed = true
+            } else {
+                failMP4Writer(writer, "系统音频写入失败，本次录制无法继续")
             }
             return
         }
@@ -897,11 +1011,11 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
         if !sessionStarted {
             guard writer.status == .unknown else {
-                mp4WriterFailed = true
+                failMP4Writer(writer, "MP4 写入器未能进入可写入状态")
                 return
             }
             guard writer.startWriting() else {
-                mp4WriterFailed = true
+                failMP4Writer(writer, "无法启动 MP4 视频编码")
                 return
             }
             writer.startSession(atSourceTime: pts)
@@ -909,7 +1023,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             timestampGate.beginSession(at: pts)
         }
         guard writer.status == .writing, vInput.isReadyForMoreMediaData else {
-            if writer.status == .failed { mp4WriterFailed = true }
+            if writer.status != .writing, writer.status != .unknown {
+                failMP4Writer(writer, "MP4 写入器意外停止")
+            }
             return
         }
         guard timestampGate.shouldAcceptVideo(pts: pts, isBitIdentical: { self.isBitIdenticalToPreviousVideoFrame(pixelBuffer) }) else {
@@ -928,8 +1044,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             if adaptor.append(dst, withPresentationTime: pts) {
                 snapshotVideoFrame(pixelBuffer)
                 timestampGate.recordAppendedVideo(pts: pts)
-            } else if writer.status == .failed {
-                mp4WriterFailed = true
+            } else {
+                failMP4Writer(writer, "视频帧写入失败，本次录制无法继续")
             }
             return
         }
@@ -937,8 +1053,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         if adaptor.append(pixelBuffer, withPresentationTime: pts) {
             snapshotVideoFrame(pixelBuffer)
             timestampGate.recordAppendedVideo(pts: pts)
-        } else if writer.status == .failed {
-            mp4WriterFailed = true
+        } else {
+            failMP4Writer(writer, "视频帧写入失败，本次录制无法继续")
         }
     }
 
@@ -1176,7 +1292,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     return
                 }
 
-                if self.sessionStarted, let writer = self.assetWriter, writer.status == .writing {
+                let fatalMessage = self.fatalRecordingErrorMessage
+                if fatalMessage == nil, self.sessionStarted,
+                   let writer = self.assetWriter, writer.status == .writing {
                     self.videoInput?.markAsFinished()
                     self.audioInput?.markAsFinished()
                     let endPTS = self.timestampGate.finalEndPTS(elapsedSeconds: elapsed)
@@ -1185,6 +1303,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     }
                     writer.finishWriting {
                         let succeeded = (self.assetWriter?.status == .completed)
+                        let writerError = self.assetWriter?.error?.localizedDescription
                         Task { @MainActor in
                             if succeeded {
                                 self.presentSavePanelForMP4()
@@ -1193,16 +1312,27 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                                 if Self.activeController === self {
                                     Self.activeController = nil
                                 }
+                                self.presentRecordingError(
+                                    title: "MP4 录制保存失败",
+                                    message: "\(writerError ?? "视频编码器未能完成文件写入。")\n\n本次录制内容无法恢复。"
+                                )
                             }
                         }
                     }
                 } else {
                     self.assetWriter?.cancelWriting()
+                    let failureDetail = fatalMessage
+                        ?? self.assetWriter?.error?.localizedDescription
+                        ?? "未捕获到有效视频帧，或视频写入器未成功启动。"
                     Task { @MainActor in
                         self.cleanupTempFiles()
                         if Self.activeController === self {
                             Self.activeController = nil
                         }
+                        self.presentRecordingError(
+                            title: "MP4 录制中断",
+                            message: "\(failureDetail)\n\n本次录制内容无法保存为视频。"
+                        )
                     }
                 }
             }
@@ -1221,6 +1351,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         durationTimer?.invalidate()
         durationTimer = nil
         teardownWindows()
+        let fatalMessage = fatalRecordingErrorMessage
 
         Task {
             if let s = stream {
@@ -1240,6 +1371,12 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     if Self.activeController === controller {
                         Self.activeController = nil
                     }
+                    if let fatalMessage {
+                        controller.presentRecordingError(
+                            title: "\(controller.options.format.displayName) 录制中断",
+                            message: "\(fatalMessage)\n\n本次录制内容无法保存。"
+                        )
+                    }
                 }
             }
         }
@@ -1248,9 +1385,28 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     private func presentSavePanelForGIF() {
         guard let encoder = gifEncoder, encoder.frameCount > 0 else {
+            let detail = gifEncoder?.lastErrorMessage ?? "未捕获到有效 GIF 帧，或临时录制文件无法写入。"
             gifEncoder?.clear()
             if Self.activeController === self { Self.activeController = nil }
+            presentRecordingError(
+                title: "GIF 录制中断",
+                message: "\(detail)\n\n没有可保存的录制内容。"
+            )
             return
+        }
+        if let writeFailure = encoder.streamFailureMessage {
+            let notice = NSAlert()
+            notice.messageText = "GIF 录制写入曾中断"
+            notice.informativeText = "\(writeFailure)\n\n已完整写入的 \(encoder.frameCount) 帧仍可能导出；损坏的尾部将被丢弃。"
+            notice.alertStyle = .warning
+            notice.addButton(withTitle: "尝试保留并保存")
+            notice.addButton(withTitle: "放弃")
+            NSApp.activate(ignoringOtherApps: true)
+            guard notice.runModal() == .alertFirstButtonReturn else {
+                encoder.clear()
+                if Self.activeController === self { Self.activeController = nil }
+                return
+            }
         }
         let (panel, seg) = makeSavePanelWithCompression(format: .gif)
         NSApp.activate(ignoringOtherApps: true)
@@ -1266,10 +1422,19 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                         NSPasteboard.general.writeObjects([url as NSURL])
                         if Self.activeController === self { Self.activeController = nil }
                     } else {
-                        // Preserve recorded source so user can retry saving to another location
-                        if self.askRetrySaveAfterFailure(title: "GIF 导出失败", detail: errMsg ?? "请检查目标磁盘空间或目录写入权限。") {
+                        let detail = errMsg ?? "请检查目标磁盘空间或目录写入权限。"
+                        // Only offer retry when a valid stream cache still exists. A corrupted
+                        // recording cache cannot be repaired by choosing another destination.
+                        if encoder.canRetryExport,
+                           self.askRetrySaveAfterFailure(title: "GIF 导出失败", detail: detail) {
                             self.presentSavePanelForGIF()
                         } else {
+                            if !encoder.canRetryExport {
+                                self.presentRecordingError(
+                                    title: "GIF 导出失败",
+                                    message: "\(detail)\n\n录制缓存已损坏，无法通过重试恢复。"
+                                )
+                            }
                             encoder.clear()
                             if Self.activeController === self { Self.activeController = nil }
                         }
@@ -1312,6 +1477,17 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             cleanupTempFiles()
             if Self.activeController === self { Self.activeController = nil }
         }
+    }
+
+    @MainActor
+    private func presentRecordingError(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @MainActor
