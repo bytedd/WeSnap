@@ -8,6 +8,7 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
     private static var sharedWindow: PreferencesWindow?
     let settingsModel = PreferencesSettingsModel()
     var mediaSettingsModel: MediaSettingsModel { settingsModel.media }
+    private let requestedVisibleFrame: NSRect?
     var onStartCapture: (() -> Void)?
 
     static func show(onStartCapture: @escaping () -> Void) {
@@ -32,6 +33,7 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
 
     init(onStartCapture: @escaping () -> Void, visibleFrame: NSRect? = nil) {
         self.onStartCapture = onStartCapture
+        self.requestedVisibleFrame = visibleFrame
         let available = visibleFrame ?? ScreenCaptureEngine.activeScreenVisibleFrame()
         let size = Self.contentSize(available: available)
         super.init(
@@ -72,6 +74,18 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
+
+    /// Keep an explicitly supplied available frame authoritative when AppKit orders the window front.
+    /// Production passes `nil` and keeps the system's default screen constraint.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        guard let available = requestedVisibleFrame else {
+            return super.constrainFrameRect(frameRect, to: screen)
+        }
+        var rect = frameRect
+        rect.origin.x = max(available.minX, min(rect.minX, available.maxX - rect.width))
+        rect.origin.y = max(available.minY, min(rect.minY, available.maxY - rect.height))
+        return rect
+    }
 
     private static func contentSize(available: NSRect) -> NSSize {
         let width = max(360, min(680, available.width - 32))
