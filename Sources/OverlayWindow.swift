@@ -1721,9 +1721,6 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         if NSPasteboard.general.setString(text, forType: .string) {
             clearLiveTextSelection()
             invalidateInteractiveOverlay()
-            ToastHUD.show("已复制选中文字")
-        } else {
-            ToastHUD.show("复制失败，请重试")
         }
     }
 
@@ -1865,7 +1862,6 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             updateCursorForSelection(at: currentMousePoint, in: rect)
         }
         invalidateInteractiveOverlay()
-        ToastHUD.show(enabled ? "已开启拖动标注" : "已关闭拖动标注", duration: 1.1)
     }
 
     func toolbarDidToggleWatermarkEdit(_ enabled: Bool) {
@@ -1877,12 +1873,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
         isWatermarkEditMode = enabled
         toolbar.setWatermarkEditEnabled(enabled)
-        if enabled {
-            if activeTool != .none {
-                toolbar.selectTool(.none)
-            }
-            let screenshotEnabled = AppSettings.shared.watermarkConfig.enabledForScreenshot
-            ToastHUD.show(screenshotEnabled ? "拖拽调整水印（仅本次生效）" : "水印预览：截图未开启，仅用于已启用的录制格式", duration: 2.0)
+        if enabled, activeTool != .none {
+            toolbar.selectTool(.none)
         }
         syncWatermarkLayer(allowRasterize: true)
         if let rect = selectionRect {
@@ -1894,11 +1886,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
         commitActiveTextEditor()
         guard let rect = selectionRect?.standardized, rect.width >= 16, rect.height >= 16 else {
-            ToastHUD.show("录屏选区至少需要 16×16，请重新选择。")
             return
         }
         guard !ScreenRecordingController.isRecording else {
-            ToastHUD.show("当前已有录制进行中")
             return
         }
 
@@ -2042,9 +2032,6 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         guard let finalImg = renderedFinalImage(includeAnnotations: true) else { return }
         if ImageExportHelper.copyToClipboard(finalImg, scaleFactor: captured.scaleFactor) {
             onFinish?()
-            ToastHUD.show("已复制到剪贴板")
-        } else {
-            ToastHUD.show("复制失败，请重试或保存图片")
         }
     }
 

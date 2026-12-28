@@ -129,8 +129,7 @@ final class PinnedWindow: NSPanel {
     }
 
     @objc private func copyImage() {
-        let copied = ImageExportHelper.copyToClipboard(cgImage, scaleFactor: scaleFactor)
-        ToastHUD.show(copied ? "贴图已复制到剪贴板" : "复制失败，请重试")
+        ImageExportHelper.copyToClipboard(cgImage, scaleFactor: scaleFactor)
     }
 
     @objc private func saveImage() {

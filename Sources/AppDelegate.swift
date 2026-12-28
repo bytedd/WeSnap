@@ -86,9 +86,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // or when "show main window on launch" is enabled so the user always gets a clear entry point.
             if !AppSettings.shared.showMenuBarIcon || AppSettings.shared.showMainWindowOnLaunch {
                 openPreferences()
-            } else {
-                let sc = HotKeyManager.shared.currentCombo?.displayString ?? "未设置"
-                ToastHUD.show("WeSnap 已启动 · 快捷键 \(sc)", duration: 2.2)
             }
         }
     }
@@ -285,8 +282,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.captureTask = nil
                     if case ScreenCaptureError.permissionDenied = error {
                         self.showPermissionAlert(message: error.localizedDescription)
-                    } else {
-                        ToastHUD.show(error.localizedDescription, duration: 2.6)
                     }
                 }
             }

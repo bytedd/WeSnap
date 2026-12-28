@@ -35,31 +35,6 @@ enum LifecycleAndPolicyUITests {
             expectEqual(ocrPanel.appearance?.name, .aqua, "OCRResultPanel must force light .aqua appearance")
         }
 
-        r.register(.ui, "ToastHUD: anchored centering, screen edge clamping, global fallback & immediate dismissal") {
-            let screen = NSRect(x: 0, y: 0, width: 1728, height: 1080)
-            let rightWin = NSRect(x: 1180, y: 260, width: 460, height: 530)
-
-            let anchored = ToastHUD.computeFrame(size: NSSize(width: 360, height: 40), anchorFrame: rightWin, visibleFrame: screen)
-            expectClose(anchored.midX, rightWin.midX, accuracy: 1.0, "Window-anchored ToastHUD must center horizontally on active window")
-            expect(anchored.minY >= rightWin.minY && anchored.maxY <= rightWin.maxY, "Window-anchored ToastHUD must stay vertically inside active window")
-
-            // Window pushed near right screen edge -> toast must clamp strictly inside visibleFrame
-            let edgeWin = NSRect(x: 1620, y: 100, width: 140, height: 200)
-            let clamped = ToastHUD.computeFrame(size: NSSize(width: 300, height: 40), anchorFrame: edgeWin, visibleFrame: screen)
-            expect(clamped.maxX <= screen.maxX - 12 && clamped.minX >= screen.minX + 12, "ToastHUD must clamp within visibleFrame horizontally")
-
-            let globalToast = ToastHUD.computeFrame(size: NSSize(width: 240, height: 38), anchorFrame: nil, visibleFrame: screen)
-            expectClose(globalToast.midX, screen.midX, accuracy: 1.0, "Global ToastHUD must center horizontally on screen")
-
-            // Rapid-fire ToastHUD calls + immediate dismissal must cleanly cancel without leaking panels.
-            for i in 0..<5 {
-                ToastHUD.show("Stress Toast #\(i)", duration: 0.05)
-            }
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.03))
-            ToastHUD.dismissImmediately()
-            expect(true, "ToastHUD rapid-fire and dismissImmediately completed cleanly")
-        }
-
         r.register(.ui, "Memory Hygiene: ARC zero-leak on PinnedWindow, OCRResultPanel, Tooltip & closeAll()") {
             weak var weakPin1: PinnedWindow?
             weak var weakPin2: PinnedWindow?

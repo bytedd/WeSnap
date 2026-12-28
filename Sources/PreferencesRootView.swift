@@ -65,14 +65,9 @@ final class PreferencesSettingsModel: ObservableObject {
     }
 
     func setLaunchAtLogin(_ value: Bool) {
-        let result = AppSettings.shared.setLaunchAtLogin(value)
+        _ = AppSettings.shared.setLaunchAtLogin(value)
         launchAtLogin = AppSettings.shared.launchAtLogin
         launchRequiresApproval = AppSettings.shared.launchAtLoginRequiresApproval
-        if let message = result.1 {
-            ToastHUD.show(message, duration: 2.6)
-        } else if result.0 {
-            ToastHUD.show(value ? "已开启开机自动启动" : "已关闭开机自动启动")
-        }
     }
 
     func setShowMainOnLaunch(_ value: Bool) {
@@ -83,22 +78,13 @@ final class PreferencesSettingsModel: ObservableObject {
     func setShowMenuBar(_ value: Bool) {
         AppSettings.shared.showMenuBarIcon = value
         showMenuBar = value
-        if !value {
-            ToastHUD.show("已隐藏菜单栏图标，可从应用程序重新打开 WeSnap", duration: 2.5)
-        }
     }
 
     func setDefaultShortcut() {
         recorder.stopRecording(restorePrevious: false)
-        if HotKeyManager.shared.setWeChatShortcut() {
-            shortcut = HotKeyManager.shared.currentCombo
-            recorder.setCombo(shortcut)
-            ToastHUD.show("已设为 ⌃⌘A（微信同款）")
-        } else {
-            shortcut = HotKeyManager.shared.currentCombo
-            recorder.setCombo(shortcut)
-            ToastHUD.show("⌃⌘A 已被其他应用占用，请选择其他快捷键", duration: 2.6)
-        }
+        _ = HotKeyManager.shared.setWeChatShortcut()
+        shortcut = HotKeyManager.shared.currentCombo
+        recorder.setCombo(shortcut)
     }
 
     func openScreenRecordingPrefs() {

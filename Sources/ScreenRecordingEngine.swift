@@ -591,11 +591,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         options: RecordingOptions
     ) {
         guard activeController == nil else {
-            ToastHUD.show("当前已有录制进行中")
             return
         }
         guard hasRecordingDiskSpace() else {
-            ToastHUD.show("临时目录磁盘空间不足，无法开始录制。", duration: 2.5)
             return
         }
         let controller = ScreenRecordingController(
@@ -681,7 +679,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     throw ScreenCaptureError.displayNotFound
                 }
 
-                // Exclude our entire application so border, HUD, and any dynamic ToastHUD never pollute recordings
+                // Exclude our entire application so border and recording HUD never pollute recordings
                 let selfPID = ProcessInfo.processInfo.processIdentifier
                 let ownApps = content.applications.filter { $0.processID == selfPID }
                 let filter: SCContentFilter
@@ -769,9 +767,6 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     self?.cleanupTempFiles()
                 }
                 await MainActor.run {
-                    if !self.isStopping {
-                        ToastHUD.show("启动录制失败：\(error.localizedDescription)", duration: 2.8)
-                    }
                     self.teardownWindows()
                     if Self.activeController === self {
                         Self.activeController = nil
@@ -999,7 +994,6 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         Task { @MainActor [weak self] in
             guard let self = self, !self.isStopping else { return }
-            ToastHUD.show("录制已中断：\(error.localizedDescription)", duration: 2.5)
             self.stopAndSaveClicked()
         }
     }
@@ -1137,12 +1131,10 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 let elapsed = Int(elapsedSeconds)
                 self.timerLabel?.stringValue = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
                 if Self.shouldStopForDuration(format: self.options.format, elapsed: elapsedSeconds) {
-                    ToastHUD.show("GIF 已录制 60 秒，自动停止并保存")
                     self.stopAndSaveClicked()
                 } else if now >= self.nextDiskCheck {
                     self.nextDiskCheck = now + 1
                     if !Self.hasRecordingDiskSpace() {
-                        ToastHUD.show("临时目录磁盘空间不足，自动停止录制", duration: 2.6)
                         self.stopAndSaveClicked()
                     }
                 }
@@ -1193,12 +1185,10 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     }
                     writer.finishWriting {
                         let succeeded = (self.assetWriter?.status == .completed)
-                        let errDesc = self.assetWriter?.error?.localizedDescription
                         Task { @MainActor in
                             if succeeded {
                                 self.presentSavePanelForMP4()
                             } else {
-                                ToastHUD.show("视频写入失败：\(errDesc ?? "未知错误")", duration: 2.6)
                                 self.cleanupTempFiles()
                                 if Self.activeController === self {
                                     Self.activeController = nil
@@ -1207,14 +1197,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                         }
                     }
                 } else {
-                    let errDesc = self.assetWriter?.error?.localizedDescription
                     self.assetWriter?.cancelWriting()
                     Task { @MainActor in
-                        if let errDesc = errDesc {
-                            ToastHUD.show("视频写入失败：\(errDesc)", duration: 2.6)
-                        } else {
-                            ToastHUD.show("未捕获到视频帧，已取消")
-                        }
                         self.cleanupTempFiles()
                         if Self.activeController === self {
                             Self.activeController = nil
@@ -1264,8 +1248,6 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     private func presentSavePanelForGIF() {
         guard let encoder = gifEncoder, encoder.frameCount > 0 else {
-            let reason = gifEncoder?.lastErrorMessage
-            ToastHUD.show(reason.map { "GIF 录制失败：\($0)" } ?? "未捕获到 GIF 帧")
             gifEncoder?.clear()
             if Self.activeController === self { Self.activeController = nil }
             return
@@ -1274,7 +1256,6 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             let preset = ExportCompressionPreset(rawValue: seg.selectedSegment) ?? .original
-            ToastHUD.show("正在导出 GIF（\(preset.title)）...", duration: 1.5)
             DispatchQueue.global(qos: .userInitiated).async {
                 let ok = encoder.writeGIF(to: url, preset: preset)
                 let errMsg = encoder.lastErrorMessage
@@ -1282,8 +1263,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     if ok {
                         encoder.clear()
                         NSPasteboard.general.clearContents()
-                        let copied = NSPasteboard.general.writeObjects([url as NSURL])
-                        ToastHUD.show(copied ? "GIF 已保存并复制到剪贴板：\(url.lastPathComponent)" : "GIF 已保存，但复制到剪贴板失败", duration: 2.4)
+                        NSPasteboard.general.writeObjects([url as NSURL])
                         if Self.activeController === self { Self.activeController = nil }
                     } else {
                         // Preserve recorded source so user can retry saving to another location
@@ -1305,7 +1285,6 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     @MainActor
     private func presentSavePanelForMP4() {
         guard let srcURL = tempMP4URL, FileManager.default.fileExists(atPath: srcURL.path) else {
-            ToastHUD.show("视频写入失败")
             if Self.activeController === self { Self.activeController = nil }
             return
         }
@@ -1313,16 +1292,12 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let dstURL = panel.url {
             let preset = ExportCompressionPreset(rawValue: seg.selectedSegment) ?? .original
-            if preset != .original {
-                ToastHUD.show("正在按「\(preset.title)」压缩导出 MP4...", duration: 1.8)
-            }
             MP4ExportCompressor.export(sourceURL: srcURL, to: dstURL, preset: preset) { [weak self] ok, err in
                 guard let self = self else { return }
                 if ok {
                     self.cleanupTempFiles()
                     NSPasteboard.general.clearContents()
-                    let copied = NSPasteboard.general.writeObjects([dstURL as NSURL])
-                    ToastHUD.show(copied ? "视频已保存并复制到剪贴板：\(dstURL.lastPathComponent)" : "视频已保存，但复制到剪贴板失败", duration: 2.4)
+                    NSPasteboard.general.writeObjects([dstURL as NSURL])
                     if Self.activeController === self { Self.activeController = nil }
                 } else {
                     if self.askRetrySaveAfterFailure(title: "视频导出失败", detail: err ?? "请检查目标磁盘空间或目录写入权限。") {

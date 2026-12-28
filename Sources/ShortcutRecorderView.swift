@@ -132,7 +132,6 @@ final class ShortcutRecorderView: NSView {
         currentCombo = nil
         refreshUI()
         onShortcutChanged?(nil)
-        ToastHUD.show("已清除截图快捷键")
     }
 
     private func handleRecordedKeyEvent(_ event: NSEvent) -> NSEvent? {
@@ -152,13 +151,11 @@ final class ShortcutRecorderView: NSView {
         let keyCode = UInt32(event.keyCode)
         guard HotKeyCombo.isValidShortcut(keyCode: keyCode, modifiers: mods) else {
             NSSound.beep()
-            ToastHUD.show("请搭配 ⌘ / ⌃ / ⌥ 修饰键或使用 F1–F12")
             return nil
         }
 
         if HotKeyCombo.isReservedSystemShortcut(keyCode: keyCode, modifiers: mods) {
             NSSound.beep()
-            ToastHUD.show("请勿使用系统基础快捷键（如 ⌘C / ⌘V / ⌘Q），建议增加 ⌃ 或 ⌥ 修饰键", duration: 2.4)
             return nil
         }
 
@@ -168,11 +165,9 @@ final class ShortcutRecorderView: NSView {
             currentCombo = newCombo
             refreshUI()
             onShortcutChanged?(newCombo)
-            ToastHUD.show("截图快捷键已设为 \(newCombo.displayString)")
         } else {
             HotKeyManager.shared.resumeAfterRecording()
             refreshUI()
-            ToastHUD.show("快捷键 \(newCombo.displayString) 已被其他应用占用")
         }
         return nil
     }

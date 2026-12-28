@@ -232,15 +232,13 @@ enum ImageExportHelper {
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             guard let data = pngData(from: cgImage) else {
-                ToastHUD.show("保存失败：PNG 编码失败")
                 return false
             }
             do {
                 try data.write(to: url, options: .atomic)
-                ToastHUD.show("已保存到 \(url.lastPathComponent)")
                 return true
             } catch {
-                ToastHUD.show("保存失败：\(error.localizedDescription)")
+                return false
             }
         }
         return false

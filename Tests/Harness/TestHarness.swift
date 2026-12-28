@@ -148,14 +148,12 @@ final class TestRunner {
         HotKeyManager.shared.onComboChanged = nil
         WatermarkRenderer.invalidateImageCache()
         ImageExportHelper.configurePasteboardForTesting(nil)
-        ToastHUD.dismissImmediately()
         PinnedWindow.closeAll()
         OCRResultPanel.closeAll()
         PreferencesWindow.closeIfOpen()
     }
 
     private func tearDownCase() {
-        ToastHUD.dismissImmediately()
         PinnedWindow.closeAll()
         OCRResultPanel.closeAll()
         PreferencesWindow.closeIfOpen()
