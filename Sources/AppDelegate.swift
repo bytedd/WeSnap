@@ -100,6 +100,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    /// Quitting during an active recording or while a recording is being saved/exported
+    /// must not silently discard the session. Let the user finish or cancel it first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard ScreenRecordingController.isRecording else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "正在录制或处理录制文件"
+        alert.informativeText = "请先在录制控制栏点击“停止并保存”，完成导出，或点击“取消”后再退出 WeSnap。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "好")
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         captureTask?.cancel()
         captureTask = nil

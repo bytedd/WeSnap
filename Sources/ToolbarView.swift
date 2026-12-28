@@ -225,6 +225,7 @@ final class ToolbarView: NSView {
     private var styleDivider: NSView!
     private var undoButton: ToolbarIconButton!
     private var redoButton: ToolbarIconButton!
+    private var doneButton: ToolbarIconButton!
     private let tooltipController = ToolbarHoverTooltipController()
 
     private let weChatGreen = WeSnapTheme.green
@@ -387,10 +388,10 @@ final class ToolbarView: NSView {
         cancelBtn.setAccessibilityIdentifier("toolbar.cancel")
         stack.addArrangedSubview(cancelBtn)
 
-        let doneBtn = makeIconButton(symbol: "checkmark", title: "完成并复制", detail: "确认截图并复制到剪贴板", action: #selector(doneClicked), weight: .semibold)
-        doneBtn.contentTintColor = weChatGreen
-        doneBtn.setAccessibilityIdentifier("toolbar.done")
-        stack.addArrangedSubview(doneBtn)
+        doneButton = makeIconButton(symbol: "checkmark", title: "完成并复制", detail: "确认截图并复制到剪贴板", action: #selector(doneClicked), weight: .semibold)
+        doneButton.contentTintColor = weChatGreen
+        doneButton.setAccessibilityIdentifier("toolbar.done")
+        stack.addArrangedSubview(doneButton)
     }
 
     private func setupStyleBar() {
@@ -487,6 +488,13 @@ final class ToolbarView: NSView {
         redoButton.isEnabled = canRedo
         undoButton.alphaValue = canUndo ? 1.0 : 0.32
         redoButton.alphaValue = canRedo ? 1.0 : 0.32
+    }
+
+    /// The async clipboard path disables Done until encoding settles so repeated
+    /// clicks cannot start competing pasteboard writes.
+    func setDoneEnabled(_ enabled: Bool) {
+        doneButton.isEnabled = enabled
+        doneButton.alphaValue = enabled ? 1.0 : 0.45
     }
 
     func selectTool(_ tool: AnnotationTool) {

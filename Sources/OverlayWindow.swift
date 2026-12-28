@@ -429,6 +429,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private var liveTextLines: [OCRRecognizedLine] = []
     private var liveTextCompleted = false
     private var liveTextPending = false
+    private var isCompletingCopy = false
     private var liveTextRequestID = UUID()
     private var liveTextDebounceWorkItem: DispatchWorkItem?
     private var liveTextOCRToken: OCRRequestToken?
@@ -2252,9 +2253,15 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func toolbarDidTapDone() {
+        guard !isCompletingCopy else { return }
         guard let finalImg = renderedFinalImage(includeAnnotations: true) else { return }
+        isCompletingCopy = true
+        toolbar.setDoneEnabled(false)
         ImageExportHelper.copyToClipboardWhenReady(finalImg, scaleFactor: captured.scaleFactor) { [weak self] success in
             guard let self else { return }
+            guard !self.isDismissed else { return }
+            self.isCompletingCopy = false
+            self.toolbar.setDoneEnabled(true)
             if success {
                 self.onFinish?()
             } else {
