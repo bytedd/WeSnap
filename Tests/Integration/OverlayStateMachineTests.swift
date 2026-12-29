@@ -1,4 +1,5 @@
 import Cocoa
+import Carbon.HIToolbox
 
 enum OverlayStateMachineTests {
     @MainActor
@@ -336,6 +337,85 @@ enum OverlayStateMachineTests {
             expect(!overlay.hasBackgroundContent, "releaseHeavyResources must clear backgroundLayer contents")
             expect(!overlay.hasCommittedAnnotationsContent, "releaseHeavyResources must clear committedAnnotationsLayer contents")
             expect(!overlay.hasWatermarkContent, "releaseHeavyResources must clear watermarkLayer contents")
+        }
+
+        r.register(.integration, "CaptureOverlay: Cmd+Z / Shift+Cmd+Z shortcuts, Edit menu wiring & inline text undo isolation") {
+            // 1. Edit menu exposes standard Undo / Redo key equivalents routed up responder chain
+            let mainMenu = AppDelegate.makeMainMenu()
+            let editMenu = try require(mainMenu.item(withTitle: "编辑")?.submenu, "Main menu must contain Edit menu")
+            let undoMenuItem = try require(editMenu.items.first(where: { $0.title == "撤销" }), "Edit menu must contain Undo item")
+            let redoMenuItem = try require(editMenu.items.first(where: { $0.title == "重做" }), "Edit menu must contain Redo item")
+            expectEqual(undoMenuItem.keyEquivalent, "z")
+            expectEqual(undoMenuItem.keyEquivalentModifierMask, [.command])
+            expectEqual(undoMenuItem.action, NSSelectorFromString("undo:"))
+            expect(undoMenuItem.target == nil, "Undo menu item must target responder chain")
+            expectEqual(redoMenuItem.keyEquivalent, "z")
+            expectEqual(redoMenuItem.keyEquivalentModifierMask, [.command, .shift])
+            expectEqual(redoMenuItem.action, NSSelectorFromString("redo:"))
+            expect(redoMenuItem.target == nil, "Redo menu item must target responder chain")
+
+            // 2. Overlay window intercepts Cmd+Z / Shift+Cmd+Z via performKeyEquivalent
+            let img = makeCanvas(width: 800, height: 600, fill: .white)
+            let captured = CapturedScreen(
+                screenFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
+                displayID: 0,
+                cgImage: img,
+                scaleFactor: 2.0,
+                windowRects: []
+            )
+            let window = CaptureOverlayWindow(captured: captured)
+            defer {
+                (window.contentView as? CaptureOverlayView)?.releaseHeavyResources()
+                window.contentView = nil
+                window.close()
+            }
+            let overlay = try require(window.contentView as? CaptureOverlayView)
+            overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
+            overlay.commitAnnotationForTesting(.rectangle(rect: CGRect(x: 40, y: 40, width: 60, height: 40), color: .red, lineWidth: 2))
+            overlay.commitAnnotationForTesting(.arrow(start: CGPoint(x: 10, y: 10), end: CGPoint(x: 80, y: 80), color: .blue, lineWidth: 2))
+            expectEqual(overlay.currentAnnotations.count, 2)
+
+            let zEvent = { (modifiers: NSEvent.ModifierFlags) -> NSEvent in
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: modifiers,
+                    timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                    characters: "z", charactersIgnoringModifiers: "z",
+                    isARepeat: false, keyCode: UInt16(kVK_ANSI_Z)
+                )!
+            }
+
+            expect(window.performKeyEquivalent(with: zEvent([.command])), "Cmd+Z must be consumed by overlay window")
+            expectEqual(overlay.currentAnnotations.count, 1, "Cmd+Z must undo last added annotation like toolbar button")
+            expect(overlay.canRedoAnnotations)
+
+            expect(window.performKeyEquivalent(with: zEvent([.command, .shift])), "Shift+Cmd+Z must be consumed by overlay window")
+            expectEqual(overlay.currentAnnotations.count, 2, "Shift+Cmd+Z must redo the undone annotation")
+            expect(!overlay.canRedoAnnotations)
+
+            expect(!window.performKeyEquivalent(with: zEvent([.command, .option])), "Cmd+Option+Z must not trigger annotation undo")
+            expectEqual(overlay.currentAnnotations.count, 2)
+
+            // 3. Inline text editing uses isolated text undo stack without touching canvas annotations
+            overlay.beginTextEditorForTesting(at: CGPoint(x: 60, y: 60))
+            let tv = try require(overlay.currentActiveTextView, "Text editor must be active")
+            expect(tv.undoManager != nil, "Inline text editor must expose an UndoManager")
+            tv.insertText("hello", replacementRange: NSRange(location: 0, length: 0))
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+            expectEqual(tv.string, "hello")
+
+            expect(window.performKeyEquivalent(with: zEvent([.command])), "Cmd+Z during text editing must be consumed")
+            expectEqual(tv.string, "", "Cmd+Z during text editing must undo typed text")
+            expectEqual(overlay.currentAnnotations.count, 2, "Cmd+Z during text editing must NOT undo canvas annotations")
+
+            expect(window.performKeyEquivalent(with: zEvent([.command, .shift])), "Shift+Cmd+Z during text editing must be consumed")
+            expectEqual(tv.string, "hello", "Shift+Cmd+Z during text editing must redo typed text")
+
+            overlay.commitActiveTextEditor()
+            expect(overlay.currentActiveTextView == nil, "Committing text must close inline text editor")
+            expectEqual(overlay.currentAnnotations.count, 3, "Non-empty committed text must add one text annotation")
+
+            expect(window.performKeyEquivalent(with: zEvent([.command])), "Cmd+Z after committing text must be consumed")
+            expectEqual(overlay.currentAnnotations.count, 2, "After committing text, Cmd+Z removes the whole text annotation")
         }
     }
 }

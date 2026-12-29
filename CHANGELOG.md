@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- macOS 截图标注支持 `⌘Z` 撤销与 `⇧⌘Z` 重做快捷键（文字编辑期间优先撤销文本输入），并补充 CGEvent 实机快捷键端到端测试脚本（`scripts/run-undo-e2e.sh`）。
+
 ### Changed (UI)
 - macOS 设置主界面与菜单栏弹出面板使用 SwiftUI，保留 AppKit 截图、录屏、快捷键捕获等底层交互；水印采用双栏配置和实时位置预览。
 

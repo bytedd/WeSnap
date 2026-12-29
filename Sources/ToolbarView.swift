@@ -353,9 +353,9 @@ final class ToolbarView: NSView {
         stack.addArrangedSubview(makeDivider())
 
         // Editing & static-screenshot utility tools: Undo, Redo, OCR, Save, Pin
-        undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注", action: #selector(undoClicked))
+        undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注（⌘Z）", action: #selector(undoClicked))
         undoButton.setAccessibilityIdentifier("toolbar.undo")
-        redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注", action: #selector(redoClicked))
+        redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注（⇧⌘Z）", action: #selector(redoClicked))
         redoButton.setAccessibilityIdentifier("toolbar.redo")
         undoButton.isEnabled = false
         redoButton.isEnabled = false

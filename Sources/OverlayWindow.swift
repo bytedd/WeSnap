@@ -51,6 +51,29 @@ final class CaptureOverlayWindow: NSPanel {
         captureView.cancelOperation(sender)
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if event.keyCode == UInt16(kVK_ANSI_Z) {
+            if modifiers == [.command] {
+                captureView.handleUndoShortcut()
+                return true
+            }
+            if modifiers == [.command, .shift] {
+                captureView.handleRedoShortcut()
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc func undo(_ sender: Any?) {
+        captureView.handleUndoShortcut()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        captureView.handleRedoShortcut()
+    }
+
     func dismissOverlay() {
         let finishCallback = onDismiss
         onDismiss = nil
@@ -338,6 +361,13 @@ enum CaptureOverlayGeometry {
 /// 2. `dimMaskLayer` (even-odd CAShapeLayer)
 /// 3. `selectionClipLayer` -> `committedAnnotationsLayer` (cached offscreen annotations/mosaics)
 /// 4. `selectionClipLayer` -> `watermarkLayer` (cached rasterized watermark texture)
+/// Inline text editor with its own isolated undo stack so ⌘Z while typing never
+/// pops an unrelated canvas annotation (and vice versa once text is committed).
+private final class InlineAnnotationTextView: NSTextView {
+    private let textUndoManager = UndoManager()
+    override var undoManager: UndoManager? { textUndoManager }
+}
+
 private final class CaptureLayerHostView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
@@ -1057,6 +1087,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         liveTextPending = pending
     }
 
+    var currentActiveTextView: NSTextView? { activeTextView }
+
+    func beginTextEditorForTesting(at pt: CGPoint) {
+        beginTextEditor(at: pt)
+    }
+
     func commitAnnotationForTesting(_ item: AnnotationItem) {
         annotations.append(item)
         annotationBoundsCache.append(item.boundingRect())
@@ -1545,9 +1581,47 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if event.keyCode == UInt16(kVK_ANSI_Z), modifiers == [.command] || modifiers == [.command, .shift] {
+            if modifiers.contains(.shift) {
+                handleRedoShortcut()
+            } else {
+                handleUndoShortcut()
+            }
+            return
+        }
         if event.keyCode == UInt16(kVK_Escape), modifiers.isEmpty {
             cancelOperation(nil)
         }
+    }
+
+    @objc func undo(_ sender: Any?) {
+        handleUndoShortcut()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        handleRedoShortcut()
+    }
+
+    func handleUndoShortcut() {
+        if let tv = activeTextView {
+            if let um = tv.undoManager, um.canUndo {
+                um.undo()
+                resizeActiveTextViewToFit()
+            }
+            return
+        }
+        toolbarDidTapUndo()
+    }
+
+    func handleRedoShortcut() {
+        if let tv = activeTextView {
+            if let um = tv.undoManager, um.canRedo {
+                um.redo()
+                resizeActiveTextViewToFit()
+            }
+            return
+        }
+        toolbarDidTapRedo()
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -1619,7 +1693,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             bounds: bounds,
             fontSize: style.fontSize
         )
-        let tv = NSTextView(frame: frame)
+        let tv = InlineAnnotationTextView(frame: frame)
+        tv.allowsUndo = true
         tv.font = NSFont.systemFont(ofSize: style.fontSize, weight: .semibold)
         tv.textColor = style.color
         tv.insertionPointColor = style.color
@@ -1921,7 +1996,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
     }
 
-    private func commitActiveTextEditor() {
+    func commitActiveTextEditor() {
         guard let tv = activeTextView else { return }
         let text = CaptureOverlayGeometry.wrappedTextForStorage(from: tv)
             .trimmingCharacters(in: .whitespacesAndNewlines)

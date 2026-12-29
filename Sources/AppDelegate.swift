@@ -231,6 +231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Standard macOS application menu providing Command+Q quit and standard responder-chain Edit
     /// actions (Cut/Copy/Paste/Select All) so NSTextView / NSTextField editing works natively.
     private func setupMainMenu() {
+        NSApp.mainMenu = Self.makeMainMenu()
+    }
+
+    static func makeMainMenu() -> NSMenu {
         let mainMenu = NSMenu()
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
@@ -241,16 +245,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(quitItem)
         appMenuItem.submenu = appMenu
 
-        let editMenuItem = NSMenuItem()
+        let editMenuItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
         mainMenu.addItem(editMenuItem)
         let editMenu = NSMenu(title: "编辑")
+        let undoItem = NSMenuItem(title: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
+        undoItem.keyEquivalentModifierMask = [.command]
+        editMenu.addItem(undoItem)
+        let redoItem = NSMenuItem(title: "重做", action: NSSelectorFromString("redo:"), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
-        NSApp.mainMenu = mainMenu
+        return mainMenu
     }
 
     @objc func openPreferences() {
