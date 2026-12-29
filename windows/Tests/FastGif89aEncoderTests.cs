@@ -208,13 +208,7 @@ public sealed class FastGif89aEncoderTests
             using var img = Image.FromFile(path);
             var dim = new FrameDimension(img.FrameDimensionsList[0]);
             AssertFrameCount(img, dim, 61);
-            int totalCs = 0;
-            for (int i = 0; i < 61; i++)
-            {
-                img.SelectActiveFrame(dim, i);
-                var delay = img.GetPropertyItem(0x5100).Value!;
-                totalCs += BitConverter.ToInt32(delay, 0);
-            }
+            int totalCs = SumFrameDelaysCs(img, 61);
             // 61 * 83ms = 5063ms. Cumulative rounding should land on 506cs (5060ms),
             // not 61 independently-rounded 8cs delays (4880ms).
             Assert.InRange(totalCs, 505, 507);
@@ -240,13 +234,7 @@ public sealed class FastGif89aEncoderTests
             using var img = Image.FromFile(path);
             var dim = new FrameDimension(img.FrameDimensionsList[0]);
             AssertFrameCount(img, dim, 10);
-            int totalCs = 0;
-            for (int i = 0; i < 10; i++)
-            {
-                img.SelectActiveFrame(dim, i);
-                var delay = img.GetPropertyItem(0x5100).Value!;
-                totalCs += BitConverter.ToInt32(delay, 0);
-            }
+            int totalCs = SumFrameDelaysCs(img, 10);
             Assert.Equal(100, totalCs);
         });
     }
@@ -282,6 +270,21 @@ public sealed class FastGif89aEncoderTests
                 $"Change from a skipped frame must be included in the next emitted frame, got {blue}");
             Assert.True(red.R > 220 && red.B < 30, $"New change in the emitted frame must be present, got {red}");
         });
+    }
+
+    private static int SumFrameDelaysCs(Image img, int frameCount)
+    {
+        // GIF FrameDelay (0x5100) is an array of 32-bit centisecond values, one per frame.
+        var item = img.GetPropertyItem(0x5100)
+            ?? throw new InvalidDataException("GIF frame delay metadata is missing.");
+        var delays = item.Value
+            ?? throw new InvalidDataException("GIF frame delay metadata has no value.");
+        Assert.Equal(frameCount * sizeof(int), delays.Length);
+
+        int totalCs = 0;
+        for (int i = 0; i < frameCount; i++)
+            totalCs += BitConverter.ToInt32(delays, i * sizeof(int));
+        return totalCs;
     }
 
     private static void AssertFrameCount(Image img, FrameDimension dim, int expected)
