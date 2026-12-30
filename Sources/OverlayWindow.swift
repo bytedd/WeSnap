@@ -95,6 +95,7 @@ private enum DragMode {
     case resizingSelection(handle: ResizeHandle, originalRect: CGRect)
     case drawingAnnotation(startPoint: CGPoint)
     case movingAnnotation(index: Int, startPoint: CGPoint, originalItem: AnnotationItem)
+    case adjustingAnnotationHandle(index: Int, handle: AnnotationHandle, originalItem: AnnotationItem)
     case movingWatermark(startPoint: CGPoint, initialCenterNorm: CGPoint)
     case resizingWatermark(initialScale: CGFloat, center: CGPoint, initialDist: CGFloat)
     case selectingText(anchorNorm: CGPoint)
@@ -420,7 +421,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private enum UndoCommand {
         case add(AnnotationItem)
-        case move(index: Int, from: AnnotationItem, to: AnnotationItem)
+        case update(index: Int, from: AnnotationItem, to: AnnotationItem)
+        case remove(index: Int, item: AnnotationItem)
     }
 
     private var activeTool: AnnotationTool = .none
@@ -431,6 +433,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private var redoStack: [UndoCommand] = []
     private var draftAnnotation: AnnotationItem?
     private var hoveredAnnotationIndex: Int?
+    private var hoveredAnnotationHandle: AnnotationHandle?
     private var isAnnotationDragEnabled: Bool { AppSettings.shared.isAnnotationDragEnabled }
     private var isWatermarkEditMode: Bool = false
     private var watermarkOverride = WatermarkSessionOverride()
@@ -444,6 +447,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private var mosaicCacheSolidMode: Bool = false
     private var activeTextView: NSTextView?
     private var activeTextOrigin: CGPoint?
+    private var editingTextAnnotationIndex: Int?
+    private var editingTextOriginalItem: AnnotationItem?
+    private var activeTextFontSize: CGFloat = AnnotationStyle.default.fontSize
+    private var activeTextColor: NSColor = AnnotationStyle.default.color
+    private var contextMenuTargetIndex: Int?
 
     private let toolbar = ToolbarView()
     private var ocrSidePanel: OCRSidePanelView?
@@ -603,6 +611,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         activeTextView?.removeFromSuperview()
         activeTextView = nil
         activeTextOrigin = nil
+        editingTextAnnotationIndex = nil
+        editingTextOriginalItem = nil
+        contextMenuTargetIndex = nil
         ocrSidePanel?.cancelActiveOCR()
         ocrSidePanel?.removeFromSuperview()
         ocrSidePanel = nil
@@ -613,6 +624,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         redoStack.removeAll()
         draftAnnotation = nil
         hoveredAnnotationIndex = nil
+        hoveredAnnotationHandle = nil
         movingAnnotationIndex = nil
         selectionRect = nil
         dragMode = .none
@@ -943,8 +955,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             }
             if let hoverIdx = hoveredAnnotationIndex,
                annotations.indices.contains(hoverIdx),
-               draftAnnotation == nil {
-                drawAnnotationHoverOverlay(for: annotations[hoverIdx], in: ctx)
+               draftAnnotation == nil,
+               activeTextView == nil {
+                drawAnnotationHoverOverlay(for: annotations[hoverIdx], hoveredHandle: hoveredAnnotationHandle, in: ctx)
             }
             if shouldShowWatermarkInOverlay && isWatermarkEditMode {
                 let wmCfg = AppSettings.shared.watermarkConfig
@@ -996,10 +1009,10 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         ctx.restoreGState()
     }
 
-    private func drawAnnotationHoverOverlay(for item: AnnotationItem, in ctx: CGContext) {
+    private func drawAnnotationHoverOverlay(for item: AnnotationItem, hoveredHandle: AnnotationHandle?, in ctx: CGContext) {
         ctx.saveGState()
         if case .text = item {
-            let box = item.boundingRect().insetBy(dx: -4, dy: -3)
+            let box = item.boundingRect().insetBy(dx: -4, dy: -2)
             let dashed = CGPath(roundedRect: box, cornerWidth: 4, cornerHeight: 4, transform: nil)
             ctx.addPath(dashed)
             ctx.setStrokeColor(weChatGreen.withAlphaComponent(0.85).cgColor)
@@ -1009,41 +1022,74 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             ctx.setLineDash(phase: 0, lengths: [])
         }
 
-        let dotR: CGFloat = 4.5
-        for pt in item.hoverHandles() {
-            let dotRect = CGRect(x: pt.x - dotR, y: pt.y - dotR, width: dotR * 2, height: dotR * 2)
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.fillEllipse(in: dotRect)
-            ctx.setStrokeColor(weChatGreen.cgColor)
-            ctx.setLineWidth(1.8)
-            ctx.strokeEllipse(in: dotRect)
+        let editable = item.editableHandles()
+        if !editable.isEmpty {
+            for entry in editable {
+                let isHot = (hoveredHandle == entry.handle)
+                let dotR: CGFloat = isHot ? 5.5 : 4.5
+                let dotRect = CGRect(x: entry.point.x - dotR, y: entry.point.y - dotR, width: dotR * 2, height: dotR * 2)
+                ctx.setFillColor((isHot ? weChatGreen : NSColor.white).cgColor)
+                ctx.fillEllipse(in: dotRect)
+                ctx.setStrokeColor((isHot ? NSColor.white : weChatGreen).cgColor)
+                ctx.setLineWidth(1.8)
+                ctx.strokeEllipse(in: dotRect)
+            }
+        } else {
+            let dotR: CGFloat = 4.5
+            for pt in item.hoverHandles() {
+                let dotRect = CGRect(x: pt.x - dotR, y: pt.y - dotR, width: dotR * 2, height: dotR * 2)
+                ctx.setFillColor(NSColor.white.cgColor)
+                ctx.fillEllipse(in: dotRect)
+                ctx.setStrokeColor(weChatGreen.cgColor)
+                ctx.setLineWidth(1.8)
+                ctx.strokeEllipse(in: dotRect)
+            }
         }
         ctx.restoreGState()
+    }
+
+    /// Visual z-order matching `AnnotationRenderer.drawAnnotations`: ordinary marks on top,
+    /// then solid masks, then pixel mosaics, with most recently created winning within each layer.
+    private func orderedAnnotationIndices() -> [Int] {
+        annotations.indices.reversed().filter { idx in
+            switch annotations[idx] {
+            case .mosaic, .solidMask: return false
+            default: return true
+            }
+        } +
+        annotations.indices.reversed().filter { idx in
+            if case .solidMask = annotations[idx] { return true }
+            return false
+        } +
+        annotations.indices.reversed().filter { idx in
+            if case .mosaic = annotations[idx] { return true }
+            return false
+        }
+    }
+
+    func hitTestAnnotationHandle(at pt: CGPoint) -> (index: Int, handle: AnnotationHandle)? {
+        guard isAnnotationDragEnabled, activeTextView == nil else { return nil }
+        if let hoveredIdx = hoveredAnnotationIndex,
+           annotations.indices.contains(hoveredIdx),
+           let handle = annotations[hoveredIdx].hitTestHandle(point: pt) {
+            return (hoveredIdx, handle)
+        }
+        let hasValidCache = (annotationBoundsCache.count == annotations.count)
+        for idx in orderedAnnotationIndices() {
+            if hasValidCache && !annotationBoundsCache[idx].insetBy(dx: -24, dy: -24).contains(pt) {
+                continue
+            }
+            if let handle = annotations[idx].hitTestHandle(point: pt) {
+                return (idx, handle)
+            }
+        }
+        return nil
     }
 
     func hitTestAnnotation(at pt: CGPoint) -> Int? {
         guard isAnnotationDragEnabled, activeTextView == nil else { return nil }
         let hasValidCache = (annotationBoundsCache.count == annotations.count)
-        // Match AnnotationRenderer.drawAnnotations: ordinary marks are on top,
-        // then solid masks, then pixel mosaics. Within each layer the most
-        // recently created item wins. Using creation order alone would allow a
-        // visually buried mask to steal drags from the annotation above it.
-        let orderedIndices =
-            annotations.indices.reversed().filter { idx in
-                switch annotations[idx] {
-                case .mosaic, .solidMask: return false
-                default: return true
-                }
-            } +
-            annotations.indices.reversed().filter { idx in
-                if case .solidMask = annotations[idx] { return true }
-                return false
-            } +
-            annotations.indices.reversed().filter { idx in
-                if case .mosaic = annotations[idx] { return true }
-                return false
-            }
-        for idx in orderedIndices {
+        for idx in orderedAnnotationIndices() {
             if hasValidCache && !annotationBoundsCache[idx].insetBy(dx: -24, dy: -24).contains(pt) {
                 continue
             }
@@ -1078,6 +1124,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         annotations = items
         annotationBoundsCache = items.map { $0.boundingRect() }
         hoveredAnnotationIndex = nil
+        hoveredAnnotationHandle = nil
         movingAnnotationIndex = nil
         rebuildCommittedAnnotationsLayer()
         invalidateInteractiveOverlay()
@@ -1088,6 +1135,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     var currentActiveTextView: NSTextView? { activeTextView }
+    var currentHoveredAnnotationIndex: Int? { hoveredAnnotationIndex }
+    var currentHoveredAnnotationHandle: AnnotationHandle? { hoveredAnnotationHandle }
+    var currentLastCursor: NSCursor? { lastCursor }
 
     func beginTextEditorForTesting(at pt: CGPoint) {
         beginTextEditor(at: pt)
@@ -1111,8 +1161,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         if annotationBoundsCache.indices.contains(index) {
             annotationBoundsCache[index] = moved.boundingRect()
         }
-        if moved.boundingRect() != original.boundingRect() {
-            undoStack.append(.move(index: index, from: original, to: moved))
+        if moved != original {
+            undoStack.append(.update(index: index, from: original, to: moved))
             redoStack.removeAll()
             toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
         }
@@ -1217,8 +1267,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         if (!toolbar.isHidden && toolbar.frame.contains(pt))
             || (ocrSidePanel?.frame.contains(pt) == true)
             || (copyTextPillButton?.frame.contains(pt) == true) {
-            if hoveredAnnotationIndex != nil {
+            if hoveredAnnotationIndex != nil || hoveredAnnotationHandle != nil {
                 hoveredAnnotationIndex = nil
+                hoveredAnnotationHandle = nil
                 invalidateInteractiveOverlay()
             }
             setCursorIfNeeded(.arrow)
@@ -1251,13 +1302,20 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
 
         let isOverResizeHandle = (activeTool == .none && hitHandle(at: pt, in: rect) != nil)
-        let newHoveredIdx: Int? = (!isOverResizeHandle && rect.contains(pt)) ? hitTestAnnotation(at: pt) : nil
-        if newHoveredIdx != hoveredAnnotationIndex {
+        let handleHit: (index: Int, handle: AnnotationHandle)? = (!isOverResizeHandle && rect.insetBy(dx: -10, dy: -10).contains(pt))
+            ? hitTestAnnotationHandle(at: pt)
+            : nil
+        let newHoveredIdx: Int? = handleHit?.index ?? ((!isOverResizeHandle && rect.contains(pt)) ? hitTestAnnotation(at: pt) : nil)
+        let newHoveredHandle: AnnotationHandle? = handleHit?.handle
+        if newHoveredIdx != hoveredAnnotationIndex || newHoveredHandle != hoveredAnnotationHandle {
             hoveredAnnotationIndex = newHoveredIdx
+            hoveredAnnotationHandle = newHoveredHandle
             invalidateInteractiveOverlay()
         }
 
         if isOverResizeHandle {
+            setCursorIfNeeded(.crosshair)
+        } else if newHoveredHandle != nil {
             setCursorIfNeeded(.crosshair)
         } else if newHoveredIdx != nil {
             setCursorIfNeeded(.openHand)
@@ -1323,6 +1381,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
             if activeTool == .none, let handle = hitHandle(at: pt, in: rect) {
                 hoveredAnnotationIndex = nil
+                hoveredAnnotationHandle = nil
                 clearLiveTextSelection()
                 dismissOCRSidePanel()
                 dragMode = .resizingSelection(handle: handle, originalRect: rect)
@@ -1330,11 +1389,37 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 return
             }
 
-            // Grab & reposition any existing annotation (works both with active tool or pointer mode)
+            // Direct handle manipulation takes precedence over whole-item move (arrow head/tail, text corners)
+            if rect.insetBy(dx: -10, dy: -10).contains(pt), let handleHit = hitTestAnnotationHandle(at: pt) {
+                dismissOCRSidePanel()
+                clearLiveTextSelection()
+                hoveredAnnotationIndex = handleHit.index
+                hoveredAnnotationHandle = handleHit.handle
+                movingAnnotationIndex = handleHit.index
+                rebuildCommittedAnnotationsLayer(excludingIndex: handleHit.index)
+                dragMode = .adjustingAnnotationHandle(
+                    index: handleHit.index,
+                    handle: handleHit.handle,
+                    originalItem: annotations[handleHit.index]
+                )
+                setCursorIfNeeded(.crosshair)
+                invalidateInteractiveOverlay()
+                return
+            }
+
+            // Double-click existing text body to re-edit inline; single-click/drag moves the annotation
             if rect.contains(pt), let hitIdx = hitTestAnnotation(at: pt) {
                 dismissOCRSidePanel()
                 clearLiveTextSelection()
+                if event.clickCount == 2, case .text = annotations[hitIdx] {
+                    hoveredAnnotationIndex = nil
+                    hoveredAnnotationHandle = nil
+                    beginEditingExistingTextAnnotation(at: hitIdx)
+                    invalidateInteractiveOverlay()
+                    return
+                }
                 hoveredAnnotationIndex = hitIdx
+                hoveredAnnotationHandle = nil
                 movingAnnotationIndex = hitIdx
                 rebuildCommittedAnnotationsLayer(excludingIndex: hitIdx)
                 dragMode = .movingAnnotation(index: hitIdx, startPoint: pt, originalItem: annotations[hitIdx])
@@ -1346,6 +1431,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             if activeTool != .none {
                 guard rect.contains(pt) else { return }
                 hoveredAnnotationIndex = nil
+                hoveredAnnotationHandle = nil
                 clearLiveTextSelection()
                 if activeTool == .text {
                     beginTextEditor(at: pt)
@@ -1458,7 +1544,29 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 annotationBoundsCache[index] = moved.boundingRect()
             }
             hoveredAnnotationIndex = index
+            hoveredAnnotationHandle = nil
             setCursorIfNeeded(.closedHand)
+            invalidateInteractiveOverlay()
+
+        case .adjustingAnnotationHandle(let index, let handle, let originalItem):
+            guard annotations.indices.contains(index) else { break }
+            let targetPt: CGPoint
+            if case .arrow = originalItem, let rect = selectionRect?.standardized {
+                targetPt = CGPoint(
+                    x: max(rect.minX, min(rect.maxX, pt.x)),
+                    y: max(rect.minY, min(rect.maxY, pt.y))
+                )
+            } else {
+                targetPt = pt
+            }
+            let updated = originalItem.adjustingHandle(handle, to: targetPt)
+            annotations[index] = updated
+            if annotationBoundsCache.indices.contains(index) {
+                annotationBoundsCache[index] = updated.boundingRect()
+            }
+            hoveredAnnotationIndex = index
+            hoveredAnnotationHandle = handle
+            setCursorIfNeeded(.crosshair)
             invalidateInteractiveOverlay()
 
         case .movingWatermark(let startPoint, let initialCenterNorm):
@@ -1542,8 +1650,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         case .movingAnnotation(let index, _, let originalItem):
             if annotations.indices.contains(index) {
                 let finalItem = annotations[index]
-                if finalItem.boundingRect() != originalItem.boundingRect() {
-                    undoStack.append(.move(index: index, from: originalItem, to: finalItem))
+                if finalItem != originalItem {
+                    undoStack.append(.update(index: index, from: originalItem, to: finalItem))
                     redoStack.removeAll()
                     toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
                 }
@@ -1552,6 +1660,28 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             rebuildCommittedAnnotationsLayer()
             dragMode = .none
             if !privacyMasks.isEmpty { refreshOCRForPrivacyChange() }
+            if let rect = selectionRect {
+                updateCursorForSelection(at: currentMousePoint, in: rect)
+            }
+            invalidateInteractiveOverlay()
+
+        case .adjustingAnnotationHandle(let index, _, let originalItem):
+            if annotations.indices.contains(index) {
+                let finalItem = annotations[index]
+                if !finalItem.isMeaningful {
+                    annotations[index] = originalItem
+                    if annotationBoundsCache.indices.contains(index) {
+                        annotationBoundsCache[index] = originalItem.boundingRect()
+                    }
+                } else if finalItem != originalItem {
+                    undoStack.append(.update(index: index, from: originalItem, to: finalItem))
+                    redoStack.removeAll()
+                    toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+                }
+            }
+            movingAnnotationIndex = nil
+            rebuildCommittedAnnotationsLayer()
+            dragMode = .none
             if let rect = selectionRect {
                 updateCursorForSelection(at: currentMousePoint, in: rect)
             }
@@ -1685,21 +1815,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
     }
 
-    private func beginTextEditor(at pt: CGPoint) {
-        commitActiveTextEditor()
-        let frame = CaptureOverlayGeometry.textEditorFrame(
-            at: pt,
-            selectionRect: selectionRect,
-            bounds: bounds,
-            fontSize: style.fontSize
-        )
-        let tv = InlineAnnotationTextView(frame: frame)
+    private func configureInlineTextView(_ tv: InlineAnnotationTextView, fontSize: CGFloat, textColor: NSColor) {
         tv.allowsUndo = true
-        tv.font = NSFont.systemFont(ofSize: style.fontSize, weight: .semibold)
-        tv.textColor = style.color
-        tv.insertionPointColor = style.color
+        tv.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        tv.textColor = textColor
+        tv.insertionPointColor = textColor
         tv.drawsBackground = true
-        applyTextEditorContrastBackground(to: tv, textColor: style.color)
+        applyTextEditorContrastBackground(to: tv, textColor: textColor)
         tv.wantsLayer = true
         tv.layer?.borderColor = weChatGreen.cgColor
         tv.layer?.borderWidth = 1.2
@@ -1708,10 +1830,57 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         tv.isVerticallyResizable = true
         tv.isHorizontallyResizable = false
         tv.delegate = self
+    }
+
+    private func beginTextEditor(at pt: CGPoint) {
+        commitActiveTextEditor()
+        editingTextAnnotationIndex = nil
+        editingTextOriginalItem = nil
+        activeTextFontSize = style.fontSize
+        activeTextColor = style.color
+        let frame = CaptureOverlayGeometry.textEditorFrame(
+            at: pt,
+            selectionRect: selectionRect,
+            bounds: bounds,
+            fontSize: activeTextFontSize
+        )
+        let tv = InlineAnnotationTextView(frame: frame)
+        configureInlineTextView(tv, fontSize: activeTextFontSize, textColor: activeTextColor)
         addSubview(tv)
         window?.makeFirstResponder(tv)
         activeTextView = tv
         activeTextOrigin = pt
+    }
+
+    private func beginEditingExistingTextAnnotation(at index: Int) {
+        guard annotations.indices.contains(index),
+              case .text(let origin, let text, let color, let fontSize) = annotations[index] else { return }
+        commitActiveTextEditor()
+        editingTextAnnotationIndex = index
+        editingTextOriginalItem = annotations[index]
+        activeTextFontSize = fontSize
+        activeTextColor = color
+
+        let selection = selectionRect?.standardized ?? bounds
+        let inset: CGFloat = 4
+        let existingBox = annotations[index].boundingRect()
+        let availableW = max(1, selection.width - inset * 2)
+        let desiredW = min(availableW, max(min(140, availableW), existingBox.width + 24))
+        let clampedX = max(selection.minX + inset, min(origin.x - inset, selection.maxX - inset - desiredW))
+        let desiredH = max(1, min(selection.height, max(fontSize + 14, existingBox.height + 10)))
+        let clampedY = max(selection.minY, min(origin.y - inset, selection.maxY - desiredH))
+        let frame = NSRect(x: clampedX, y: clampedY, width: desiredW, height: desiredH)
+
+        rebuildCommittedAnnotationsLayer(excludingIndex: index)
+        let tv = InlineAnnotationTextView(frame: frame)
+        configureInlineTextView(tv, fontSize: fontSize, textColor: color)
+        tv.string = text
+        tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        addSubview(tv)
+        window?.makeFirstResponder(tv)
+        activeTextView = tv
+        activeTextOrigin = origin
+        resizeActiveTextViewToFit()
     }
 
     private func applyTextEditorContrastBackground(to tv: NSTextView, textColor: NSColor) {
@@ -1724,14 +1893,23 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func resizeActiveTextViewToFit() {
         guard let tv = activeTextView, let layoutManager = tv.layoutManager, let container = tv.textContainer else { return }
-        layoutManager.ensureLayout(for: container)
-        let used = layoutManager.usedRect(for: container)
         let selection = selectionRect?.standardized ?? bounds
         let inset: CGFloat = 4
         let availW = max(1, selection.maxX - inset - tv.frame.minX)
         let minW = min(140, availW)
-        let newW = min(availW, max(minW, min(220, used.width + 24)))
-        let newH = max(1, min(selection.height, max(style.fontSize + 14, used.height + 10)))
+        let maxPreferredW = (editingTextAnnotationIndex != nil) ? availW : min(220, availW)
+        let font = tv.font ?? NSFont.systemFont(ofSize: activeTextFontSize, weight: .semibold)
+        let naturalTextW = tv.string.isEmpty
+            ? 0
+            : (tv.string as NSString).size(withAttributes: [.font: font]).width
+        let targetW = min(availW, max(minW, min(maxPreferredW, naturalTextW + 24)))
+        if abs(tv.frame.width - targetW) > 1 {
+            tv.frame.size.width = targetW
+        }
+        layoutManager.ensureLayout(for: container)
+        let used = layoutManager.usedRect(for: container)
+        let newW = min(availW, max(minW, min(maxPreferredW, max(naturalTextW, used.width) + 24)))
+        let newH = max(1, min(selection.height, max(activeTextFontSize + 14, used.height + 10)))
         if abs(tv.frame.width - newW) > 1 || abs(tv.frame.height - newH) > 1 {
             let topY = tv.frame.maxY
             tv.frame = NSRect(
@@ -1763,14 +1941,15 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     override func rightMouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        // Right-clicking toolbar/side-panel chrome must not bubble into the
-        // overlay's "clear selection" gesture and destroy the user's marks.
+        // Right-clicking toolbar/side-panel chrome must not trigger overlay gestures.
         if (!toolbar.isHidden && toolbar.frame.contains(pt))
             || (ocrSidePanel?.frame.contains(pt) == true)
             || (copyTextPillButton?.frame.contains(pt) == true) {
             return
         }
-        if case .movingAnnotation(let index, _, let originalItem) = dragMode {
+        switch dragMode {
+        case .movingAnnotation(let index, _, let originalItem),
+             .adjustingAnnotationHandle(let index, _, let originalItem):
             if annotations.indices.contains(index) {
                 annotations[index] = originalItem
                 if annotationBoundsCache.indices.contains(index) {
@@ -1778,6 +1957,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 }
             }
             movingAnnotationIndex = nil
+            hoveredAnnotationHandle = nil
             rebuildCommittedAnnotationsLayer()
             dragMode = .none
             if let rect = selectionRect {
@@ -1785,6 +1965,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             }
             invalidateInteractiveOverlay()
             return
+        default:
+            break
         }
         if activeTextView != nil {
             commitActiveTextEditor()
@@ -1799,38 +1981,111 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             dismissOCRSidePanel()
             return
         }
-        if selectionRect != nil {
-            dragMode = .none
-            draftAnnotation = nil
-            selectionRect = nil
-            // Refresh the hovered window for the pointer's current location so
-            // the next click locks what is actually under the cursor instead of
-            // an unrelated window highlighted before the selection existed.
-            hoveredWindowRect = captured.windowRects.first(where: { $0.contains(pt) })
-            resetLiveTextLayout()
-            annotations.removeAll()
-            annotationBoundsCache.removeAll()
-            undoStack.removeAll()
-            redoStack.removeAll()
-            hoveredAnnotationIndex = nil
-            movingAnnotationIndex = nil
-            activeTool = .none
-            isWatermarkEditMode = false
-            watermarkOverride = WatermarkSessionOverride()
-            watermarkRasterKey = nil
-            watermarkLayer.contents = nil
-            if toolbar.activeTool != .none {
-                toolbar.selectTool(.none)
+        if let rect = selectionRect {
+            // Right-clicking any movable annotation (body or handle) opens Copy / Delete context menu.
+            if let handleHit = (rect.insetBy(dx: -10, dy: -10).contains(pt) ? hitTestAnnotationHandle(at: pt) : nil) {
+                hoveredAnnotationIndex = handleHit.index
+                hoveredAnnotationHandle = handleHit.handle
+                invalidateInteractiveOverlay()
+                showAnnotationContextMenu(for: handleHit.index, with: event)
+            } else if rect.contains(pt), let hitIdx = hitTestAnnotation(at: pt) {
+                hoveredAnnotationIndex = hitIdx
+                hoveredAnnotationHandle = nil
+                invalidateInteractiveOverlay()
+                showAnnotationContextMenu(for: hitIdx, with: event)
             }
-            toolbar.setWatermarkEditEnabled(false)
-            toolbar.setUndoRedoEnabled(canUndo: false, canRedo: false)
-            toolbar.isHidden = true
-            rebuildCommittedAnnotationsLayer()
-            syncSceneLayers(allowWatermarkRasterize: false)
-            invalidateInteractiveOverlay()
+            // Once a selection is established, right-clicking empty space is strictly disabled
+            // to prevent accidental loss of annotations or selection (use Esc or Cancel to exit).
+            return
         } else {
             toolbarDidTapCancel()
         }
+    }
+
+    // MARK: - Annotation Context Menu (Duplicate / Delete)
+
+    func makeAnnotationContextMenu(for index: Int) -> NSMenu {
+        contextMenuTargetIndex = index
+        let menu = NSMenu(title: "标注操作")
+        let duplicateItem = NSMenuItem(
+            title: "复制",
+            action: #selector(contextMenuDuplicateAnnotation(_:)),
+            keyEquivalent: ""
+        )
+        duplicateItem.target = self
+        duplicateItem.representedObject = index
+        menu.addItem(duplicateItem)
+
+        let deleteItem = NSMenuItem(
+            title: "删除",
+            action: #selector(contextMenuDeleteAnnotation(_:)),
+            keyEquivalent: ""
+        )
+        deleteItem.target = self
+        deleteItem.representedObject = index
+        menu.addItem(deleteItem)
+        return menu
+    }
+
+    private func showAnnotationContextMenu(for index: Int, with event: NSEvent) {
+        let menu = makeAnnotationContextMenu(for: index)
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func contextMenuDuplicateAnnotation(_ sender: NSMenuItem) {
+        guard let idx = (sender.representedObject as? Int) ?? contextMenuTargetIndex else { return }
+        contextMenuTargetIndex = nil
+        duplicateAnnotation(at: idx)
+    }
+
+    @objc private func contextMenuDeleteAnnotation(_ sender: NSMenuItem) {
+        guard let idx = (sender.representedObject as? Int) ?? contextMenuTargetIndex else { return }
+        contextMenuTargetIndex = nil
+        deleteAnnotation(at: idx)
+    }
+
+    func duplicateAnnotation(at index: Int) {
+        guard annotations.indices.contains(index) else { return }
+        let cloned = annotations[index].duplicated(within: selectionRect)
+        let isPrivacyMask: Bool
+        switch cloned {
+        case .mosaic, .solidMask: isPrivacyMask = true
+        default: isPrivacyMask = false
+        }
+        annotations.append(cloned)
+        annotationBoundsCache.append(cloned.boundingRect())
+        undoStack.append(.add(cloned))
+        redoStack.removeAll()
+        hoveredAnnotationIndex = annotations.count - 1
+        hoveredAnnotationHandle = nil
+        toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+        rebuildCommittedAnnotationsLayer()
+        if isPrivacyMask { refreshOCRForPrivacyChange() }
+        invalidateInteractiveOverlay()
+    }
+
+    func deleteAnnotation(at index: Int) {
+        guard annotations.indices.contains(index) else { return }
+        let removed = annotations.remove(at: index)
+        if annotationBoundsCache.indices.contains(index) {
+            annotationBoundsCache.remove(at: index)
+        }
+        let wasPrivacyMask: Bool
+        switch removed {
+        case .mosaic, .solidMask: wasPrivacyMask = true
+        default: wasPrivacyMask = false
+        }
+        undoStack.append(.remove(index: index, item: removed))
+        redoStack.removeAll()
+        hoveredAnnotationIndex = nil
+        hoveredAnnotationHandle = nil
+        toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+        rebuildCommittedAnnotationsLayer()
+        if wasPrivacyMask { refreshOCRForPrivacyChange() }
+        if let rect = selectionRect {
+            updateCursorForSelection(at: currentMousePoint, in: rect)
+        }
+        invalidateInteractiveOverlay()
     }
 
     // MARK: - Live-Text Background OCR & Direct Image Selection (P0-3)
@@ -2001,13 +2256,46 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         let text = CaptureOverlayGeometry.wrappedTextForStorage(from: tv)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let origin = CGPoint(x: tv.frame.minX + 4, y: tv.frame.minY + 4)
+        let editingIdx = editingTextAnnotationIndex
+        let originalItem = editingTextOriginalItem
+        let committedFontSize = activeTextFontSize
+        let committedColor = activeTextColor
+
         tv.removeFromSuperview()
         activeTextView = nil
         activeTextOrigin = nil
+        editingTextAnnotationIndex = nil
+        editingTextOriginalItem = nil
         window?.makeFirstResponder(self)
 
+        if let idx = editingIdx, let original = originalItem, annotations.indices.contains(idx) {
+            if !text.isEmpty {
+                let updated = AnnotationItem.text(origin: origin, text: text, color: committedColor, fontSize: committedFontSize)
+                annotations[idx] = updated
+                if annotationBoundsCache.indices.contains(idx) {
+                    annotationBoundsCache[idx] = updated.boundingRect()
+                }
+                if updated != original {
+                    undoStack.append(.update(index: idx, from: original, to: updated))
+                    redoStack.removeAll()
+                    toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+                }
+            } else {
+                annotations.remove(at: idx)
+                if annotationBoundsCache.indices.contains(idx) {
+                    annotationBoundsCache.remove(at: idx)
+                }
+                undoStack.append(.remove(index: idx, item: original))
+                redoStack.removeAll()
+                toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+            }
+            rebuildCommittedAnnotationsLayer()
+            invalidateInteractiveOverlay()
+            return
+        }
+
         if !text.isEmpty {
-            let item = AnnotationItem.text(origin: origin, text: text, color: style.color, fontSize: style.fontSize)
+            let item = AnnotationItem.text(origin: origin, text: text, color: committedColor, fontSize: committedFontSize)
             annotations.append(item)
             annotationBoundsCache.append(item.boundingRect())
             undoStack.append(.add(item))
@@ -2023,6 +2311,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         tv.removeFromSuperview()
         activeTextView = nil
         activeTextOrigin = nil
+        editingTextAnnotationIndex = nil
+        editingTextOriginalItem = nil
         window?.makeFirstResponder(self)
     }
 
@@ -2112,10 +2402,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             ensureMosaicCache(for: style.mosaicBlockSize)
         }
         if let tv = activeTextView {
-            tv.font = NSFont.systemFont(ofSize: style.fontSize, weight: .semibold)
-            tv.textColor = style.color
-            tv.insertionPointColor = style.color
-            applyTextEditorContrastBackground(to: tv, textColor: style.color)
+            activeTextFontSize = style.fontSize
+            activeTextColor = style.color
+            tv.font = NSFont.systemFont(ofSize: activeTextFontSize, weight: .semibold)
+            tv.textColor = activeTextColor
+            tv.insertionPointColor = activeTextColor
+            applyTextEditorContrastBackground(to: tv, textColor: activeTextColor)
             resizeActiveTextViewToFit()
         }
     }
@@ -2125,10 +2417,21 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         toolbar.setAnnotationDragEnabled(enabled)
         if !enabled {
             hoveredAnnotationIndex = nil
-            if case .movingAnnotation = dragMode {
+            hoveredAnnotationHandle = nil
+            switch dragMode {
+            case .movingAnnotation(let index, _, let originalItem),
+                 .adjustingAnnotationHandle(let index, _, let originalItem):
+                if annotations.indices.contains(index) {
+                    annotations[index] = originalItem
+                    if annotationBoundsCache.indices.contains(index) {
+                        annotationBoundsCache[index] = originalItem.boundingRect()
+                    }
+                }
                 movingAnnotationIndex = nil
                 rebuildCommittedAnnotationsLayer()
                 dragMode = .none
+            default:
+                break
             }
         }
         if let rect = selectionRect {
@@ -2219,16 +2522,22 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             guard !annotations.isEmpty else { return }
             annotations.removeLast()
             if !annotationBoundsCache.isEmpty { annotationBoundsCache.removeLast() }
-        case .move(let index, let from, _):
+        case .update(let index, let from, _):
             if annotations.indices.contains(index) {
                 annotations[index] = from
                 if annotationBoundsCache.indices.contains(index) {
                     annotationBoundsCache[index] = from.boundingRect()
                 }
             }
+        case .remove(let index, let item):
+            let clampedIdx = max(0, min(index, annotations.count))
+            annotations.insert(item, at: clampedIdx)
+            let cacheIdx = max(0, min(clampedIdx, annotationBoundsCache.count))
+            annotationBoundsCache.insert(item.boundingRect(), at: cacheIdx)
         }
         redoStack.append(cmd)
         hoveredAnnotationIndex = nil
+        hoveredAnnotationHandle = nil
         toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
         rebuildCommittedAnnotationsLayer()
         refreshOCRForPrivacyChange()
@@ -2242,16 +2551,24 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         case .add(let item):
             annotations.append(item)
             annotationBoundsCache.append(item.boundingRect())
-        case .move(let index, _, let to):
+        case .update(let index, _, let to):
             if annotations.indices.contains(index) {
                 annotations[index] = to
                 if annotationBoundsCache.indices.contains(index) {
                     annotationBoundsCache[index] = to.boundingRect()
                 }
             }
+        case .remove(let index, _):
+            if annotations.indices.contains(index) {
+                annotations.remove(at: index)
+            }
+            if annotationBoundsCache.indices.contains(index) {
+                annotationBoundsCache.remove(at: index)
+            }
         }
         undoStack.append(cmd)
         hoveredAnnotationIndex = nil
+        hoveredAnnotationHandle = nil
         toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
         rebuildCommittedAnnotationsLayer()
         refreshOCRForPrivacyChange()

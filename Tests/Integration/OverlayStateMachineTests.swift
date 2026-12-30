@@ -321,13 +321,16 @@ enum OverlayStateMachineTests {
             overlay.cancelOperation(nil)
             expectEqual(finishCount, 2, "Direct cancelOperation must exit overlay")
 
-            // Right-click with active selection clears selection & annotations first (without exiting); second right-click exits.
+            // Right-click on empty area with active selection is strictly disabled (must not clear selection/annotations or exit).
             if let rightClick = NSEvent.mouseEvent(with: .rightMouseDown, location: CGPoint(x: 10, y: 10), modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1.0) {
+                let prevCount = overlay.currentAnnotations.count
                 overlay.rightMouseDown(with: rightClick)
-                expect(overlay.currentSelectionRect == nil, "First right-click must clear active selection")
-                expectEqual(overlay.currentAnnotations.count, 0, "Clearing selection via right-click must clear annotations")
-                expectEqual(finishCount, 2, "Clearing selection via right-click must not dismiss overlay yet")
+                expect(overlay.currentSelectionRect != nil, "Right-click on empty space must keep active selection")
+                expectEqual(overlay.currentAnnotations.count, prevCount, "Right-click on empty space must preserve annotations")
+                expectEqual(finishCount, 2, "Right-click on empty space must not dismiss overlay")
 
+                // When no selection exists yet, right-click still cancels and dismisses the overlay.
+                overlay.setSelectionRectForTesting(nil)
                 overlay.rightMouseDown(with: rightClick)
                 expectEqual(finishCount, 3, "Right-click with no selection must dismiss overlay")
             }
@@ -416,6 +419,127 @@ enum OverlayStateMachineTests {
 
             expect(window.performKeyEquivalent(with: zEvent([.command])), "Cmd+Z after committing text must be consumed")
             expectEqual(overlay.currentAnnotations.count, 2, "After committing text, Cmd+Z removes the whole text annotation")
+        }
+
+        r.register(.integration, "CaptureOverlayView: handle hover cursor, arrow/text handle drag, text double-click re-edit & context menu") {
+            let img = makeCanvas(width: 800, height: 600, fill: .white)
+            let captured = CapturedScreen(
+                screenFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
+                displayID: 0,
+                cgImage: img,
+                scaleFactor: 2.0,
+                windowRects: []
+            )
+            let overlay = CaptureOverlayView(captured: captured, initialMouseLocation: CGPoint(x: 100, y: 100))
+            defer { overlay.releaseHeavyResources() }
+            overlay.toolbarDidToggleAnnotationDrag(true)
+            overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 360, height: 260))
+
+            let arrow = AnnotationItem.arrow(start: CGPoint(x: 60, y: 80), end: CGPoint(x: 160, y: 80), color: .red, lineWidth: 3)
+            let text = AnnotationItem.text(origin: CGPoint(x: 100, y: 160), text: "原始文字", color: .blue, fontSize: 20)
+            overlay.commitAnnotationForTesting(arrow)
+            overlay.commitAnnotationForTesting(text)
+
+            func mouseEvent(_ type: NSEvent.EventType, at pt: CGPoint, clicks: Int = 1) -> NSEvent {
+                NSEvent.mouseEvent(
+                    with: type, location: pt, modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1.0
+                )!
+            }
+
+            // 1. Hovering arrow shaft -> openHand; moving onto arrow head -> crosshair & handle hit
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 110, y: 80)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expect(overlay.currentHoveredAnnotationHandle == nil)
+            expect(overlay.currentLastCursor === NSCursor.openHand, "Hovering arrow shaft must show openHand cursor")
+
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 160, y: 80)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expectEqual(overlay.currentHoveredAnnotationHandle, .arrowEnd)
+            expect(overlay.currentLastCursor === NSCursor.crosshair, "Hovering arrow handle must switch cursor to crosshair")
+
+            // 2. Dragging arrow head handle directly updates endpoint & supports Undo/Redo
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 160, y: 80)))
+            overlay.mouseDragged(with: mouseEvent(.leftMouseDragged, at: CGPoint(x: 220, y: 120)))
+            overlay.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 220, y: 120)))
+            if case .arrow(let s, let e, _, _) = overlay.currentAnnotations[0] {
+                expectEqual(s, CGPoint(x: 60, y: 80), "Arrow tail must stay anchored")
+                expectEqual(e, CGPoint(x: 220, y: 120), "Arrow head must move to dragged position")
+            } else {
+                expect(false, "Item 0 must remain .arrow")
+            }
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations[0], arrow, "Undo must restore original arrow endpoints")
+            overlay.toolbarDidTapRedo()
+            if case .arrow(_, let e, _, _) = overlay.currentAnnotations[0] {
+                expectEqual(e, CGPoint(x: 220, y: 120), "Redo must reapply adjusted arrow head")
+            }
+
+            // 3. Hovering text corner -> crosshair, dragging corner scales fontSize freely & supports Undo/Redo
+            let textTopRight = try require(overlay.currentAnnotations[1].editableHandles().first(where: { $0.handle == .textTopRight })?.point)
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: textTopRight))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 1)
+            expectEqual(overlay.currentHoveredAnnotationHandle, .textTopRight)
+            expect(overlay.currentLastCursor === NSCursor.crosshair, "Hovering text corner handle must switch cursor to crosshair")
+
+            let dragOut = CGPoint(x: textTopRight.x + 80, y: textTopRight.y + 40)
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: textTopRight))
+            overlay.mouseDragged(with: mouseEvent(.leftMouseDragged, at: dragOut))
+            overlay.mouseUp(with: mouseEvent(.leftMouseUp, at: dragOut))
+            var scaledFontSize: CGFloat = 0
+            if case .text(_, _, _, let fs) = overlay.currentAnnotations[1] {
+                scaledFontSize = fs
+                expect(fs > 22, "Corner drag must enlarge text fontSize beyond initial 20pt (got \(fs))")
+            } else {
+                expect(false, "Item 1 must remain .text")
+            }
+            overlay.toolbarDidTapUndo()
+            if case .text(_, _, _, let fs) = overlay.currentAnnotations[1] {
+                expectClose(fs, 20, accuracy: 0.1, "Undo must restore original text fontSize")
+            }
+            overlay.toolbarDidTapRedo()
+            if case .text(_, _, _, let fs) = overlay.currentAnnotations[1] {
+                expectClose(fs, scaledFontSize, accuracy: 0.1, "Redo must reapply scaled text fontSize")
+            }
+
+            // 4. Double-clicking text body re-edits in-place preserving scaled fontSize, with Undo/Redo
+            let textBox = overlay.currentAnnotations[1].boundingRect()
+            let textCenter = CGPoint(x: textBox.midX, y: textBox.midY)
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: textCenter, clicks: 2))
+            let tv = try require(overlay.currentActiveTextView, "Double-clicking text must open inline editor")
+            expectEqual(tv.string, "原始文字")
+            tv.string = "修改后的文字"
+            tv.didChangeText()
+            overlay.commitActiveTextEditor()
+            expect(overlay.currentActiveTextView == nil)
+            expectEqual(overlay.currentAnnotations.count, 2, "Re-editing text must update in place instead of appending")
+            if case .text(_, let updatedText, _, let preservedSize) = overlay.currentAnnotations[1] {
+                expectEqual(updatedText, "修改后的文字")
+                expectClose(preservedSize, scaledFontSize, accuracy: 0.1, "Re-editing must preserve custom scaled fontSize")
+            }
+            overlay.toolbarDidTapUndo()
+            if case .text(_, let revertedText, _, _) = overlay.currentAnnotations[1] {
+                expectEqual(revertedText, "原始文字", "Undo must revert re-edited text")
+            }
+
+            // 5. Context menu exposes Copy & Delete, and both actions support Undo/Redo
+            let menu = overlay.makeAnnotationContextMenu(for: 0)
+            expectEqual(menu.items.map(\.title), ["复制", "删除"])
+
+            overlay.duplicateAnnotation(at: 0)
+            expectEqual(overlay.currentAnnotations.count, 3, "Duplicate must append a cloned annotation")
+            expectEqual(overlay.currentAnnotationBoundsCache.count, 3)
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations.count, 2, "Undo duplicate must remove cloned annotation")
+
+            overlay.deleteAnnotation(at: 0)
+            expectEqual(overlay.currentAnnotations.count, 1, "Delete must remove targeted annotation")
+            expectEqual(overlay.currentAnnotationBoundsCache.count, 1)
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations.count, 2, "Undo delete must restore removed annotation at original index")
+            expectEqual(overlay.currentAnnotationBoundsCache.count, 2)
+            overlay.toolbarDidTapRedo()
+            expectEqual(overlay.currentAnnotations.count, 1, "Redo delete must remove annotation again")
         }
     }
 }

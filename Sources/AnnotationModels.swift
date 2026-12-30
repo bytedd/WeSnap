@@ -40,7 +40,19 @@ struct AnnotationStyle {
     )
 }
 
-enum AnnotationItem {
+enum AnnotationHandle: Equatable, Sendable {
+    case arrowStart
+    case arrowEnd
+    case textTopLeft
+    case textTopRight
+    case textBottomRight
+    case textBottomLeft
+}
+
+enum AnnotationItem: Equatable {
+    static let minTextFontSize: CGFloat = 10
+    static let maxTextFontSize: CGFloat = 144
+
     case rectangle(rect: CGRect, color: NSColor, lineWidth: CGFloat)
     case ellipse(rect: CGRect, color: NSColor, lineWidth: CGFloat)
     case arrow(start: CGPoint, end: CGPoint, color: NSColor, lineWidth: CGFloat)
@@ -284,6 +296,127 @@ enum AnnotationItem {
                 CGPoint(x: r.minX, y: r.minY)
             ]
         }
+    }
+
+    /// Interactive handles that support direct-manipulation dragging (arrow endpoints and text corners).
+    func editableHandles() -> [(handle: AnnotationHandle, point: CGPoint)] {
+        switch self {
+        case .arrow(let start, let end, _, _):
+            return [(.arrowStart, start), (.arrowEnd, end)]
+        case .text:
+            let r = boundingRect().insetBy(dx: -4, dy: -2)
+            return [
+                (.textTopLeft, CGPoint(x: r.minX, y: r.maxY)),
+                (.textTopRight, CGPoint(x: r.maxX, y: r.maxY)),
+                (.textBottomRight, CGPoint(x: r.maxX, y: r.minY)),
+                (.textBottomLeft, CGPoint(x: r.minX, y: r.minY))
+            ]
+        default:
+            return []
+        }
+    }
+
+    /// Returns the closest editable handle within `radius` view points of `point`, if any.
+    func hitTestHandle(point: CGPoint, radius: CGFloat = 9.0) -> AnnotationHandle? {
+        let handles = editableHandles()
+        guard !handles.isEmpty else { return nil }
+        let maxDistSq = radius * radius
+        var best: (handle: AnnotationHandle, distSq: CGFloat)?
+        for entry in handles {
+            let dx = point.x - entry.point.x
+            let dy = point.y - entry.point.y
+            let dSq = dx * dx + dy * dy
+            if dSq <= maxDistSq && (best == nil || dSq < best!.distSq) {
+                best = (entry.handle, dSq)
+            }
+        }
+        return best?.handle
+    }
+
+    /// Returns an updated annotation after dragging one of its editable handles to `dragPoint`.
+    func adjustingHandle(_ handle: AnnotationHandle, to dragPoint: CGPoint) -> AnnotationItem {
+        switch self {
+        case .arrow(let start, let end, let color, let lineWidth):
+            switch handle {
+            case .arrowStart:
+                return .arrow(start: dragPoint, end: end, color: color, lineWidth: lineWidth)
+            case .arrowEnd:
+                return .arrow(start: start, end: dragPoint, color: color, lineWidth: lineWidth)
+            default:
+                return self
+            }
+        case .text(let origin, let text, let color, let fontSize):
+            guard !text.isEmpty else { return self }
+            let origBox = CGRect(origin: origin, size: Self.cachedTextSize(for: text, fontSize: fontSize))
+            let handleBox = origBox.insetBy(dx: -4, dy: -2)
+            let anchor: CGPoint
+            let origHandle: CGPoint
+            switch handle {
+            case .textTopLeft:
+                anchor = CGPoint(x: origBox.maxX, y: origBox.minY)
+                origHandle = CGPoint(x: handleBox.minX, y: handleBox.maxY)
+            case .textTopRight:
+                anchor = CGPoint(x: origBox.minX, y: origBox.minY)
+                origHandle = CGPoint(x: handleBox.maxX, y: handleBox.maxY)
+            case .textBottomRight:
+                anchor = CGPoint(x: origBox.minX, y: origBox.maxY)
+                origHandle = CGPoint(x: handleBox.maxX, y: handleBox.minY)
+            case .textBottomLeft:
+                anchor = CGPoint(x: origBox.maxX, y: origBox.maxY)
+                origHandle = CGPoint(x: handleBox.minX, y: handleBox.minY)
+            default:
+                return self
+            }
+            let origDx = origHandle.x - anchor.x
+            let origDy = origHandle.y - anchor.y
+            let origDiag = max(1, hypot(origDx, origDy))
+            let ux = origDx / origDiag
+            let uy = origDy / origDiag
+            // Project drag vector onto the corner diagonal so dragging inward past the anchor
+            // smoothly clamps to minTextFontSize instead of inverting and growing again.
+            let projected = (dragPoint.x - anchor.x) * ux + (dragPoint.y - anchor.y) * uy
+            let rawScale = projected / origDiag
+            let rawFontSize = fontSize * rawScale
+            let clamped = max(Self.minTextFontSize, min(Self.maxTextFontSize, rawFontSize))
+            let snappedFontSize = (clamped * 2).rounded() / 2
+            let newSize = Self.cachedTextSize(for: text, fontSize: snappedFontSize)
+            let newOrigin: CGPoint
+            switch handle {
+            case .textTopLeft:
+                newOrigin = CGPoint(x: anchor.x - newSize.width, y: anchor.y)
+            case .textTopRight:
+                newOrigin = CGPoint(x: anchor.x, y: anchor.y)
+            case .textBottomRight:
+                newOrigin = CGPoint(x: anchor.x, y: anchor.y - newSize.height)
+            case .textBottomLeft:
+                newOrigin = CGPoint(x: anchor.x - newSize.width, y: anchor.y - newSize.height)
+            default:
+                newOrigin = origin
+            }
+            return .text(origin: newOrigin, text: text, color: color, fontSize: snappedFontSize)
+        default:
+            return self
+        }
+    }
+
+    /// Returns a duplicated copy offset slightly from the original while staying visible inside `selectionRect`.
+    func duplicated(within selectionRect: CGRect?, offset: CGPoint = CGPoint(x: 16, y: -16)) -> AnnotationItem {
+        var dx = offset.x
+        var dy = offset.y
+        if let rect = selectionRect?.standardized, rect.width > 0, rect.height > 0 {
+            let b = boundingRect()
+            if b.maxX + dx > rect.maxX && b.minX - abs(dx) >= rect.minX {
+                dx = -abs(dx)
+            } else if b.maxX + dx > rect.maxX {
+                dx = max(rect.minX - b.minX, rect.maxX - b.maxX)
+            }
+            if b.minY + dy < rect.minY && b.maxY + abs(dy) <= rect.maxY {
+                dy = abs(dy)
+            } else if b.minY + dy < rect.minY {
+                dy = min(rect.maxY - b.maxY, rect.minY - b.minY)
+            }
+        }
+        return translated(by: dx, dy: dy)
     }
 
     private static func distanceSquaredToSegment(point p: CGPoint, a: CGPoint, b: CGPoint) -> CGFloat {

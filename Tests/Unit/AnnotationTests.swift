@@ -254,5 +254,83 @@ enum AnnotationTests {
             expectClose(movedText.boundingRect().minX, tb.minX - 10, accuracy: 0.5)
             expectClose(movedText.boundingRect().minY, tb.minY + 30, accuracy: 0.5)
         }
+
+        r.register(.unit, "AnnotationItem: editable handles, arrow endpoint drag, text corner scaling & clamped duplication") {
+            // 1. Arrow editable handles & independent head/tail adjustment
+            let arrow = AnnotationItem.arrow(start: CGPoint(x: 20, y: 30), end: CGPoint(x: 120, y: 80), color: .red, lineWidth: 3)
+            expectEqual(arrow.editableHandles().count, 2)
+            expectEqual(arrow.hitTestHandle(point: CGPoint(x: 23, y: 32)), .arrowStart)
+            expectEqual(arrow.hitTestHandle(point: CGPoint(x: 118, y: 78)), .arrowEnd)
+            expect(arrow.hitTestHandle(point: CGPoint(x: 70, y: 55)) == nil, "Arrow midpoint must not hit endpoint handles")
+
+            let movedTail = arrow.adjustingHandle(.arrowStart, to: CGPoint(x: 5, y: 10))
+            if case .arrow(let s, let e, _, _) = movedTail {
+                expectEqual(s, CGPoint(x: 5, y: 10))
+                expectEqual(e, CGPoint(x: 120, y: 80), "Dragging arrow tail must keep head anchored")
+            } else {
+                expect(false, "Adjusted arrow must remain .arrow")
+            }
+
+            let movedHead = arrow.adjustingHandle(.arrowEnd, to: CGPoint(x: 200, y: 150))
+            if case .arrow(let s, let e, _, _) = movedHead {
+                expectEqual(s, CGPoint(x: 20, y: 30), "Dragging arrow head must keep tail anchored")
+                expectEqual(e, CGPoint(x: 200, y: 150))
+            } else {
+                expect(false, "Adjusted arrow must remain .arrow")
+            }
+
+            // 2. Text corner handles: free scaling beyond the 3 preset font sizes, anchored opposite corner & clamping
+            let text = AnnotationItem.text(origin: CGPoint(x: 100, y: 100), text: "缩放文字", color: .red, fontSize: 22)
+            let origBox = text.boundingRect()
+            let handles = text.editableHandles()
+            expectEqual(handles.count, 4)
+            let topRightPt = try require(handles.first(where: { $0.handle == .textTopRight })?.point)
+            expectEqual(text.hitTestHandle(point: topRightPt), .textTopRight)
+            expect(text.hitTestHandle(point: CGPoint(x: origBox.midX, y: origBox.midY)) == nil, "Text center must not hit corner handles")
+
+            // Drag top-right outward -> fontSize grows beyond 32 while bottom-left anchor stays fixed
+            let farOut = CGPoint(x: origBox.minX + origBox.width * 2.5, y: origBox.minY + origBox.height * 2.5)
+            let enlarged = text.adjustingHandle(.textTopRight, to: farOut)
+            if case .text(let newOrigin, let newText, _, let newSize) = enlarged {
+                expectEqual(newText, "缩放文字")
+                expect(newSize > 32, "Dragging text corner outward must exceed the 32pt preset (got \(newSize))")
+                expectClose(newOrigin.x, origBox.minX, accuracy: 0.5, "Top-right drag must keep bottom-left X anchored")
+                expectClose(newOrigin.y, origBox.minY, accuracy: 0.5, "Top-right drag must keep bottom-left Y anchored")
+            } else {
+                expect(false, "Scaled text must remain .text")
+            }
+
+            // Drag top-right inward past the anchor -> clamps cleanly to minTextFontSize without inverting
+            let pastAnchor = CGPoint(x: origBox.minX - 80, y: origBox.minY - 80)
+            let shrunk = text.adjustingHandle(.textTopRight, to: pastAnchor)
+            if case .text(_, _, _, let minSize) = shrunk {
+                expectClose(minSize, AnnotationItem.minTextFontSize, accuracy: 0.5, "Dragging past anchor must clamp to minTextFontSize")
+            } else {
+                expect(false, "Shrunk text must remain .text")
+            }
+
+            // Drag far outward -> clamps to maxTextFontSize
+            let extreme = CGPoint(x: origBox.minX + 5000, y: origBox.minY + 5000)
+            let maxed = text.adjustingHandle(.textTopRight, to: extreme)
+            if case .text(_, _, _, let maxSize) = maxed {
+                expectClose(maxSize, AnnotationItem.maxTextFontSize, accuracy: 0.5, "Extreme drag must clamp to maxTextFontSize")
+            } else {
+                expect(false, "Maxed text must remain .text")
+            }
+
+            // Non-arrow/non-text shapes expose no editable handles
+            let rect = AnnotationItem.rectangle(rect: CGRect(x: 10, y: 10, width: 50, height: 40), color: .red, lineWidth: 2)
+            expect(rect.editableHandles().isEmpty, "Rectangle must not expose editable handles")
+
+            // 3. Duplication offsets inside selectionRect and flips when near bottom-right edge
+            let sel = CGRect(x: 0, y: 0, width: 300, height: 200)
+            let midRect = AnnotationItem.rectangle(rect: CGRect(x: 50, y: 80, width: 40, height: 30), color: .red, lineWidth: 2)
+            let midClone = midRect.duplicated(within: sel)
+            expectEqual(midClone.boundingRect(), CGRect(x: 66, y: 64, width: 40, height: 30))
+
+            let cornerRect = AnnotationItem.rectangle(rect: CGRect(x: 255, y: 5, width: 40, height: 30), color: .red, lineWidth: 2)
+            let cornerClone = cornerRect.duplicated(within: sel)
+            expect(sel.contains(cornerClone.boundingRect()), "Duplicated item near selection edge must remain inside selectionRect")
+        }
     }
 }
