@@ -450,6 +450,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     private var undoStack: [UndoCommand] = []
     private var redoStack: [UndoCommand] = []
     private var draftAnnotation: AnnotationItem?
+    private var polylineDraftPoints: [CGPoint] = []
+    private var polylinePreviewPoint: CGPoint?
     private var hoveredAnnotationIndex: Int?
     private var hoveredAnnotationHandle: AnnotationHandle?
     private var isAnnotationDragEnabled: Bool { AppSettings.shared.isAnnotationDragEnabled }
@@ -641,6 +643,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         undoStack.removeAll()
         redoStack.removeAll()
         draftAnnotation = nil
+        polylineDraftPoints.removeAll()
+        polylinePreviewPoint = nil
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
         movingAnnotationIndex = nil
@@ -862,7 +866,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func annotationPadding(for item: AnnotationItem) -> CGFloat {
         switch item {
-        case .rectangle(_, _, let lw), .ellipse(_, _, let lw), .brush(_, _, let lw):
+        case .rectangle(_, _, let lw), .ellipse(_, _, let lw), .brush(_, _, let lw), .line(_, _, _, _, let lw), .polyline(_, _, let lw):
             return lw + 8
         case .arrow(_, _, _, let lw):
             return max(20, lw * 5)
@@ -971,9 +975,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                     }
                 }
             }
+            if !polylineDraftPoints.isEmpty {
+                drawActivePolylineDraft(in: ctx)
+            }
             if let hoverIdx = hoveredAnnotationIndex,
                annotations.indices.contains(hoverIdx),
                draftAnnotation == nil,
+               polylineDraftPoints.isEmpty,
                activeTextView == nil {
                 drawAnnotationHoverOverlay(for: annotations[hoverIdx], hoveredHandle: hoveredAnnotationHandle, in: ctx)
             }
@@ -1156,6 +1164,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     var currentHoveredAnnotationIndex: Int? { hoveredAnnotationIndex }
     var currentHoveredAnnotationHandle: AnnotationHandle? { hoveredAnnotationHandle }
     var currentLastCursor: NSCursor? { lastCursor }
+    var currentPolylineDraftPoints: [CGPoint] { polylineDraftPoints }
+    var isDrawingPolyline: Bool { !polylineDraftPoints.isEmpty }
 
     func beginTextEditorForTesting(at pt: CGPoint) {
         beginTextEditor(at: pt)
@@ -1303,6 +1313,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             setCursorIfNeeded(.crosshair)
             invalidateInteractiveOverlay()
         } else if let rect = selectionRect {
+            if !polylineDraftPoints.isEmpty {
+                polylinePreviewPoint = resolvedPolylinePoint(for: pt, shiftPressed: event.modifierFlags.contains(.shift))
+                setCursorIfNeeded(.crosshair)
+                invalidateInteractiveOverlay()
+                return
+            }
             updateCursorForSelection(at: pt, in: rect)
         }
     }
@@ -1372,6 +1388,27 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
 
         if let rect = selectionRect {
+            // While actively placing polyline vertices, clicks inside the selection keep adding points
+            // (double-click finishes; clicking outside finishes the polyline).
+            if !polylineDraftPoints.isEmpty {
+                if !rect.contains(pt) {
+                    commitActivePolyline()
+                    return
+                }
+                let target = resolvedPolylinePoint(for: pt, shiftPressed: event.modifierFlags.contains(.shift))
+                if let last = polylineDraftPoints.last, hypot(target.x - last.x, target.y - last.y) >= 2.0 {
+                    polylineDraftPoints.append(target)
+                }
+                polylinePreviewPoint = target
+                if event.clickCount >= 2 {
+                    commitActivePolyline()
+                } else {
+                    setCursorIfNeeded(.crosshair)
+                    invalidateInteractiveOverlay()
+                }
+                return
+            }
+
             // In watermark edit mode, dragging watermark body or corner handles takes priority
             if isWatermarkEditMode && shouldShowWatermarkInOverlay {
                 let wmCfg = AppSettings.shared.watermarkConfig
@@ -1453,6 +1490,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 clearLiveTextSelection()
                 if activeTool == .text {
                     beginTextEditor(at: pt)
+                } else if activeTool == .line && style.lineOrientation == .polyline {
+                    let start = clampedToSelection(pt)
+                    polylineDraftPoints = [start]
+                    polylinePreviewPoint = start
+                    setCursorIfNeeded(.crosshair)
+                    invalidateInteractiveOverlay()
                 } else {
                     dragMode = .drawingAnnotation(startPoint: pt)
                     if activeTool == .mosaic || activeTool == .solidMask {
@@ -1549,7 +1592,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             invalidateInteractiveOverlay()
 
         case .drawingAnnotation(let startPoint):
-            updateDraftAnnotation(start: startPoint, current: pt)
+            updateDraftAnnotation(start: startPoint, current: pt, shiftPressed: event.modifierFlags.contains(.shift))
             invalidateInteractiveOverlay()
 
         case .movingAnnotation(let index, let startPoint, let originalItem):
@@ -1567,29 +1610,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             invalidateInteractiveOverlay()
 
         case .adjustingAnnotationHandle(let index, let handle, let originalItem):
-            guard annotations.indices.contains(index) else { break }
-            let targetPt: CGPoint
-            let clampToSelection: Bool
-            switch originalItem {
-            case .arrow, .rectangle, .ellipse: clampToSelection = true
-            default: clampToSelection = false
-            }
-            if clampToSelection, let rect = selectionRect?.standardized {
-                targetPt = CGPoint(
-                    x: max(rect.minX, min(rect.maxX, pt.x)),
-                    y: max(rect.minY, min(rect.maxY, pt.y))
-                )
-            } else {
-                targetPt = pt
-            }
-            let updated = originalItem.adjustingHandle(handle, to: targetPt)
-            annotations[index] = updated
-            if annotationBoundsCache.indices.contains(index) {
-                annotationBoundsCache[index] = updated.boundingRect()
-            }
-            hoveredAnnotationIndex = index
-            hoveredAnnotationHandle = handle
-            setCursorIfNeeded(.crosshair)
+            applyHandleAdjustment(
+                index: index,
+                handle: handle,
+                originalItem: originalItem,
+                to: pt,
+                shiftPressed: event.modifierFlags.contains(.shift)
+            )
             invalidateInteractiveOverlay()
 
         case .movingWatermark(let startPoint, let initialCenterNorm):
@@ -1732,6 +1759,37 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
     }
 
+    override func flagsChanged(with event: NSEvent) {
+        let shiftPressed = event.modifierFlags.contains(.shift)
+        if !polylineDraftPoints.isEmpty {
+            polylinePreviewPoint = resolvedPolylinePoint(for: currentMousePoint, shiftPressed: shiftPressed)
+            invalidateInteractiveOverlay()
+            super.flagsChanged(with: event)
+            return
+        }
+        switch dragMode {
+        case .drawingAnnotation(let startPoint):
+            if activeTool == .line && style.lineOrientation == .free {
+                updateDraftAnnotation(start: startPoint, current: currentMousePoint, shiftPressed: shiftPressed)
+                invalidateInteractiveOverlay()
+            }
+        case .adjustingAnnotationHandle(let index, let handle, let originalItem):
+            if case .line(_, _, .free, _, _) = originalItem {
+                applyHandleAdjustment(
+                    index: index,
+                    handle: handle,
+                    originalItem: originalItem,
+                    to: currentMousePoint,
+                    shiftPressed: shiftPressed
+                )
+                invalidateInteractiveOverlay()
+            }
+        default:
+            break
+        }
+        super.flagsChanged(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if event.keyCode == UInt16(kVK_ANSI_Z), modifiers == [.command] || modifiers == [.command, .shift] {
@@ -1740,6 +1798,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             } else {
                 handleUndoShortcut()
             }
+            return
+        }
+        if !polylineDraftPoints.isEmpty, modifiers.isEmpty,
+           event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+            commitActivePolyline()
             return
         }
         if event.keyCode == UInt16(kVK_Escape), modifiers.isEmpty {
@@ -1756,6 +1819,17 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func handleUndoShortcut() {
+        if !polylineDraftPoints.isEmpty {
+            polylineDraftPoints.removeLast()
+            if polylineDraftPoints.isEmpty {
+                polylinePreviewPoint = nil
+                if let rect = selectionRect {
+                    updateCursorForSelection(at: currentMousePoint, in: rect)
+                }
+            }
+            invalidateInteractiveOverlay()
+            return
+        }
         if let tv = activeTextView {
             if let um = tv.undoManager, um.canUndo {
                 um.undo()
@@ -1778,10 +1852,116 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if !polylineDraftPoints.isEmpty {
+            commitActivePolyline()
+            return
+        }
         toolbarDidTapCancel()
     }
 
     // MARK: - Annotation Drafting & Inline Text
+
+    private func clampedToSelection(_ pt: CGPoint) -> CGPoint {
+        guard let rect = selectionRect?.standardized else { return pt }
+        return CGPoint(
+            x: max(rect.minX, min(rect.maxX, pt.x)),
+            y: max(rect.minY, min(rect.maxY, pt.y))
+        )
+    }
+
+    private func resolvedPolylinePoint(for pt: CGPoint, shiftPressed: Bool) -> CGPoint {
+        let clamped = clampedToSelection(pt)
+        guard shiftPressed, let anchor = polylineDraftPoints.last else { return clamped }
+        let snapped = AnnotationItem.constrainedLinePoint(from: anchor, to: clamped, orientation: .polyline, snapAxis: true)
+        return clampedToSelection(snapped)
+    }
+
+    func commitActivePolyline() {
+        guard !polylineDraftPoints.isEmpty else { return }
+        let pts = polylineDraftPoints
+        polylineDraftPoints.removeAll()
+        polylinePreviewPoint = nil
+        let item = AnnotationItem.polyline(points: pts, color: style.color, lineWidth: style.lineWidth)
+        if item.isMeaningful {
+            annotations.append(item)
+            annotationBoundsCache.append(item.boundingRect())
+            undoStack.append(.add(item))
+            redoStack.removeAll()
+            toolbar.setUndoRedoEnabled(canUndo: !undoStack.isEmpty, canRedo: !redoStack.isEmpty)
+            rebuildCommittedAnnotationsLayer()
+        }
+        if let rect = selectionRect {
+            updateCursorForSelection(at: currentMousePoint, in: rect)
+        }
+        invalidateInteractiveOverlay()
+    }
+
+    private func discardActivePolyline() {
+        guard !polylineDraftPoints.isEmpty || polylinePreviewPoint != nil else { return }
+        polylineDraftPoints.removeAll()
+        polylinePreviewPoint = nil
+        invalidateInteractiveOverlay()
+    }
+
+    private func drawActivePolylineDraft(in ctx: CGContext) {
+        guard !polylineDraftPoints.isEmpty else { return }
+        ctx.saveGState()
+        if polylineDraftPoints.count >= 2 {
+            let committedPart = AnnotationItem.polyline(points: polylineDraftPoints, color: style.color, lineWidth: style.lineWidth)
+            AnnotationRenderer.draw(item: committedPart, in: ctx, viewBounds: bounds, pixelatedCache: pixelatedCache)
+        }
+        if let last = polylineDraftPoints.last, let preview = polylinePreviewPoint,
+           hypot(preview.x - last.x, preview.y - last.y) >= 1.0 {
+            ctx.setStrokeColor(style.color.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(style.lineWidth)
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.move(to: last)
+            ctx.addLine(to: preview)
+            ctx.strokePath()
+        }
+        let dotR: CGFloat = 4.0
+        for pt in polylineDraftPoints {
+            let dotRect = CGRect(x: pt.x - dotR, y: pt.y - dotR, width: dotR * 2, height: dotR * 2)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: dotRect)
+            ctx.setStrokeColor(weChatGreen.cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.strokeEllipse(in: dotRect)
+        }
+        ctx.restoreGState()
+    }
+
+    private func applyHandleAdjustment(
+        index: Int,
+        handle: AnnotationHandle,
+        originalItem: AnnotationItem,
+        to pt: CGPoint,
+        shiftPressed: Bool
+    ) {
+        guard annotations.indices.contains(index) else { return }
+        var targetPt: CGPoint
+        let clampToSelection: Bool
+        switch originalItem {
+        case .arrow, .line, .polyline, .rectangle, .ellipse: clampToSelection = true
+        default: clampToSelection = false
+        }
+        targetPt = clampToSelection ? clampedToSelection(pt) : pt
+        if shiftPressed, case .line(let s, let e, .free, _, _) = originalItem {
+            let anchor = (handle == .lineStart) ? e : s
+            targetPt = clampedToSelection(
+                AnnotationItem.constrainedLinePoint(from: anchor, to: targetPt, orientation: .free, snapAxis: true)
+            )
+        }
+        let updated = originalItem.adjustingHandle(handle, to: targetPt)
+        annotations[index] = updated
+        if annotationBoundsCache.indices.contains(index) {
+            annotationBoundsCache[index] = updated.boundingRect()
+        }
+        hoveredAnnotationIndex = index
+        hoveredAnnotationHandle = handle
+        setCursorIfNeeded(.crosshair)
+    }
 
     private func startDraftAnnotation(at pt: CGPoint) {
         switch activeTool {
@@ -1791,6 +1971,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             draftAnnotation = .ellipse(rect: CGRect(origin: pt, size: .zero), color: style.color, lineWidth: style.lineWidth)
         case .arrow:
             draftAnnotation = .arrow(start: pt, end: pt, color: style.color, lineWidth: style.lineWidth)
+        case .line:
+            draftAnnotation = .line(start: pt, end: pt, orientation: style.lineOrientation, color: style.color, lineWidth: style.lineWidth)
         case .brush:
             draftAnnotation = .brush(points: [pt], color: style.color, lineWidth: style.lineWidth)
         case .mosaic:
@@ -1805,7 +1987,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         }
     }
 
-    private func updateDraftAnnotation(start: CGPoint, current: CGPoint) {
+    private func updateDraftAnnotation(start: CGPoint, current: CGPoint, shiftPressed: Bool = false) {
         switch activeTool {
         case .rectangle:
             let r = CGRect(x: min(start.x, current.x), y: min(start.y, current.y), width: abs(current.x - start.x), height: abs(current.y - start.y))
@@ -1815,6 +1997,16 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             draftAnnotation = .ellipse(rect: r, color: style.color, lineWidth: style.lineWidth)
         case .arrow:
             draftAnnotation = .arrow(start: start, end: current, color: style.color, lineWidth: style.lineWidth)
+        case .line:
+            let clamped = clampedToSelection(current)
+            let constrained = AnnotationItem.constrainedLinePoint(
+                from: start,
+                to: clamped,
+                orientation: style.lineOrientation,
+                snapAxis: shiftPressed
+            )
+            let finalEnd = clampedToSelection(constrained)
+            draftAnnotation = .line(start: start, end: finalEnd, orientation: style.lineOrientation, color: style.color, lineWidth: style.lineWidth)
         case .brush:
             if case .brush(var pts, let c, let lw) = draftAnnotation {
                 if let last = pts.last, hypot(current.x - last.x, current.y - last.y) < 1.5 { return }
@@ -1990,6 +2182,10 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             return
         default:
             break
+        }
+        if !polylineDraftPoints.isEmpty {
+            commitActivePolyline()
+            return
         }
         if activeTextView != nil {
             commitActiveTextEditor()
@@ -2382,7 +2578,10 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     private func renderedFinalImage(includeAnnotations: Bool = true, commitActiveText: Bool = true) -> CGImage? {
-        if commitActiveText { commitActiveTextEditor() }
+        if commitActiveText {
+            commitActiveTextEditor()
+            commitActivePolyline()
+        }
         guard let rect = selectionRect?.standardized else { return nil }
         refreshWatermarkAvailability(forceRevalidate: true)
         let wmActive = includeAnnotations && isWatermarkAvailable &&
@@ -2404,6 +2603,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     func toolbarDidSelectTool(_ tool: AnnotationTool) {
         commitActiveTextEditor()
+        commitActivePolyline()
         if tool != .none {
             clearLiveTextSelection()
             if isWatermarkEditMode {
@@ -2420,6 +2620,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func toolbarDidUpdateStyle(_ style: AnnotationStyle) {
+        if style.lineOrientation != .polyline {
+            commitActivePolyline()
+        }
         self.style = style
         if activeTool == .mosaic {
             ensureMosaicCache(for: style.mosaicBlockSize)
@@ -2484,6 +2687,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
         commitActiveTextEditor()
+        commitActivePolyline()
         guard let rect = selectionRect?.standardized, rect.width >= 16, rect.height >= 16 else {
             presentRecordingStartError(.invalidSelection)
             return
@@ -2606,6 +2810,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     func toolbarDidTapOCR() {
         commitActiveTextEditor()
+        commitActivePolyline()
         guard let rect = selectionRect?.standardized else { return }
         if privacyMasks.isEmpty && liveTextCompleted {
             showOCRSidePanel(beside: rect, precomputedLines: liveTextLines, fallbackImage: nil)
@@ -2670,6 +2875,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     func toolbarDidTapCancel() {
         discardActiveTextEditor()
+        discardActivePolyline()
         onFinish?()
     }
 

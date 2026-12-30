@@ -577,5 +577,104 @@ enum OverlayStateMachineTests {
             overlay.toolbarDidTapUndo()
             expectEqual(overlay.currentAnnotations[1], ellipseItem, "Undo must restore original ellipse geometry")
         }
+
+        r.register(.integration, "CaptureOverlayView: straight line & polyline interactive drawing, hover cursors, whole drag & vertex drag") {
+            let img = makeCanvas(width: 2000, height: 1400, fill: .white)
+            let captured = CapturedScreen(
+                screenFrame: CGRect(x: 0, y: 0, width: 1000, height: 700),
+                displayID: 0,
+                cgImage: img,
+                scaleFactor: 2.0,
+                windowRects: []
+            )
+            let overlay = CaptureOverlayView(captured: captured, initialMouseLocation: CGPoint(x: 200, y: 300))
+            defer { overlay.releaseHeavyResources() }
+            overlay.toolbarDidToggleAnnotationDrag(true)
+            overlay.setSelectionRectForTesting(CGRect(x: 100, y: 200, width: 600, height: 400))
+
+            func mouseEvent(_ type: NSEvent.EventType, at pt: CGPoint, clicks: Int = 1) -> NSEvent {
+                NSEvent.mouseEvent(
+                    with: type, location: pt, modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1.0
+                )!
+            }
+
+            // 1. Horizontal straight line: body hover -> openHand, endpoint hover -> crosshair, endpoint drag locks Y
+            let hLine = AnnotationItem.line(start: CGPoint(x: 160, y: 300), end: CGPoint(x: 280, y: 300), orientation: .horizontal, color: .red, lineWidth: 3)
+            overlay.setAnnotationsForTesting([hLine])
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 220, y: 300)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expect(overlay.currentHoveredAnnotationHandle == nil)
+            expect(overlay.currentLastCursor === NSCursor.openHand, "Hovering line body must show openHand cursor")
+
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 280, y: 300)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expectEqual(overlay.currentHoveredAnnotationHandle, .lineEnd)
+            expect(overlay.currentLastCursor === NSCursor.crosshair, "Hovering line endpoint circle must switch to crosshair")
+
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 280, y: 300)))
+            overlay.mouseDragged(with: mouseEvent(.leftMouseDragged, at: CGPoint(x: 360, y: 365)))
+            overlay.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 360, y: 365)))
+            if case .line(let s, let e, .horizontal, _, _) = overlay.currentAnnotations[0] {
+                expectEqual(s, CGPoint(x: 160, y: 300))
+                expectEqual(e, CGPoint(x: 360, y: 300), "Dragging horizontal line endpoint must keep Y strictly locked")
+            } else {
+                expect(false, "Adjusted horizontal line must remain .line(.horizontal)")
+            }
+
+            // 2. Polyline interactive point-by-point drawing, double-click commit, whole move & single vertex drag
+            overlay.setAnnotationsForTesting([])
+            overlay.toolbarDidSelectTool(.line)
+            var polyStyle = AnnotationStyle.default
+            polyStyle.lineOrientation = .polyline
+            overlay.toolbarDidUpdateStyle(polyStyle)
+
+            // Click 3 points, double-click on 3rd point to commit
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 150, y: 260)))
+            expect(overlay.isDrawingPolyline)
+            expectEqual(overlay.currentPolylineDraftPoints.count, 1)
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 230, y: 340)))
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 230, y: 340)))
+            expectEqual(overlay.currentPolylineDraftPoints.count, 2)
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 330, y: 280)))
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 330, y: 280), clicks: 2))
+            expect(!overlay.isDrawingPolyline, "Double-click must finish and commit active polyline")
+            try requireTrue(overlay.currentAnnotations.count == 1, "Committed polyline must appear in annotations")
+            if case .polyline(let pts, _, _) = overlay.currentAnnotations[0] {
+                expectEqual(pts, [CGPoint(x: 150, y: 260), CGPoint(x: 230, y: 340), CGPoint(x: 330, y: 280)])
+            } else {
+                expect(false, "Committed annotation must be .polyline")
+            }
+
+            // Hover polyline segment -> openHand; drag body moves all vertices
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 190, y: 300)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expect(overlay.currentHoveredAnnotationHandle == nil)
+            expect(overlay.currentLastCursor === NSCursor.openHand, "Hovering polyline segment must show openHand cursor")
+
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 190, y: 300)))
+            overlay.mouseDragged(with: mouseEvent(.leftMouseDragged, at: CGPoint(x: 210, y: 310)))
+            overlay.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 210, y: 310)))
+            if case .polyline(let pts, _, _) = overlay.currentAnnotations[0] {
+                expectEqual(pts, [CGPoint(x: 170, y: 270), CGPoint(x: 250, y: 350), CGPoint(x: 350, y: 290)], "Dragging polyline body must translate all vertices")
+            }
+
+            // Hover middle vertex circle -> crosshair; drag single vertex moves only that vertex + Undo restores
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 250, y: 350)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expectEqual(overlay.currentHoveredAnnotationHandle, .polylineVertex(1))
+            expect(overlay.currentLastCursor === NSCursor.crosshair, "Hovering polyline vertex circle must switch to crosshair")
+
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 250, y: 350)))
+            overlay.mouseDragged(with: mouseEvent(.leftMouseDragged, at: CGPoint(x: 265, y: 410)))
+            overlay.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 265, y: 410)))
+            if case .polyline(let pts, _, _) = overlay.currentAnnotations[0] {
+                expectEqual(pts, [CGPoint(x: 170, y: 270), CGPoint(x: 265, y: 410), CGPoint(x: 350, y: 290)], "Dragging single vertex must update only that vertex")
+            }
+            overlay.toolbarDidTapUndo()
+            if case .polyline(let pts, _, _) = overlay.currentAnnotations[0] {
+                expectEqual(pts, [CGPoint(x: 170, y: 270), CGPoint(x: 250, y: 350), CGPoint(x: 350, y: 290)], "Undo must restore previous vertex position")
+            }
+        }
     }
 }

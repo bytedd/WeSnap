@@ -33,6 +33,8 @@ enum AnnotationTests {
                 ("rectangle", .rectangle(rect: CGRect(x: 20, y: 20, width: 80, height: 50), color: .red, lineWidth: 4), CGRect(x: 30, y: 450, width: 180, height: 120)),
                 ("ellipse", .ellipse(rect: CGRect(x: 140, y: 20, width: 60, height: 60), color: .systemYellow, lineWidth: 4), CGRect(x: 270, y: 430, width: 140, height: 140)),
                 ("arrow", .arrow(start: CGPoint(x: 30, y: 120), end: CGPoint(x: 180, y: 200), color: .systemGreen, lineWidth: 4), CGRect(x: 50, y: 180, width: 330, height: 200)),
+                ("line", .line(start: CGPoint(x: 40, y: 260), end: CGPoint(x: 220, y: 260), orientation: .horizontal, color: .systemRed, lineWidth: 4), CGRect(x: 70, y: 60, width: 380, height: 40)),
+                ("polyline", .polyline(points: [CGPoint(x: 30, y: 60), CGPoint(x: 110, y: 140), CGPoint(x: 210, y: 70)], color: .systemPurple, lineWidth: 4), CGRect(x: 40, y: 300, width: 400, height: 200)),
                 ("brush-single", .brush(points: [CGPoint(x: 250, y: 250)], color: .black, lineWidth: 8), CGRect(x: 480, y: 80, width: 40, height: 40)),
                 ("brush-stroke", .brush(points: [CGPoint(x: 20, y: 200), CGPoint(x: 60, y: 230), CGPoint(x: 110, y: 190)], color: .systemBlue, lineWidth: 4), CGRect(x: 30, y: 120, width: 210, height: 120)),
                 ("mosaic", .mosaic(points: [CGPoint(x: 60, y: 60), CGPoint(x: 140, y: 100)], brushWidth: 28, blockSize: 16), CGRect(x: 90, y: 360, width: 230, height: 140)),
@@ -55,6 +57,8 @@ enum AnnotationTests {
             // Degenerate no-op annotations (zero-length arrow, empty text) must not crash or corrupt canvas.
             let noopItems: [AnnotationItem] = [
                 .arrow(start: CGPoint(x: 180, y: 180), end: CGPoint(x: 180, y: 180), color: .red, lineWidth: 4),
+                .line(start: CGPoint(x: 100, y: 100), end: CGPoint(x: 100, y: 100), orientation: .horizontal, color: .red, lineWidth: 4),
+                .polyline(points: [CGPoint(x: 90, y: 90)], color: .red, lineWidth: 4),
                 .text(origin: CGPoint(x: 30, y: 260), text: "", color: .red, fontSize: 18)
             ]
             let noopImg = try require(
@@ -350,6 +354,72 @@ enum AnnotationTests {
             let cornerRect = AnnotationItem.rectangle(rect: CGRect(x: 255, y: 5, width: 40, height: 30), color: .red, lineWidth: 2)
             let cornerClone = cornerRect.duplicated(within: sel)
             expect(sel.contains(cornerClone.boundingRect()), "Duplicated item near selection edge must remain inside selectionRect")
+        }
+
+        r.register(.unit, "AnnotationItem: straight line orientations, endpoint constraints & polyline vertex handles") {
+            // 1. Horizontal, vertical, free line constraints & Shift 45-degree snap
+            let hEnd = AnnotationItem.constrainedLinePoint(from: CGPoint(x: 20, y: 50), to: CGPoint(x: 140, y: 92), orientation: .horizontal)
+            expectEqual(hEnd, CGPoint(x: 140, y: 50), "Horizontal line must strictly lock Y to anchor")
+
+            let vEnd = AnnotationItem.constrainedLinePoint(from: CGPoint(x: 20, y: 50), to: CGPoint(x: 85, y: 160), orientation: .vertical)
+            expectEqual(vEnd, CGPoint(x: 20, y: 160), "Vertical line must strictly lock X to anchor")
+
+            let fSnapH = AnnotationItem.constrainedLinePoint(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 100, y: 10), orientation: .free, snapAxis: true)
+            expectEqual(fSnapH, CGPoint(x: 100, y: 0), "Shift-snapped free line near 0 deg must snap horizontal")
+
+            let fSnap45 = AnnotationItem.constrainedLinePoint(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 100, y: 95), orientation: .free, snapAxis: true)
+            expectClose(fSnap45.x, fSnap45.y, accuracy: 0.5, "Shift-snapped free line near 45 deg must snap to diagonal")
+
+            // 2. Straight line hitTest, translation, editable handles & orientation-locked handle dragging
+            let hLine = AnnotationItem.line(start: CGPoint(x: 20, y: 80), end: CGPoint(x: 180, y: 80), orientation: .horizontal, color: .red, lineWidth: 3)
+            expect(hLine.isMeaningful)
+            expect(hLine.hitTest(point: CGPoint(x: 100, y: 80)))
+            expect(!hLine.hitTest(point: CGPoint(x: 100, y: 120)))
+            expectEqual(hLine.editableHandles().count, 2)
+            expectEqual(hLine.hitTestHandle(point: CGPoint(x: 20, y: 80)), .lineStart)
+            expectEqual(hLine.hitTestHandle(point: CGPoint(x: 180, y: 80)), .lineEnd)
+
+            let hAdjusted = hLine.adjustingHandle(.lineEnd, to: CGPoint(x: 240, y: 135))
+            if case .line(let s, let e, let orient, _, _) = hAdjusted {
+                expectEqual(orient, .horizontal)
+                expectEqual(s, CGPoint(x: 20, y: 80))
+                expectEqual(e, CGPoint(x: 240, y: 80), "Dragging horizontal line endpoint must keep Y locked")
+            } else {
+                expect(false, "Adjusted line must remain .line")
+            }
+
+            let vLine = AnnotationItem.line(start: CGPoint(x: 60, y: 30), end: CGPoint(x: 60, y: 150), orientation: .vertical, color: .blue, lineWidth: 3)
+            let vAdjusted = vLine.adjustingHandle(.lineStart, to: CGPoint(x: 110, y: 10))
+            if case .line(let s, let e, _, _, _) = vAdjusted {
+                expectEqual(s, CGPoint(x: 60, y: 10), "Dragging vertical line endpoint must keep X locked")
+                expectEqual(e, CGPoint(x: 60, y: 150))
+            } else {
+                expect(false, "Adjusted vertical line must remain .line")
+            }
+
+            // 3. Polyline: meaningful check, multi-segment hit-testing, whole translation & per-vertex handle dragging
+            expect(!AnnotationItem.polyline(points: [CGPoint(x: 10, y: 10)], color: .red, lineWidth: 3).isMeaningful)
+            let poly = AnnotationItem.polyline(points: [CGPoint(x: 20, y: 20), CGPoint(x: 100, y: 80), CGPoint(x: 180, y: 30)], color: .green, lineWidth: 3)
+            expect(poly.isMeaningful)
+            expect(poly.hitTest(point: CGPoint(x: 60, y: 50)), "First polyline segment midpoint must hit-test true")
+            expect(poly.hitTest(point: CGPoint(x: 140, y: 55)), "Second polyline segment midpoint must hit-test true")
+            expect(!poly.hitTest(point: CGPoint(x: 100, y: 20)), "Point away from polyline segments must hit-test false")
+            expectEqual(poly.editableHandles().count, 3, "3-vertex polyline must expose 3 editable handles")
+            expectEqual(poly.hitTestHandle(point: CGPoint(x: 100, y: 80)), .polylineVertex(1))
+
+            let movedPoly = poly.translated(by: 15, dy: -10)
+            if case .polyline(let pts, _, _) = movedPoly {
+                expectEqual(pts, [CGPoint(x: 35, y: 10), CGPoint(x: 115, y: 70), CGPoint(x: 195, y: 20)])
+            } else {
+                expect(false, "Translated polyline must remain .polyline")
+            }
+
+            let adjustedPoly = poly.adjustingHandle(.polylineVertex(1), to: CGPoint(x: 110, y: 130))
+            if case .polyline(let pts, _, _) = adjustedPoly {
+                expectEqual(pts, [CGPoint(x: 20, y: 20), CGPoint(x: 110, y: 130), CGPoint(x: 180, y: 30)], "Dragging single polyline vertex must leave other vertices intact")
+            } else {
+                expect(false, "Adjusted polyline must remain .polyline")
+            }
         }
     }
 }

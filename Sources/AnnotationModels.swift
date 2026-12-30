@@ -7,10 +7,18 @@ enum AnnotationTool: Equatable {
     case rectangle
     case ellipse
     case arrow
+    case line
     case brush
     case mosaic
     case solidMask
     case text
+}
+
+enum LineOrientation: Equatable, Sendable {
+    case horizontal
+    case vertical
+    case free
+    case polyline
 }
 
 struct AnnotationStyle {
@@ -18,6 +26,7 @@ struct AnnotationStyle {
     var lineWidth: CGFloat
     var fontSize: CGFloat
     var mosaicBlockSize: CGFloat
+    var lineOrientation: LineOrientation = .horizontal
 
     static let palette: [NSColor] = [
         NSColor(calibratedRed: 0.96, green: 0.26, blue: 0.21, alpha: 1.0), // Red (WeChat default)
@@ -43,6 +52,9 @@ struct AnnotationStyle {
 enum AnnotationHandle: Equatable, Sendable {
     case arrowStart
     case arrowEnd
+    case lineStart
+    case lineEnd
+    case polylineVertex(Int)
     case textTopLeft
     case textTopRight
     case textBottomRight
@@ -64,6 +76,8 @@ enum AnnotationItem: Equatable {
     case rectangle(rect: CGRect, color: NSColor, lineWidth: CGFloat)
     case ellipse(rect: CGRect, color: NSColor, lineWidth: CGFloat)
     case arrow(start: CGPoint, end: CGPoint, color: NSColor, lineWidth: CGFloat)
+    case line(start: CGPoint, end: CGPoint, orientation: LineOrientation, color: NSColor, lineWidth: CGFloat)
+    case polyline(points: [CGPoint], color: NSColor, lineWidth: CGFloat)
     case brush(points: [CGPoint], color: NSColor, lineWidth: CGFloat)
     case mosaic(points: [CGPoint], brushWidth: CGFloat, blockSize: CGFloat)
     case solidMask(points: [CGPoint], brushWidth: CGFloat, color: NSColor)
@@ -76,8 +90,16 @@ enum AnnotationItem: Equatable {
         case .rectangle(let rect, _, _), .ellipse(let rect, _, _):
             let r = rect.standardized
             return r.width >= 2 && r.height >= 2
-        case .arrow(let start, let end, _, _):
+        case .arrow(let start, let end, _, _), .line(let start, let end, _, _, _):
             return hypot(end.x - start.x, end.y - start.y) >= 2
+        case .polyline(let points, _, _):
+            guard points.count >= 2 else { return false }
+            for i in 1..<points.count {
+                if hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y) >= 2 {
+                    return true
+                }
+            }
+            return false
         case .brush(let points, _, _), .mosaic(let points, _, _), .solidMask(let points, _, _):
             return !points.isEmpty
         case .text(_, let text, _, _):
@@ -96,6 +118,20 @@ enum AnnotationItem: Equatable {
             return .arrow(
                 start: CGPoint(x: start.x + dx, y: start.y + dy),
                 end: CGPoint(x: end.x + dx, y: end.y + dy),
+                color: color,
+                lineWidth: lineWidth
+            )
+        case .line(let start, let end, let orientation, let color, let lineWidth):
+            return .line(
+                start: CGPoint(x: start.x + dx, y: start.y + dy),
+                end: CGPoint(x: end.x + dx, y: end.y + dy),
+                orientation: orientation,
+                color: color,
+                lineWidth: lineWidth
+            )
+        case .polyline(let points, let color, let lineWidth):
+            return .polyline(
+                points: points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
                 color: color,
                 lineWidth: lineWidth
             )
@@ -167,14 +203,14 @@ enum AnnotationItem: Equatable {
         switch self {
         case .rectangle(let rect, _, _), .ellipse(let rect, _, _):
             return rect.standardized
-        case .arrow(let start, let end, _, _):
+        case .arrow(let start, let end, _, _), .line(let start, let end, _, _, _):
             return CGRect(
                 x: min(start.x, end.x),
                 y: min(start.y, end.y),
                 width: abs(end.x - start.x),
                 height: abs(end.y - start.y)
             )
-        case .brush(let points, _, _), .mosaic(let points, _, _), .solidMask(let points, _, _):
+        case .polyline(let points, _, _), .brush(let points, _, _), .mosaic(let points, _, _), .solidMask(let points, _, _):
             guard let first = points.first else { return .zero }
             var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
             for p in points.dropFirst() {
@@ -224,12 +260,24 @@ enum AnnotationItem: Equatable {
             let approxPxDist = abs(f) / gradNorm
             return approxPxDist <= tol
 
-        case .arrow(let start, let end, _, let lineWidth):
+        case .arrow(let start, let end, _, let lineWidth), .line(let start, let end, _, _, let lineWidth):
             let tol = max(tolerance, lineWidth * 0.5 + 6.0)
             let minX = min(start.x, end.x) - tol, maxX = max(start.x, end.x) + tol
             let minY = min(start.y, end.y) - tol, maxY = max(start.y, end.y) + tol
             guard point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY else { return false }
             return Self.distanceSquaredToSegment(point: point, a: start, b: end) <= tol * tol
+
+        case .polyline(let points, _, let lineWidth):
+            guard points.count >= 2 else { return false }
+            let tol = max(tolerance, lineWidth * 0.5 + 6.0)
+            guard boundingRect().insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
+            let tolSq = tol * tol
+            for i in 1..<points.count {
+                if Self.distanceSquaredToSegment(point: point, a: points[i - 1], b: points[i]) <= tolSq {
+                    return true
+                }
+            }
+            return false
 
         case .brush(let points, _, let lineWidth):
             guard !points.isEmpty else { return false }
@@ -307,6 +355,10 @@ enum AnnotationItem: Equatable {
             ]
         case .arrow(let start, let end, _, _):
             return [(.arrowStart, start), (.arrowEnd, end)]
+        case .line(let start, let end, _, _, _):
+            return [(.lineStart, start), (.lineEnd, end)]
+        case .polyline(let points, _, _):
+            return points.enumerated().map { (.polylineVertex($0.offset), $0.element) }
         case .text:
             let r = boundingRect().insetBy(dx: -4, dy: -2)
             return [
@@ -384,6 +436,24 @@ enum AnnotationItem: Equatable {
             default:
                 return self
             }
+        case .line(let start, let end, let orientation, let color, let lineWidth):
+            switch handle {
+            case .lineStart:
+                let constrained = Self.constrainedLinePoint(from: end, to: dragPoint, orientation: orientation)
+                return .line(start: constrained, end: end, orientation: orientation, color: color, lineWidth: lineWidth)
+            case .lineEnd:
+                let constrained = Self.constrainedLinePoint(from: start, to: dragPoint, orientation: orientation)
+                return .line(start: start, end: constrained, orientation: orientation, color: color, lineWidth: lineWidth)
+            default:
+                return self
+            }
+        case .polyline(let points, let color, let lineWidth):
+            if case .polylineVertex(let idx) = handle, points.indices.contains(idx) {
+                var updated = points
+                updated[idx] = dragPoint
+                return .polyline(points: updated, color: color, lineWidth: lineWidth)
+            }
+            return self
         case .text(let origin, let text, let color, let fontSize):
             guard !text.isEmpty else { return self }
             let origBox = CGRect(origin: origin, size: Self.cachedTextSize(for: text, fontSize: fontSize))
@@ -456,6 +526,38 @@ enum AnnotationItem: Equatable {
             }
         }
         return translated(by: dx, dy: dy)
+    }
+
+    /// Constrains a dragged line endpoint relative to `anchor` according to `orientation`.
+    /// When `orientation == .free` and `snapAxis == true` (e.g., Shift held), snaps to the nearest 45-degree angle.
+    static func constrainedLinePoint(
+        from anchor: CGPoint,
+        to target: CGPoint,
+        orientation: LineOrientation,
+        snapAxis: Bool = false
+    ) -> CGPoint {
+        switch orientation {
+        case .horizontal:
+            return CGPoint(x: target.x, y: anchor.y)
+        case .vertical:
+            return CGPoint(x: anchor.x, y: target.y)
+        case .free, .polyline:
+            guard snapAxis else { return target }
+            let dx = target.x - anchor.x
+            let dy = target.y - anchor.y
+            let len = hypot(dx, dy)
+            guard len >= 1 else { return target }
+            let sector = (atan2(dy, dx) / (.pi / 4)).rounded()
+            let sectorInt = Int(sector)
+            if sectorInt % 4 == 0 {
+                return CGPoint(x: target.x, y: anchor.y)
+            } else if abs(sectorInt) % 4 == 2 {
+                return CGPoint(x: anchor.x, y: target.y)
+            } else {
+                let angle = sector * (.pi / 4)
+                return CGPoint(x: anchor.x + cos(angle) * len, y: anchor.y + sin(angle) * len)
+            }
+        }
     }
 
     private static func distanceSquaredToSegment(point p: CGPoint, a: CGPoint, b: CGPoint) -> CGFloat {
@@ -609,6 +711,29 @@ final class AnnotationRenderer {
 
         case .arrow(let start, let end, let color, let lineWidth):
             drawWeChatArrow(in: ctx, start: start, end: end, color: color, lineWidth: lineWidth)
+
+        case .line(let start, let end, _, let color, let lineWidth):
+            guard hypot(end.x - start.x, end.y - start.y) >= 2 else { return }
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(lineWidth)
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.move(to: start)
+            ctx.addLine(to: end)
+            ctx.strokePath()
+
+        case .polyline(let points, let color, let lineWidth):
+            guard points.count >= 2 else { return }
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(lineWidth)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.beginPath()
+            ctx.move(to: points[0])
+            for pt in points.dropFirst() {
+                ctx.addLine(to: pt)
+            }
+            ctx.strokePath()
 
         case .brush(let points, let color, let lineWidth):
             guard points.count >= 2 else {

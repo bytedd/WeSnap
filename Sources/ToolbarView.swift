@@ -220,6 +220,8 @@ final class ToolbarView: NSView {
     private var watermarkButton: ToolbarIconButton!
     private var recordGIFButton: ToolbarIconButton!
     private var recordVideoButton: ToolbarIconButton!
+    private var lineOrientationButtons: [LineOrientation: ToolbarIconButton] = [:]
+    private var lineOrientationDivider: NSView!
     private var sizeButtons: [NSButton] = []
     private var colorButtons: [NSButton] = []
     private var styleDivider: NSView!
@@ -294,6 +296,7 @@ final class ToolbarView: NSView {
             (.rectangle, "rectangle", "矩形标注", "框选重点区域"),
             (.ellipse, "circle", "椭圆标注", "圈出重点内容"),
             (.arrow, "arrow.up.right", "箭头标注", "绘制指向箭头"),
+            (.line, "line.diagonal", "直线 / 折线", "绘制水平直线、垂直直线、自由斜线或连续折线"),
             (.brush, "pencil", "画笔涂鸦", "自由手绘线条"),
             (.mosaic, "checkerboard.rectangle", "像素马赛克", "涂抹真实像素格马赛克（防 Depix 还原）"),
             (.solidMask, "square.fill", "色块遮罩", "纯色涂抹遮挡敏感信息，支持在下方选色"),
@@ -415,6 +418,44 @@ final class ToolbarView: NSView {
             stack.bottomAnchor.constraint(equalTo: styleBar.bottomAnchor)
         ])
 
+        // 4 line modes (shown only when activeTool == .line)
+        let lineModes: [(LineOrientation, Int, String, String, String)] = [
+            (.horizontal, 0, "水平直线", "拖拽绘制严格水平的直线", "horizontal"),
+            (.vertical, 1, "垂直直线", "拖拽绘制严格垂直的直线", "vertical"),
+            (.free, 2, "自由斜线", "任意角度直线，按住 Shift 可临时吸附 45° / 水平 / 垂直", "free"),
+            (.polyline, 3, "连续折线", "逐点点击绘制连续线段，双击、回车或右键结束", "polyline")
+        ]
+        for (mode, tag, title, detail, idSuffix) in lineModes {
+            let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
+            btn.isBordered = false
+            btn.title = ""
+            btn.tag = tag
+            btn.hoverTitle = title
+            btn.hoverDetail = detail
+            btn.onHoverChange = { [weak self] button, entered, t, d in
+                if entered {
+                    self?.tooltipController.buttonDidEnter(button, title: t, detail: d)
+                } else {
+                    self?.tooltipController.buttonDidExit(button)
+                }
+            }
+            btn.target = self
+            btn.action = #selector(lineOrientationClicked(_:))
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 7
+            btn.setAccessibilityIdentifier("toolbar.lineMode.\(idSuffix)")
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: 28),
+                btn.heightAnchor.constraint(equalToConstant: 28)
+            ])
+            lineOrientationButtons[mode] = btn
+            stack.addArrangedSubview(btn)
+        }
+
+        lineOrientationDivider = makeDivider()
+        stack.addArrangedSubview(lineOrientationDivider)
+
         // 3 size dots (small, medium, large)
         let dotDiameters: [CGFloat] = [7, 11, 15]
         for (idx, d) in dotDiameters.enumerated() {
@@ -467,7 +508,14 @@ final class ToolbarView: NSView {
 
     func layoutBars(styleBarBelow: Bool) {
         let totalW = preferredSize.width
-        let styleW: CGFloat = (activeTool == .mosaic) ? 132 : 336
+        let styleW: CGFloat
+        if activeTool == .mosaic {
+            styleW = 132
+        } else if activeTool == .line {
+            styleW = 502
+        } else {
+            styleW = 336
+        }
         if showsStyleBar {
             styleBar.isHidden = false
             if styleBarBelow {
@@ -502,6 +550,12 @@ final class ToolbarView: NSView {
         refreshToolButtons()
         refreshStyleSelection()
         delegate?.toolbarDidSelectTool(activeTool)
+    }
+
+    func selectLineOrientation(_ orientation: LineOrientation) {
+        style.lineOrientation = orientation
+        refreshStyleSelection()
+        delegate?.toolbarDidUpdateStyle(style)
     }
 
     func setAnnotationDragEnabled(_ enabled: Bool) {
@@ -562,6 +616,18 @@ final class ToolbarView: NSView {
     }
 
     private func refreshStyleSelection() {
+        let showLineModes = (activeTool == .line)
+        lineOrientationDivider?.isHidden = !showLineModes
+        for (mode, btn) in lineOrientationButtons {
+            btn.isHidden = !showLineModes
+            let selected = (mode == style.lineOrientation)
+            btn.isToolActive = selected
+            btn.image = makeLineOrientationImage(
+                mode,
+                color: selected ? weChatGreen : NSColor(calibratedWhite: 0.35, alpha: 1.0)
+            )
+        }
+
         let selectedSizeIdx: Int
         if activeTool == .text {
             selectedSizeIdx = AnnotationStyle.fontSizes.firstIndex(of: style.fontSize) ?? 1
@@ -645,6 +711,36 @@ final class ToolbarView: NSView {
         return v
     }
 
+    private func makeLineOrientationImage(_ orientation: LineOrientation, color: NSColor) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            let path = NSBezierPath()
+            path.lineWidth = 1.9
+            path.lineCapStyle = .round
+            switch orientation {
+            case .horizontal:
+                path.move(to: NSPoint(x: 3, y: 9))
+                path.line(to: NSPoint(x: 15, y: 9))
+            case .vertical:
+                path.move(to: NSPoint(x: 9, y: 3))
+                path.line(to: NSPoint(x: 9, y: 15))
+            case .free:
+                path.move(to: NSPoint(x: 4, y: 4))
+                path.line(to: NSPoint(x: 14, y: 14))
+            case .polyline:
+                path.lineJoinStyle = .round
+                path.move(to: NSPoint(x: 3, y: 5))
+                path.line(to: NSPoint(x: 7.5, y: 13))
+                path.line(to: NSPoint(x: 11, y: 6.5))
+                path.line(to: NSPoint(x: 15, y: 13.5))
+            }
+            color.setStroke()
+            path.stroke()
+            return true
+        }
+        return img
+    }
+
     private func makeCircleImage(diameter: CGFloat, color: NSColor) -> NSImage {
         let img = NSImage(size: NSSize(width: diameter, height: diameter))
         img.lockFocus()
@@ -687,6 +783,7 @@ final class ToolbarView: NSView {
         case .mosaic: return 5
         case .solidMask: return 6
         case .text: return 7
+        case .line: return 8
         }
     }
 
@@ -699,12 +796,24 @@ final class ToolbarView: NSView {
         case 5: return .mosaic
         case 6: return .solidMask
         case 7: return .text
+        case 8: return .line
         default: return .none
         }
     }
 
     @objc private func toolButtonClicked(_ sender: NSButton) {
         selectTool(toolForTag(sender.tag))
+    }
+
+    @objc private func lineOrientationClicked(_ sender: NSButton) {
+        let orientation: LineOrientation
+        switch sender.tag {
+        case 0: orientation = .horizontal
+        case 1: orientation = .vertical
+        case 2: orientation = .free
+        default: orientation = .polyline
+        }
+        selectLineOrientation(orientation)
     }
 
     @objc private func sizeClicked(_ sender: NSButton) {

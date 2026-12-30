@@ -6,9 +6,10 @@ private final class SpyToolbarDelegate: ToolbarViewDelegate {
     var startedGIFCount = 0
     var tappedDoneCount = 0
     var selectedTools: [AnnotationTool] = []
+    var updatedStyles: [AnnotationStyle] = []
 
     func toolbarDidSelectTool(_ tool: AnnotationTool) { selectedTools.append(tool) }
-    func toolbarDidUpdateStyle(_ style: AnnotationStyle) {}
+    func toolbarDidUpdateStyle(_ style: AnnotationStyle) { updatedStyles.append(style) }
     func toolbarDidToggleAnnotationDrag(_ enabled: Bool) {}
     func toolbarDidToggleWatermarkEdit(_ enabled: Bool) {}
     func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
@@ -46,7 +47,7 @@ enum ToolbarAndOCRUITests {
             }
             expect(badTooltips.isEmpty, "Toolbar must not advertise removed shortcut tooltips: \(badTooltips)")
 
-            for tool: AnnotationTool in [.none, .rectangle, .mosaic, .solidMask, .text] {
+            for tool: AnnotationTool in [.none, .rectangle, .line, .mosaic, .solidMask, .text] {
                 if toolbar.activeTool != tool {
                     toolbar.selectTool(tool)
                 }
@@ -75,6 +76,28 @@ enum ToolbarAndOCRUITests {
             let maxMinX = mainButtons.map(\.frame.minX).max() ?? -1
             expectEqual(doneBtn.frame.minX, maxMinX, "Done checkmark must be strictly the rightmost button in mainBar")
             expect(settingsBtn.frame.maxX < cancelBtn.frame.minX && cancelBtn.frame.maxX < doneBtn.frame.minX, "Order must be Open Settings -> Cancel -> Done")
+
+            let lineBtn = try require(findView(in: mainBar, identifier: "toolbar.tool.line") as? NSButton, "toolbar.tool.line must exist")
+            let arrowBtn = try require(findView(in: mainBar, identifier: "toolbar.tool.arrow") as? NSButton, "toolbar.tool.arrow must exist")
+            let brushBtn = try require(findView(in: mainBar, identifier: "toolbar.tool.brush") as? NSButton, "toolbar.tool.brush must exist")
+            expect(arrowBtn.frame.maxX < lineBtn.frame.minX && lineBtn.frame.maxX < brushBtn.frame.minX, "Line tool must sit between arrow and brush")
+
+            let hModeBtn = try require(findView(in: toolbar, identifier: "toolbar.lineMode.horizontal") as? NSButton, "toolbar.lineMode.horizontal must exist")
+            let vModeBtn = try require(findView(in: toolbar, identifier: "toolbar.lineMode.vertical") as? NSButton, "toolbar.lineMode.vertical must exist")
+            let fModeBtn = try require(findView(in: toolbar, identifier: "toolbar.lineMode.free") as? NSButton, "toolbar.lineMode.free must exist")
+            let pModeBtn = try require(findView(in: toolbar, identifier: "toolbar.lineMode.polyline") as? NSButton, "toolbar.lineMode.polyline must exist")
+            expect(hModeBtn.isHidden && vModeBtn.isHidden && fModeBtn.isHidden && pModeBtn.isHidden, "Line mode buttons must be hidden when non-line tool is active")
+
+            toolbar.selectTool(.line)
+            toolbar.layoutBars(styleBarBelow: true)
+            expect(!hModeBtn.isHidden && !vModeBtn.isHidden && !fModeBtn.isHidden && !pModeBtn.isHidden, "All 4 line mode buttons must be visible when .line is active")
+            vModeBtn.performClick(nil)
+            expectEqual(toolbar.style.lineOrientation, .vertical)
+            fModeBtn.performClick(nil)
+            expectEqual(toolbar.style.lineOrientation, .free)
+            pModeBtn.performClick(nil)
+            expectEqual(toolbar.style.lineOrientation, .polyline)
+            expectEqual(spy.updatedStyles.last?.lineOrientation, .polyline)
 
             doneBtn.performClick(nil)
             settingsBtn.performClick(nil)
