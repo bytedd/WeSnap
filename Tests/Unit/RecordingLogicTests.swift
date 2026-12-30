@@ -262,6 +262,52 @@ enum RecordingLogicTests {
                 isRecording: false, availableBytes: nil, minimumBytes: minimum
             ) == nil, "Unavailable filesystem metadata must not fabricate a disk-full error")
         }
+
+        r.register(.unit, "RecordingFrameProcessor & CaptureOverlayGeometry: preserves text & shape annotations during GIF/MP4 recording") {
+            let sel = CGRect(x: 100, y: 80, width: 200, height: 140)
+            let red = NSColor(srgbRed: 0.96, green: 0.26, blue: 0.21, alpha: 1.0)
+            let items: [AnnotationItem] = [
+                .rectangle(rect: CGRect(x: 120, y: 100, width: 100, height: 60), color: red, lineWidth: 4),
+                .text(origin: CGPoint(x: 130, y: 120), text: "KEEP", color: red, fontSize: 22),
+                .mosaic(points: [CGPoint(x: 150, y: 150)], brushWidth: 20, blockSize: 16),
+                .solidMask(points: [CGPoint(x: 160, y: 150)], brushWidth: 20, color: red)
+            ]
+
+            let overlays = CaptureOverlayGeometry.buildRecordingOverlayAnnotations(from: items, selectionRect: sel)
+            expectEqual(overlays.count, 2, "Must preserve non-mask annotations (rect + text) and exclude mosaic/solidMask")
+            if case .rectangle(let r, _, _) = overlays[0] {
+                expectEqual(r, CGRect(x: 20, y: 20, width: 100, height: 60), "Annotation must translate into selection-local coordinates")
+            } else {
+                expect(false, "First preserved annotation must be rectangle")
+            }
+
+            let w = 200, h = 140
+            var frame = [UInt8](repeating: 255, count: w * h * 4)
+            let opts = RecordingOptions(
+                format: .gif,
+                captureSystemAudio: false,
+                maskRegions: [],
+                overlayAnnotations: overlays,
+                selectionSize: sel.size,
+                watermarkConfig: .default,
+                watermarkOverride: nil
+            )
+            let proc = RecordingFrameProcessor(options: opts, scaleFactor: 1.0)
+            expect(proc.needsProcessing, "Processor must activate when overlayAnnotations are present")
+            proc.prepareWatermarkOverlay(pixelSize: CGSize(width: w, height: h))
+            frame.withUnsafeMutableBufferPointer {
+                proc.processInPlaceBGRA($0.baseAddress!, width: w, height: h, bytesPerRow: w * 4)
+            }
+
+            var redPixels = 0
+            for idx in stride(from: 0, to: frame.count, by: 4) {
+                let b = frame[idx], g = frame[idx + 1], rCh = frame[idx + 2]
+                if rCh > 200 && g < 120 && b < 120 {
+                    redPixels += 1
+                }
+            }
+            expect(redPixels > 200, "Preserved rectangle & text annotations must render onto recorded BGRA frame (got \(redPixels) red pixels)")
+        }
     }
 }
 

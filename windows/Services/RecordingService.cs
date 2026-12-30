@@ -22,6 +22,9 @@ public sealed class RecordingOptions
     public List<RectangleF> MosaicNormalizedRects { get; init; } = new();
     public List<RecordingMaskRegion> MaskRegions { get; init; } = new();
     public bool SolidRedaction { get; init; } = false;
+    /// Optional pre-rendered premultiplied BGRA annotation overlay preserved from capture.
+    public byte[]? OverlayAnnotationBgra { get; init; }
+    public Rectangle OverlayAnnotationRoi { get; init; }
     public WatermarkConfig Watermark { get; init; } = new();
     public WatermarkSessionOverride? WatermarkOverride { get; init; }
 
@@ -344,7 +347,13 @@ public sealed class RecordingService : IDisposable
             MosaicProcessor.ApplyMaskRegionsInPlaceBgra(bgra, width, height, _cachedMaskRegions);
         }
 
-        // 2. Compact tight-ROI premultiplied alpha blend for watermark (stores only non-empty ROI bytes)
+        // 2. Preserved non-mask annotation overlay (drawn above masks, below watermark)
+        if (_options.OverlayAnnotationBgra != null && _options.OverlayAnnotationRoi.Width > 0 && _options.OverlayAnnotationRoi.Height > 0)
+        {
+            BlendPremultipliedRoiBgra(bgra, width, height, _options.OverlayAnnotationBgra, _options.OverlayAnnotationRoi);
+        }
+
+        // 3. Compact tight-ROI premultiplied alpha blend for watermark (stores only non-empty ROI bytes)
         if (_cachedWatermarkRoiBgra != null && _cachedWatermarkRoi.Width > 0 && _cachedWatermarkRoi.Height > 0)
         {
             BlendPremultipliedRoiBgra(bgra, width, height, _cachedWatermarkRoiBgra, _cachedWatermarkRoi);

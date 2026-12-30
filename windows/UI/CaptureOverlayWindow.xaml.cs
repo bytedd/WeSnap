@@ -581,7 +581,7 @@ public partial class CaptureOverlayWindow : Window
             _activeRecorder = recorder;
             var selGlobalDips = new WpfRect(Left + _selection.X, Top + _selection.Y, _selection.Width, _selection.Height);
             var virtDips = new WpfRect(Left, Top, Width, Height);
-            var hud = new RecordingHudWindow(format, selGlobalDips, virtDips);
+            var hud = new RecordingHudWindow(format, selGlobalDips, virtDips, options.CaptureSystemAudio);
             hud.Show();
             if (!hud.IsSafeForCapture)
             {

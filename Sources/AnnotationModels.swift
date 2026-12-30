@@ -820,4 +820,83 @@ final class AnnotationRenderer {
 
         return ctx.makeImage()
     }
+
+    /// Pre-renders selection-local non-mask annotations (rectangle, ellipse, arrow, brush, text)
+    /// into a tight premultiplied BGRA ROI overlay for zero-overhead per-frame compositing during GIF/MP4 recording.
+    static func makeOverlayBGRA(
+        items: [AnnotationItem],
+        selectionSize: CGSize,
+        pixelSize: CGSize
+    ) -> WatermarkRenderer.CachedBGRAOverlay? {
+        guard !items.isEmpty,
+              selectionSize.width >= 1, selectionSize.height >= 1,
+              pixelSize.width >= 1, pixelSize.height >= 1 else { return nil }
+        let w = max(1, Int(pixelSize.width.rounded()))
+        let h = max(1, Int(pixelSize.height.rounded()))
+        var fullBytes = [UInt8](repeating: 0, count: w * h * 4)
+        let rendered: Bool = fullBytes.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bytesPerRow: w * 4,
+                    space: WeSnapTheme.sRGBColorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else { return false }
+            ctx.interpolationQuality = .high
+            let scaleX = CGFloat(w) / selectionSize.width
+            let scaleY = CGFloat(h) / selectionSize.height
+            ctx.scaleBy(x: scaleX, y: scaleY)
+            let localBounds = CGRect(origin: .zero, size: selectionSize)
+            ctx.clip(to: localBounds)
+            drawAnnotations(items, in: ctx, viewBounds: localBounds, pixelatedCache: [:])
+            return true
+        }
+        guard rendered else { return nil }
+
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        fullBytes.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for y in 0..<h {
+                let rowOff = y * w * 4
+                for x in 0..<w {
+                    if ptr[rowOff + x * 4 + 3] != 0 {
+                        if x < minX { minX = x }
+                        if x > maxX { maxX = x }
+                        if y < minY { minY = y }
+                        if y > maxY { maxY = y }
+                    }
+                }
+            }
+        }
+        if maxX < minX || maxY < minY {
+            return WatermarkRenderer.CachedBGRAOverlay(bytes: [], width: w, height: h, roiX0: 0, roiY0: 0, roiX1: 0, roiY1: 0)
+        }
+        let roiW = maxX - minX + 1
+        let roiH = maxY - minY + 1
+        let roiRowBytes = roiW * 4
+        let fullRowBytes = w * 4
+        var compact = [UInt8](repeating: 0, count: roiH * roiRowBytes)
+        fullBytes.withUnsafeBytes { srcRaw in
+            compact.withUnsafeMutableBytes { dstRaw in
+                guard let sPtr = srcRaw.baseAddress, let dPtr = dstRaw.baseAddress else { return }
+                for dy in 0..<roiH {
+                    let srcOff = (minY + dy) * fullRowBytes + minX * 4
+                    let dstOff = dy * roiRowBytes
+                    memcpy(dPtr + dstOff, sPtr + srcOff, roiRowBytes)
+                }
+            }
+        }
+        return WatermarkRenderer.CachedBGRAOverlay(
+            bytes: compact,
+            width: w,
+            height: h,
+            roiX0: minX,
+            roiY0: minY,
+            roiX1: maxX + 1,
+            roiY1: maxY + 1
+        )
+    }
 }

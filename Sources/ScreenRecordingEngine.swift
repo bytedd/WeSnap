@@ -94,6 +94,10 @@ struct RecordingOptions {
     let captureSystemAudio: Bool
     /// Normalized mask regions (0...1, AppKit bottom-left origin) inside the recording rect.
     let maskRegions: [RecordingMaskRegion]
+    /// Selection-local non-mask annotations (rectangle, ellipse, arrow, brush, text) preserved from capture.
+    let overlayAnnotations: [AnnotationItem]
+    /// Logical selection size in AppKit points used to scale `overlayAnnotations` to pixel buffers.
+    let selectionSize: CGSize
     let watermarkConfig: WatermarkConfig
     let watermarkOverride: WatermarkSessionOverride?
 
@@ -103,12 +107,16 @@ struct RecordingOptions {
         format: RecordingFormat,
         captureSystemAudio: Bool,
         maskRegions: [RecordingMaskRegion],
+        overlayAnnotations: [AnnotationItem] = [],
+        selectionSize: CGSize = .zero,
         watermarkConfig: WatermarkConfig,
         watermarkOverride: WatermarkSessionOverride?
     ) {
         self.format = format
         self.captureSystemAudio = captureSystemAudio
         self.maskRegions = maskRegions
+        self.overlayAnnotations = overlayAnnotations
+        self.selectionSize = selectionSize
         self.watermarkConfig = watermarkConfig
         self.watermarkOverride = watermarkOverride
     }
@@ -127,6 +135,8 @@ struct RecordingOptions {
         self.maskRegions = mosaicRectsNormalized.map {
             RecordingMaskRegion(rectNormalized: $0, isSolid: solidRedaction)
         }
+        self.overlayAnnotations = []
+        self.selectionSize = .zero
         self.watermarkConfig = watermarkConfig
         self.watermarkOverride = watermarkOverride
     }
@@ -188,11 +198,15 @@ enum FastFrameHash {
 final class RecordingFrameProcessor {
     private let mosaicRegions: [RecordingMaskRegion]
     private let solidRegions: [RecordingMaskRegion]
+    private let overlayAnnotations: [AnnotationItem]
+    private let selectionSize: CGSize
     private let watermarkConfig: WatermarkConfig
     private let watermarkOverride: WatermarkSessionOverride?
     private let watermarkEnabled: Bool
     private let scaleFactor: CGFloat
 
+    private var cachedAnnotationsSize: CGSize = .zero
+    private var cachedAnnotationsBGRA: WatermarkRenderer.CachedBGRAOverlay?
     private var cachedWatermarkSize: CGSize = .zero
     private var cachedWatermarkBGRA: WatermarkRenderer.CachedBGRAOverlay?
     private var rngState: UInt64
@@ -200,6 +214,8 @@ final class RecordingFrameProcessor {
     init(options: RecordingOptions, scaleFactor: CGFloat) {
         self.mosaicRegions = options.maskRegions.filter { !$0.isSolid }
         self.solidRegions = options.maskRegions.filter { $0.isSolid }
+        self.overlayAnnotations = options.overlayAnnotations
+        self.selectionSize = options.selectionSize
         self.watermarkConfig = options.watermarkConfig
         self.watermarkOverride = options.watermarkOverride
         self.watermarkEnabled = options.watermarkActiveForFormat
@@ -210,15 +226,26 @@ final class RecordingFrameProcessor {
     }
 
     var needsProcessing: Bool {
-        !mosaicRegions.isEmpty || !solidRegions.isEmpty || watermarkEnabled
+        !mosaicRegions.isEmpty || !solidRegions.isEmpty || !overlayAnnotations.isEmpty || watermarkEnabled
     }
 
-    /// Pre-renders the watermark overlay on the main thread before capture starts so `sampleQueue`
-    /// never touches main-thread-only AppKit text/image drawing APIs.
+    /// Pre-renders annotation and watermark overlays on the main thread before capture starts so
+    /// `sampleQueue` never touches main-thread-only AppKit text/image drawing APIs.
     @MainActor
     func prepareWatermarkOverlay(pixelSize: CGSize) {
-        guard watermarkEnabled, pixelSize.width > 0, pixelSize.height > 0 else { return }
-        if cachedWatermarkSize != pixelSize {
+        guard pixelSize.width > 0, pixelSize.height > 0 else { return }
+        if !overlayAnnotations.isEmpty, cachedAnnotationsSize != pixelSize {
+            cachedAnnotationsSize = pixelSize
+            let effectiveSelection = (selectionSize.width >= 1 && selectionSize.height >= 1)
+                ? selectionSize
+                : CGSize(width: pixelSize.width / scaleFactor, height: pixelSize.height / scaleFactor)
+            cachedAnnotationsBGRA = AnnotationRenderer.makeOverlayBGRA(
+                items: overlayAnnotations,
+                selectionSize: effectiveSelection,
+                pixelSize: pixelSize
+            )
+        }
+        if watermarkEnabled, cachedWatermarkSize != pixelSize {
             cachedWatermarkSize = pixelSize
             cachedWatermarkBGRA = WatermarkRenderer.makeOverlayBGRA(
                 config: watermarkConfig,
@@ -346,7 +373,37 @@ final class RecordingFrameProcessor {
             }
         }
 
-        // 2. Cached pure-CPU premultiplied BGRA watermark blend (only touches tight watermark ROI)
+        // 2. Cached pure-CPU premultiplied BGRA annotation overlay blend (above masks, below watermark)
+        if !overlayAnnotations.isEmpty {
+            let sz = CGSize(width: width, height: height)
+            if cachedAnnotationsSize != sz {
+                cachedAnnotationsSize = sz
+                let effectiveSelection = (selectionSize.width >= 1 && selectionSize.height >= 1)
+                    ? selectionSize
+                    : CGSize(width: sz.width / scaleFactor, height: sz.height / scaleFactor)
+                if Thread.isMainThread {
+                    cachedAnnotationsBGRA = AnnotationRenderer.makeOverlayBGRA(
+                        items: overlayAnnotations,
+                        selectionSize: effectiveSelection,
+                        pixelSize: sz
+                    )
+                } else {
+                    let items = overlayAnnotations
+                    cachedAnnotationsBGRA = DispatchQueue.main.sync {
+                        AnnotationRenderer.makeOverlayBGRA(
+                            items: items,
+                            selectionSize: effectiveSelection,
+                            pixelSize: sz
+                        )
+                    }
+                }
+            }
+            if let ann = cachedAnnotationsBGRA {
+                blendOverlay(ann, into: base, width: width, height: height, bytesPerRow: bytesPerRow)
+            }
+        }
+
+        // 3. Cached pure-CPU premultiplied BGRA watermark blend (only touches tight watermark ROI)
         if watermarkEnabled {
             let sz = CGSize(width: width, height: height)
             if cachedWatermarkSize != sz {
@@ -372,35 +429,46 @@ final class RecordingFrameProcessor {
                     }
                 }
             }
-            if let wm = cachedWatermarkBGRA, wm.roiWidth > 0, wm.roiHeight > 0 {
-                let rx0 = max(0, wm.roiX0)
-                let ry0 = max(0, wm.roiY0)
-                let rx1 = min(width, wm.roiX1)
-                let ry1 = min(height, wm.roiY1)
-                let roiRowBytes = wm.roiWidth * 4
-                wm.bytes.withUnsafeBufferPointer { wmBuf in
-                    guard let wmPtr = wmBuf.baseAddress else { return }
-                    for py in ry0..<ry1 {
-                        let dstRow = base + py * bytesPerRow
-                        let srcRow = wmPtr + (py - wm.roiY0) * roiRowBytes
-                        for px in rx0..<rx1 {
-                            let dOff = px * 4
-                            let sOff = (px - wm.roiX0) * 4
-                            let srcA = Int(srcRow[sOff + 3])
-                            if srcA == 0 { continue }
-                            if srcA == 255 {
-                                dstRow[dOff] = srcRow[sOff]
-                                dstRow[dOff + 1] = srcRow[sOff + 1]
-                                dstRow[dOff + 2] = srcRow[sOff + 2]
-                                dstRow[dOff + 3] = 255
-                            } else {
-                                let invA = 255 - srcA
-                                dstRow[dOff] = UInt8(min(255, Int(srcRow[sOff]) + (Int(dstRow[dOff]) * invA + 127) / 255))
-                                dstRow[dOff + 1] = UInt8(min(255, Int(srcRow[sOff + 1]) + (Int(dstRow[dOff + 1]) * invA + 127) / 255))
-                                dstRow[dOff + 2] = UInt8(min(255, Int(srcRow[sOff + 2]) + (Int(dstRow[dOff + 2]) * invA + 127) / 255))
-                                dstRow[dOff + 3] = 255
-                            }
-                        }
+            if let wm = cachedWatermarkBGRA {
+                blendOverlay(wm, into: base, width: width, height: height, bytesPerRow: bytesPerRow)
+            }
+        }
+    }
+
+    private func blendOverlay(
+        _ overlay: WatermarkRenderer.CachedBGRAOverlay,
+        into base: UnsafeMutablePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) {
+        guard overlay.roiWidth > 0, overlay.roiHeight > 0 else { return }
+        let rx0 = max(0, overlay.roiX0)
+        let ry0 = max(0, overlay.roiY0)
+        let rx1 = min(width, overlay.roiX1)
+        let ry1 = min(height, overlay.roiY1)
+        let roiRowBytes = overlay.roiWidth * 4
+        overlay.bytes.withUnsafeBufferPointer { ovBuf in
+            guard let ovPtr = ovBuf.baseAddress else { return }
+            for py in ry0..<ry1 {
+                let dstRow = base + py * bytesPerRow
+                let srcRow = ovPtr + (py - overlay.roiY0) * roiRowBytes
+                for px in rx0..<rx1 {
+                    let dOff = px * 4
+                    let sOff = (px - overlay.roiX0) * 4
+                    let srcA = Int(srcRow[sOff + 3])
+                    if srcA == 0 { continue }
+                    if srcA == 255 {
+                        dstRow[dOff] = srcRow[sOff]
+                        dstRow[dOff + 1] = srcRow[sOff + 1]
+                        dstRow[dOff + 2] = srcRow[sOff + 2]
+                        dstRow[dOff + 3] = 255
+                    } else {
+                        let invA = 255 - srcA
+                        dstRow[dOff] = UInt8(min(255, Int(srcRow[sOff]) + (Int(dstRow[dOff]) * invA + 127) / 255))
+                        dstRow[dOff + 1] = UInt8(min(255, Int(srcRow[sOff + 1]) + (Int(dstRow[dOff + 1]) * invA + 127) / 255))
+                        dstRow[dOff + 2] = UInt8(min(255, Int(srcRow[sOff + 2]) + (Int(dstRow[dOff + 2]) * invA + 127) / 255))
+                        dstRow[dOff + 3] = 255
                     }
                 }
             }
@@ -652,6 +720,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     private var borderWindow: NSPanel?
     private var hudWindow: NSPanel?
     private var timerLabel: NSTextField?
+    private var gifProgressFillView: NSView?
+    private var gifProgressWidthConstraint: NSLayoutConstraint?
+    private var hudCardWidth: CGFloat = 446
 
     @MainActor
     static var isRecording: Bool { activeController != nil }
@@ -1145,16 +1216,19 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         let borderView = RecordingBorderView(
             frame: NSRect(origin: .zero, size: borderFrame.size),
             inset: pad,
-            mosaicRectsNormalized: options.mosaicRectsNormalized
+            mosaicRectsNormalized: options.mosaicRectsNormalized,
+            overlayAnnotations: options.overlayAnnotations
         )
         bWin.contentView = borderView
         bWin.orderFrontRegardless()
         self.borderWindow = bWin
 
-        // 2. Floating WeChat-light mini control bar outside the recording area
-        let hudW: CGFloat = 290
-        let hudH: CGFloat = 42
-        let margin: CGFloat = 10
+        // 2. Modern enlarged WeSnap 2.0 floating control bar outside the recording area
+        let isGIF = (options.format == .gif)
+        let hudW: CGFloat = isGIF ? 446 : 448
+        let hudH: CGFloat = 58
+        self.hudCardWidth = hudW
+        let margin: CGFloat = 12
         var hudX = globalSel.midX - hudW / 2
         hudX = max(screenFrame.minX + 10, min(screenFrame.maxX - hudW - 10, hudX))
         var hudY = globalSel.minY - hudH - margin
@@ -1178,74 +1252,220 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         hWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let card = NSView(frame: NSRect(origin: .zero, size: NSSize(width: hudW, height: hudH)))
-        WeSnapTheme.applyFloatingCardStyle(to: card, cornerRadius: 11, withShadow: false)
+        WeSnapTheme.applyFloatingCardStyle(to: card, cornerRadius: 16, withShadow: false)
+        card.layer?.backgroundColor = NSColor(calibratedWhite: 0.995, alpha: 0.98).cgColor
+        card.layer?.borderColor = NSColor(calibratedRed: 0.84, green: 0.86, blue: 0.89, alpha: 1.0).cgColor
+        card.layer?.borderWidth = 1.0
+        card.layer?.masksToBounds = true
 
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.backgroundColor = WeSnapTheme.cancelRed.cgColor
-        dot.layer?.cornerRadius = 4.5
-        dot.translatesAutoresizingMaskIntoConstraints = false
+        let grip = RecordingDragGripView()
+        grip.translatesAutoresizingMaskIntoConstraints = false
 
-        let badgeText = options.format == .gif
-            ? "GIF · 最长60秒"
-            : (options.captureSystemAudio ? "MP4 · 有声" : "MP4 · 静音")
-        let badge = NSTextField(labelWithString: badgeText)
-        badge.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        badge.textColor = WeSnapTheme.textPrimary
-        badge.translatesAutoresizingMaskIntoConstraints = false
+        let pulseDot = RecordingPulseDotView()
+        pulseDot.translatesAutoresizingMaskIntoConstraints = false
 
-        let tLbl = NSTextField(labelWithString: "00:00")
-        tLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
-        tLbl.textColor = WeSnapTheme.textSecondary
+        // Format pill badge (GIF / MP4)
+        let badgeContainer = NSView()
+        badgeContainer.wantsLayer = true
+        badgeContainer.layer?.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.95, blue: 0.97, alpha: 1.0).cgColor
+        badgeContainer.layer?.cornerRadius = 7
+        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        let badgeLabel = NSTextField(labelWithString: options.format.displayName)
+        badgeLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+        badgeLabel.textColor = WeSnapTheme.textPrimary
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeContainer.addSubview(badgeLabel)
+        NSLayoutConstraint.activate([
+            badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 9),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -9),
+            badgeLabel.centerYAnchor.constraint(equalTo: badgeContainer.centerYAnchor),
+            badgeContainer.heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        // Optional MP4 audio status indicator
+        var audioView: NSView?
+        if !isGIF {
+            let stack = NSStackView()
+            stack.orientation = .horizontal
+            stack.spacing = 4
+            stack.alignment = .centerY
+            stack.translatesAutoresizingMaskIntoConstraints = false
+
+            let symbolName = options.captureSystemAudio ? "speaker.wave.2.fill" : "speaker.slash.fill"
+            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+                let iv = NSImageView(image: sym.withSymbolConfiguration(cfg) ?? sym)
+                iv.contentTintColor = NSColor(calibratedRed: 0.36, green: 0.39, blue: 0.45, alpha: 1.0)
+                stack.addArrangedSubview(iv)
+            }
+            let aLbl = NSTextField(labelWithString: options.captureSystemAudio ? "有声" : "静音")
+            aLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+            aLbl.textColor = NSColor(calibratedRed: 0.36, green: 0.39, blue: 0.45, alpha: 1.0)
+            stack.addArrangedSubview(aLbl)
+            audioView = stack
+        }
+
+        let tLbl = NSTextField(labelWithString: "")
+        tLbl.attributedStringValue = Self.formattedTimerString(elapsedSeconds: 0, isGIF: isGIF)
         tLbl.translatesAutoresizingMaskIntoConstraints = false
         self.timerLabel = tLbl
 
-        let stopBtn = NSButton(title: "停止", target: self, action: #selector(stopAndSaveClicked))
-        stopBtn.bezelStyle = .rounded
-        stopBtn.controlSize = .small
-        stopBtn.contentTintColor = WeSnapTheme.green
+        let divider = NSView()
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.10).cgColor
+        divider.translatesAutoresizingMaskIntoConstraints = false
+
+        let stopBtn = RecordingHUDButton(
+            title: "停止保存",
+            style: .primaryGreen,
+            showsStopSquare: true,
+            target: self,
+            action: #selector(stopAndSaveClicked)
+        )
         stopBtn.translatesAutoresizingMaskIntoConstraints = false
 
-        let cancelBtn = NSButton(title: "取消", target: self, action: #selector(cancelClicked))
-        cancelBtn.bezelStyle = .rounded
-        cancelBtn.controlSize = .small
+        let cancelBtn = RecordingHUDButton(
+            title: "取消",
+            style: .secondaryGray,
+            showsStopSquare: false,
+            target: self,
+            action: #selector(cancelClicked)
+        )
         cancelBtn.translatesAutoresizingMaskIntoConstraints = false
 
-        for v in [dot, badge, tLbl, stopBtn, cancelBtn] { card.addSubview(v) }
-        NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            dot.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: 9),
-            dot.heightAnchor.constraint(equalToConstant: 9),
+        let contentCenterOffsetY: CGFloat = isGIF ? 1.5 : 0
 
-            badge.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
-            badge.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+        for v in [grip, pulseDot, badgeContainer, tLbl, divider, stopBtn, cancelBtn] { card.addSubview(v) }
+        if let audioView { card.addSubview(audioView) }
 
-            tLbl.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 8),
-            tLbl.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+        var constraints: [NSLayoutConstraint] = [
+            grip.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 13),
+            grip.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+            grip.widthAnchor.constraint(equalToConstant: 8),
+            grip.heightAnchor.constraint(equalToConstant: 16),
 
-            cancelBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
-            cancelBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            pulseDot.leadingAnchor.constraint(equalTo: grip.trailingAnchor, constant: 9),
+            pulseDot.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+            pulseDot.widthAnchor.constraint(equalToConstant: 20),
+            pulseDot.heightAnchor.constraint(equalToConstant: 20),
 
-            stopBtn.trailingAnchor.constraint(equalTo: cancelBtn.leadingAnchor, constant: -6),
-            stopBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor)
-        ])
+            badgeContainer.leadingAnchor.constraint(equalTo: pulseDot.trailingAnchor, constant: 8),
+            badgeContainer.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+
+            cancelBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -13),
+            cancelBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+            cancelBtn.widthAnchor.constraint(equalToConstant: 62),
+            cancelBtn.heightAnchor.constraint(equalToConstant: 36),
+
+            stopBtn.trailingAnchor.constraint(equalTo: cancelBtn.leadingAnchor, constant: -8),
+            stopBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+            stopBtn.widthAnchor.constraint(equalToConstant: 108),
+            stopBtn.heightAnchor.constraint(equalToConstant: 36),
+
+            divider.trailingAnchor.constraint(equalTo: stopBtn.leadingAnchor, constant: -13),
+            divider.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            divider.heightAnchor.constraint(equalToConstant: 24),
+
+            tLbl.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+            tLbl.trailingAnchor.constraint(lessThanOrEqualTo: divider.leadingAnchor, constant: -12)
+        ]
+
+        if let audioView {
+            constraints.append(contentsOf: [
+                audioView.leadingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: 10),
+                audioView.centerYAnchor.constraint(equalTo: card.centerYAnchor, constant: contentCenterOffsetY),
+                tLbl.leadingAnchor.constraint(equalTo: audioView.trailingAnchor, constant: 14)
+            ])
+        } else {
+            constraints.append(tLbl.leadingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: 12))
+        }
+
+        if isGIF {
+            let progressTrack = NSView()
+            progressTrack.wantsLayer = true
+            progressTrack.layer?.backgroundColor = NSColor(calibratedRed: 0.92, green: 0.94, blue: 0.96, alpha: 1.0).cgColor
+            progressTrack.translatesAutoresizingMaskIntoConstraints = false
+
+            let progressFill = NSView()
+            progressFill.wantsLayer = true
+            progressFill.layer?.backgroundColor = WeSnapTheme.green.cgColor
+            progressFill.translatesAutoresizingMaskIntoConstraints = false
+
+            progressTrack.addSubview(progressFill)
+            card.addSubview(progressTrack)
+            let fillWidth = progressFill.widthAnchor.constraint(equalToConstant: 0)
+            self.gifProgressFillView = progressFill
+            self.gifProgressWidthConstraint = fillWidth
+
+            constraints.append(contentsOf: [
+                progressTrack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                progressTrack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+                progressTrack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+                progressTrack.heightAnchor.constraint(equalToConstant: 3.5),
+
+                progressFill.leadingAnchor.constraint(equalTo: progressTrack.leadingAnchor),
+                progressFill.topAnchor.constraint(equalTo: progressTrack.topAnchor),
+                progressFill.bottomAnchor.constraint(equalTo: progressTrack.bottomAnchor),
+                fillWidth
+            ])
+        } else {
+            self.gifProgressFillView = nil
+            self.gifProgressWidthConstraint = nil
+        }
+
+        NSLayoutConstraint.activate(constraints)
 
         hWin.contentView = card
         hWin.orderFrontRegardless()
         self.hudWindow = hWin
     }
 
+    private static func formattedTimerString(elapsedSeconds: TimeInterval, isGIF: Bool) -> NSAttributedString {
+        let elapsed = max(0, Int(elapsedSeconds))
+        let primary = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+        let result = NSMutableAttributedString(
+            string: primary,
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 17.5, weight: .semibold),
+                .foregroundColor: WeSnapTheme.textPrimary
+            ]
+        )
+        if isGIF {
+            let limit = String(format: " / %02d:%02d", gifMaxDurationSeconds / 60, gifMaxDurationSeconds % 60)
+            result.append(NSAttributedString(
+                string: limit,
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .regular),
+                    .foregroundColor: WeSnapTheme.textSecondary
+                ]
+            ))
+        }
+        return result
+    }
+
     @MainActor
     private func startTimer() {
         durationTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+        let isGIF = (options.format == .gif)
+        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 let elapsedSeconds = max(0, now - self.startTime)
-                let elapsed = Int(elapsedSeconds)
-                self.timerLabel?.stringValue = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+                self.timerLabel?.attributedStringValue = Self.formattedTimerString(elapsedSeconds: elapsedSeconds, isGIF: isGIF)
+                if isGIF, let fillWidth = self.gifProgressWidthConstraint {
+                    let ratio = max(0, min(1, elapsedSeconds / Double(Self.gifMaxDurationSeconds)))
+                    fillWidth.constant = self.hudCardWidth * CGFloat(ratio)
+                    if elapsedSeconds >= Double(Self.gifMaxDurationSeconds - 8) {
+                        self.gifProgressFillView?.layer?.backgroundColor = WeSnapTheme.cancelRed.cgColor
+                    } else if elapsedSeconds >= Double(Self.gifMaxDurationSeconds - 15) {
+                        self.gifProgressFillView?.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0).cgColor
+                    } else {
+                        self.gifProgressFillView?.layer?.backgroundColor = WeSnapTheme.green.cgColor
+                    }
+                }
                 if Self.shouldStopForDuration(format: self.options.format, elapsed: elapsedSeconds) {
                     self.stopAndSaveClicked()
                 } else if now >= self.nextDiskCheck {
@@ -1563,13 +1783,174 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     }
 }
 
+private final class RecordingDragGripView: NSView {
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(NSColor(calibratedRed: 0.72, green: 0.75, blue: 0.79, alpha: 1.0).cgColor)
+        let dotSize: CGFloat = 2.4
+        let colX: [CGFloat] = [1.0, 5.2]
+        let rowY: [CGFloat] = [2.0, 6.8, 11.6]
+        for x in colX {
+            for y in rowY {
+                ctx.fillEllipse(in: CGRect(x: x, y: y, width: dotSize, height: dotSize))
+            }
+        }
+    }
+}
+
+private final class RecordingPulseDotView: NSView {
+    private let haloLayer = CALayer()
+    private let dotLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        haloLayer.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.22, alpha: 0.20).cgColor
+        dotLayer.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.22, alpha: 1.0).cgColor
+        layer?.addSublayer(haloLayer)
+        layer?.addSublayer(dotLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        let haloSize: CGFloat = 20
+        haloLayer.frame = CGRect(x: (bounds.width - haloSize) * 0.5, y: (bounds.height - haloSize) * 0.5, width: haloSize, height: haloSize)
+        haloLayer.cornerRadius = haloSize * 0.5
+
+        let dotSize: CGFloat = 10
+        dotLayer.frame = CGRect(x: (bounds.width - dotSize) * 0.5, y: (bounds.height - dotSize) * 0.5, width: dotSize, height: dotSize)
+        dotLayer.cornerRadius = dotSize * 0.5
+
+        if haloLayer.animation(forKey: "wesnap.rec.pulse") == nil {
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = 1.0
+            anim.toValue = 0.35
+            anim.duration = 0.9
+            anim.autoreverses = true
+            anim.repeatCount = .infinity
+            haloLayer.add(anim, forKey: "wesnap.rec.pulse")
+        }
+    }
+}
+
+private final class RecordingHUDButton: NSButton {
+    enum Style {
+        case primaryGreen
+        case secondaryGray
+    }
+
+    private let buttonStyle: Style
+    private var isHovered = false { didSet { refreshColors() } }
+    private var isPressed = false { didSet { refreshColors() } }
+    private var trackingRef: NSTrackingArea?
+
+    init(title: String, style: Style, showsStopSquare: Bool, target: AnyObject?, action: Selector) {
+        self.buttonStyle = style
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        self.isBordered = false
+        self.wantsLayer = true
+        self.layer?.cornerRadius = 10
+        self.focusRingType = .none
+
+        let fgColor: NSColor = (style == .primaryGreen)
+            ? .white
+            : NSColor(calibratedRed: 0.23, green: 0.25, blue: 0.29, alpha: 1.0)
+        let fontWeight: NSFont.Weight = (style == .primaryGreen) ? .semibold : .medium
+        self.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13.5, weight: fontWeight),
+                .foregroundColor: fgColor
+            ]
+        )
+        if showsStopSquare {
+            self.image = Self.makeStopSquareImage()
+            self.imagePosition = .imageLeading
+            self.imageHugsTitle = true
+        }
+        refreshColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        super.mouseDown(with: event)
+        isPressed = false
+    }
+
+    private func refreshColors() {
+        switch buttonStyle {
+        case .primaryGreen:
+            if isPressed {
+                layer?.backgroundColor = NSColor(calibratedRed: 0.02, green: 0.61, blue: 0.30, alpha: 1.0).cgColor
+            } else if isHovered {
+                layer?.backgroundColor = NSColor(calibratedRed: 0.024, green: 0.68, blue: 0.34, alpha: 1.0).cgColor
+            } else {
+                layer?.backgroundColor = WeSnapTheme.green.cgColor
+            }
+        case .secondaryGray:
+            if isPressed {
+                layer?.backgroundColor = NSColor(calibratedRed: 0.85, green: 0.87, blue: 0.90, alpha: 1.0).cgColor
+            } else if isHovered {
+                layer?.backgroundColor = NSColor(calibratedRed: 0.90, green: 0.91, blue: 0.93, alpha: 1.0).cgColor
+            } else {
+                layer?.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.95, blue: 0.96, alpha: 1.0).cgColor
+            }
+        }
+    }
+
+    private static func makeStopSquareImage() -> NSImage {
+        let size = NSSize(width: 14, height: 12)
+        return NSImage(size: size, flipped: false) { _ in
+            NSColor.white.setFill()
+            let sq = NSRect(x: 0, y: 1, width: 10, height: 10)
+            NSBezierPath(roundedRect: sq, xRadius: 2.2, yRadius: 2.2).fill()
+            return true
+        }
+    }
+}
+
 private final class RecordingBorderView: NSView {
     private let inset: CGFloat
     private let mosaicRectsNormalized: [CGRect]
+    private let overlayAnnotations: [AnnotationItem]
 
-    init(frame: NSRect, inset: CGFloat, mosaicRectsNormalized: [CGRect]) {
+    init(frame: NSRect, inset: CGFloat, mosaicRectsNormalized: [CGRect], overlayAnnotations: [AnnotationItem] = []) {
         self.inset = inset
         self.mosaicRectsNormalized = mosaicRectsNormalized
+        self.overlayAnnotations = overlayAnnotations
         super.init(frame: frame)
     }
 
@@ -1599,6 +1980,21 @@ private final class RecordingBorderView: NSView {
                 ctx.fill(r)
                 ctx.stroke(r)
             }
+            ctx.setLineDash(phase: 0, lengths: [])
+        }
+
+        // Keep user's text/shape annotations visibly overlaid during recording (mouse-transparent)
+        if !overlayAnnotations.isEmpty {
+            ctx.saveGState()
+            ctx.clip(to: inner)
+            ctx.translateBy(x: inner.minX, y: inner.minY)
+            AnnotationRenderer.drawAnnotations(
+                overlayAnnotations,
+                in: ctx,
+                viewBounds: CGRect(origin: .zero, size: inner.size),
+                pixelatedCache: [:]
+            )
+            ctx.restoreGState()
         }
     }
 }

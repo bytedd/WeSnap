@@ -47,6 +47,12 @@ WeSnap 是一款免费开源、致敬微信截图交互的桌面工具。macOS �
 | :---: | :---: |
 | <img src="assets/demo-windows-general.png" alt="Windows 通用设置和快捷键" width="340" /> | <img src="assets/demo-windows-media.png" alt="Windows 水印配置、实时预览与录制隐私设置" width="340" /> |
 
+### 录屏浮动控制条（macOS & Windows 统一设计）
+
+<div align="center">
+  <img src="assets/recording-hud-redesign.jpg" alt="WeSnap macOS 与 Windows 统一录屏浮动控制条设计规范（GIF 60秒进度条与 MP4 有声/静音模式）" width="900" />
+</div>
+
 ## 下载与安装
 
 前往 [GitHub Releases](https://github.com/bytedd/WeSnap/releases) 下载对应平台的安装包。开发版构建可在 [GitHub Actions](https://github.com/bytedd/WeSnap/actions/workflows/build-dmg.yml) 查看。
@@ -106,7 +112,7 @@ macOS 支持 3 档粗细或字号、6 种配色、撤销和重做、已有标注
 - MP4 长时间录制受可用磁盘空间、系统稳定性等实际资源限制，不代表无限存储。临时目录空间不足时会尝试安全停止并保存可恢复的内容。
 - 原画、均衡和高压缩为质量档位，不是固定的文件体积百分比；尺寸、码率及帧数策略因格式而异。
 - 导出失败时可重新选择目标路径；不要关闭程序或主动取消尚未保存的录制。异常断电、进程崩溃或写入失败时无法保证所有帧可恢复。
-- 录制会根据截图中配置的马赛克、实心遮罩和水印处理区域；普通矩形、箭头、文字等截图标注不随录屏输出。
+- 开始录制 GIF 或 MP4 时会直接保留截图中已添加的矩形、椭圆、箭头、画笔、文字、马赛克、实心遮罩及水印，不会清空；录屏期间标注实时悬浮显示并同步合成到输出画面中。
 
 ### 3. 隐私遮罩和离线 OCR
 

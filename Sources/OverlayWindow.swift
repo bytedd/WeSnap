@@ -177,6 +177,24 @@ enum CaptureOverlayGeometry {
         return maskRegions
     }
 
+    /// Extracts non-mask annotations (rectangle, ellipse, arrow, brush, text) translated into
+    /// selection-local view coordinates so they remain visible and composited during GIF/MP4 recording.
+    static func buildRecordingOverlayAnnotations(
+        from annotations: [AnnotationItem],
+        selectionRect: CGRect
+    ) -> [AnnotationItem] {
+        let rect = selectionRect.standardized
+        guard rect.width >= 16, rect.height >= 16 else { return [] }
+        return annotations.compactMap { item in
+            switch item {
+            case .mosaic, .solidMask:
+                return nil
+            default:
+                return item.translated(by: -rect.minX, dy: -rect.minY)
+            }
+        }
+    }
+
     private static func normalize(_ rect: CGRect, in selection: CGRect) -> CGRect {
         CGRect(
             x: (rect.minX - selection.minX) / selection.width,
@@ -2480,12 +2498,18 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             selectionRect: rect,
             solidMosaicMode: AppSettings.shared.solidMosaicMode
         )
+        let overlayAnnotations = CaptureOverlayGeometry.buildRecordingOverlayAnnotations(
+            from: annotations,
+            selectionRect: rect
+        )
 
         refreshWatermarkAvailability(forceRevalidate: true)
         let options = RecordingOptions(
             format: format,
             captureSystemAudio: captureAudio,
             maskRegions: maskRegions,
+            overlayAnnotations: overlayAnnotations,
+            selectionSize: rect.size,
             watermarkConfig: AppSettings.shared.watermarkConfig,
             watermarkOverride: watermarkOverride
         )

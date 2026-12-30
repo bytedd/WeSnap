@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-30
+
+### Changed (UI)
+- 双端（macOS AppKit & Windows WPF）统一重设计 GIF / MP4 录屏底部浮动控制条：升级为 58pt/DIP 大圆角卡片，新增 6 点拖拽手柄、呼吸光晕红点、`GIF`/`MP4` 胶囊徽章、MP4 有声/静音状态图标、大号等宽计时器、GIF 60 秒底部动态进度条，以及微信绿「■ 停止保存」与浅灰「取消」圆角按钮；设计规范图同步归档至 README。
+
+### Fixed
+- 修复截图添加文字、矩形、椭圆、箭头、画笔等标注后，点击开始 GIF / MP4 录屏时标注被清空的问题：录屏期间标注通过鼠标穿透层实时保留显示，并预渲染为紧致 BGRA 叠层逐帧合成到导出的 GIF / MP4 画面中（Windows 同步支持叠层合成）。
+
 ## [1.1.0] - 2026-12-30
 
 ### Added
