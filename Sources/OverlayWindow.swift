@@ -1551,7 +1551,12 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         case .adjustingAnnotationHandle(let index, let handle, let originalItem):
             guard annotations.indices.contains(index) else { break }
             let targetPt: CGPoint
-            if case .arrow = originalItem, let rect = selectionRect?.standardized {
+            let clampToSelection: Bool
+            switch originalItem {
+            case .arrow, .rectangle, .ellipse: clampToSelection = true
+            default: clampToSelection = false
+            }
+            if clampToSelection, let rect = selectionRect?.standardized {
                 targetPt = CGPoint(
                     x: max(rect.minX, min(rect.maxX, pt.x)),
                     y: max(rect.minY, min(rect.maxY, pt.y))

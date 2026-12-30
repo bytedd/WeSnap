@@ -540,6 +540,42 @@ enum OverlayStateMachineTests {
             expectEqual(overlay.currentAnnotationBoundsCache.count, 2)
             overlay.toolbarDidTapRedo()
             expectEqual(overlay.currentAnnotations.count, 1, "Redo delete must remove annotation again")
+
+            // 6. Rectangle corner handle & Ellipse cardinal handle hover cursor, drag resize & Undo/Redo
+            let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 40, y: 120, width: 80, height: 60), color: .red, lineWidth: 3)
+            let ellipseItem = AnnotationItem.ellipse(rect: CGRect(x: 200, y: 120, width: 80, height: 60), color: .green, lineWidth: 3)
+            overlay.setAnnotationsForTesting([rectItem, ellipseItem])
+
+            // Hover rect edge -> openHand; hover rect top-right corner -> crosshair; drag expands rect
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 80, y: 120)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expect(overlay.currentHoveredAnnotationHandle == nil)
+            expect(overlay.currentLastCursor === NSCursor.openHand, "Hovering rectangle edge must show openHand cursor")
+
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 120, y: 180)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 0)
+            expectEqual(overlay.currentHoveredAnnotationHandle, .rectTopRight)
+            expect(overlay.currentLastCursor === NSCursor.crosshair, "Hovering rectangle corner must switch cursor to crosshair")
+
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 120, y: 180)))
+            overlay.mouseDragged(with: mouseEvent(.leftMouseDragged, at: CGPoint(x: 170, y: 220)))
+            overlay.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 170, y: 220)))
+            expectEqual(overlay.currentAnnotations[0].boundingRect(), CGRect(x: 40, y: 120, width: 130, height: 100))
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations[0], rectItem, "Undo must restore original rectangle geometry")
+
+            // Hover ellipse right midpoint -> crosshair; drag widens ellipse
+            overlay.mouseMoved(with: mouseEvent(.mouseMoved, at: CGPoint(x: 280, y: 150)))
+            expectEqual(overlay.currentHoveredAnnotationIndex, 1)
+            expectEqual(overlay.currentHoveredAnnotationHandle, .ellipseRight)
+            expect(overlay.currentLastCursor === NSCursor.crosshair, "Hovering ellipse handle must switch cursor to crosshair")
+
+            overlay.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 280, y: 150)))
+            overlay.mouseDragged(with: mouseEvent(.leftMouseDragged, at: CGPoint(x: 330, y: 150)))
+            overlay.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 330, y: 150)))
+            expectEqual(overlay.currentAnnotations[1].boundingRect(), CGRect(x: 200, y: 120, width: 130, height: 60))
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations[1], ellipseItem, "Undo must restore original ellipse geometry")
         }
     }
 }

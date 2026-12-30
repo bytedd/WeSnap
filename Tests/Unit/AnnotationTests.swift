@@ -318,9 +318,28 @@ enum AnnotationTests {
                 expect(false, "Maxed text must remain .text")
             }
 
-            // Non-arrow/non-text shapes expose no editable handles
-            let rect = AnnotationItem.rectangle(rect: CGRect(x: 10, y: 10, width: 50, height: 40), color: .red, lineWidth: 2)
-            expect(rect.editableHandles().isEmpty, "Rectangle must not expose editable handles")
+            // 3. Rectangle 4-corner handles: anchored opposite corner & flip across anchor
+            let rect = AnnotationItem.rectangle(rect: CGRect(x: 40, y: 50, width: 100, height: 60), color: .red, lineWidth: 2)
+            expectEqual(rect.editableHandles().count, 4, "Rectangle must expose 4 corner editable handles")
+            expectEqual(rect.hitTestHandle(point: CGPoint(x: 140, y: 110)), .rectTopRight)
+            let rectExpanded = rect.adjustingHandle(.rectTopRight, to: CGPoint(x: 200, y: 150))
+            expectEqual(rectExpanded.boundingRect(), CGRect(x: 40, y: 50, width: 160, height: 100), "Dragging rect topRight must keep bottomLeft anchored")
+            let rectFlipped = rect.adjustingHandle(.rectTopRight, to: CGPoint(x: 10, y: 20))
+            expectEqual(rectFlipped.boundingRect(), CGRect(x: 10, y: 20, width: 30, height: 30), "Dragging rect corner past anchor must flip cleanly")
+
+            // 4. Ellipse 4-cardinal handles: single-axis resize keeps untouched axis unchanged
+            let ellipse = AnnotationItem.ellipse(rect: CGRect(x: 60, y: 80, width: 100, height: 60), color: .green, lineWidth: 2)
+            expectEqual(ellipse.editableHandles().count, 4, "Ellipse must expose 4 cardinal editable handles")
+            expectEqual(ellipse.hitTestHandle(point: CGPoint(x: 160, y: 110)), .ellipseRight)
+            expectEqual(ellipse.hitTestHandle(point: CGPoint(x: 110, y: 140)), .ellipseTop)
+            let ellipseWider = ellipse.adjustingHandle(.ellipseRight, to: CGPoint(x: 220, y: 95))
+            expectEqual(ellipseWider.boundingRect(), CGRect(x: 60, y: 80, width: 160, height: 60), "Dragging ellipse right handle must only change width")
+            let ellipseTaller = ellipse.adjustingHandle(.ellipseTop, to: CGPoint(x: 130, y: 190))
+            expectEqual(ellipseTaller.boundingRect(), CGRect(x: 60, y: 80, width: 100, height: 110), "Dragging ellipse top handle must only change height")
+
+            // Freehand strokes expose no editable handles
+            let brush = AnnotationItem.brush(points: [CGPoint(x: 10, y: 10), CGPoint(x: 50, y: 40)], color: .red, lineWidth: 2)
+            expect(brush.editableHandles().isEmpty, "Brush stroke must not expose editable handles")
 
             // 3. Duplication offsets inside selectionRect and flips when near bottom-right edge
             let sel = CGRect(x: 0, y: 0, width: 300, height: 200)

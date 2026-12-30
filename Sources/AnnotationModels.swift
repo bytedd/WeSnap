@@ -47,6 +47,14 @@ enum AnnotationHandle: Equatable, Sendable {
     case textTopRight
     case textBottomRight
     case textBottomLeft
+    case rectTopLeft
+    case rectTopRight
+    case rectBottomRight
+    case rectBottomLeft
+    case ellipseTop
+    case ellipseRight
+    case ellipseBottom
+    case ellipseLeft
 }
 
 enum AnnotationItem: Equatable {
@@ -263,44 +271,40 @@ enum AnnotationItem: Equatable {
 
     /// Anchor dots drawn on screen when the user hovers over an annotation to indicate it can be dragged.
     func hoverHandles() -> [CGPoint] {
+        let editable = editableHandles()
+        if !editable.isEmpty {
+            return editable.map(\.point)
+        }
         switch self {
-        case .rectangle(let rawRect, _, _):
-            let r = rawRect.standardized
-            return [
-                CGPoint(x: r.minX, y: r.maxY),
-                CGPoint(x: r.maxX, y: r.maxY),
-                CGPoint(x: r.maxX, y: r.minY),
-                CGPoint(x: r.minX, y: r.minY)
-            ]
-        case .ellipse(let rawRect, _, _):
-            let r = rawRect.standardized
-            return [
-                CGPoint(x: r.midX, y: r.maxY),
-                CGPoint(x: r.maxX, y: r.midY),
-                CGPoint(x: r.midX, y: r.minY),
-                CGPoint(x: r.minX, y: r.midY)
-            ]
-        case .arrow(let start, let end, _, _):
-            return [start, end]
         case .brush(let points, _, _), .mosaic(let points, _, _), .solidMask(let points, _, _):
             guard let first = points.first else { return [] }
             if points.count == 1 { return [first] }
             if points.count == 2 { return [first, points[1]] }
             return [first, points[points.count / 2], points[points.count - 1]]
-        case .text:
-            let r = boundingRect().insetBy(dx: -4, dy: -2)
-            return [
-                CGPoint(x: r.minX, y: r.maxY),
-                CGPoint(x: r.maxX, y: r.maxY),
-                CGPoint(x: r.maxX, y: r.minY),
-                CGPoint(x: r.minX, y: r.minY)
-            ]
+        default:
+            return []
         }
     }
 
-    /// Interactive handles that support direct-manipulation dragging (arrow endpoints and text corners).
+    /// Interactive handles that support direct-manipulation dragging (rectangle corners, ellipse cardinals, arrow endpoints, text corners).
     func editableHandles() -> [(handle: AnnotationHandle, point: CGPoint)] {
         switch self {
+        case .rectangle(let rawRect, _, _):
+            let r = rawRect.standardized
+            return [
+                (.rectTopLeft, CGPoint(x: r.minX, y: r.maxY)),
+                (.rectTopRight, CGPoint(x: r.maxX, y: r.maxY)),
+                (.rectBottomRight, CGPoint(x: r.maxX, y: r.minY)),
+                (.rectBottomLeft, CGPoint(x: r.minX, y: r.minY))
+            ]
+        case .ellipse(let rawRect, _, _):
+            let r = rawRect.standardized
+            return [
+                (.ellipseTop, CGPoint(x: r.midX, y: r.maxY)),
+                (.ellipseRight, CGPoint(x: r.maxX, y: r.midY)),
+                (.ellipseBottom, CGPoint(x: r.midX, y: r.minY)),
+                (.ellipseLeft, CGPoint(x: r.minX, y: r.midY))
+            ]
         case .arrow(let start, let end, _, _):
             return [(.arrowStart, start), (.arrowEnd, end)]
         case .text:
@@ -336,6 +340,41 @@ enum AnnotationItem: Equatable {
     /// Returns an updated annotation after dragging one of its editable handles to `dragPoint`.
     func adjustingHandle(_ handle: AnnotationHandle, to dragPoint: CGPoint) -> AnnotationItem {
         switch self {
+        case .rectangle(let rawRect, let color, let lineWidth):
+            let r = rawRect.standardized
+            let anchor: CGPoint
+            switch handle {
+            case .rectTopLeft: anchor = CGPoint(x: r.maxX, y: r.minY)
+            case .rectTopRight: anchor = CGPoint(x: r.minX, y: r.minY)
+            case .rectBottomRight: anchor = CGPoint(x: r.minX, y: r.maxY)
+            case .rectBottomLeft: anchor = CGPoint(x: r.maxX, y: r.maxY)
+            default: return self
+            }
+            let updated = CGRect(
+                x: min(anchor.x, dragPoint.x),
+                y: min(anchor.y, dragPoint.y),
+                width: abs(dragPoint.x - anchor.x),
+                height: abs(dragPoint.y - anchor.y)
+            )
+            return .rectangle(rect: updated, color: color, lineWidth: lineWidth)
+
+        case .ellipse(let rawRect, let color, let lineWidth):
+            let r = rawRect.standardized
+            let updated: CGRect
+            switch handle {
+            case .ellipseTop:
+                updated = CGRect(x: r.minX, y: min(r.minY, dragPoint.y), width: r.width, height: abs(dragPoint.y - r.minY))
+            case .ellipseBottom:
+                updated = CGRect(x: r.minX, y: min(r.maxY, dragPoint.y), width: r.width, height: abs(dragPoint.y - r.maxY))
+            case .ellipseRight:
+                updated = CGRect(x: min(r.minX, dragPoint.x), y: r.minY, width: abs(dragPoint.x - r.minX), height: r.height)
+            case .ellipseLeft:
+                updated = CGRect(x: min(r.maxX, dragPoint.x), y: r.minY, width: abs(dragPoint.x - r.maxX), height: r.height)
+            default:
+                return self
+            }
+            return .ellipse(rect: updated, color: color, lineWidth: lineWidth)
+
         case .arrow(let start, let end, let color, let lineWidth):
             switch handle {
             case .arrowStart:
