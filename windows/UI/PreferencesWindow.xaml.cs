@@ -4,6 +4,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 using WeSnap.Models;
 using WeSnap.Services;
@@ -13,11 +14,16 @@ namespace WeSnap.UI;
 public partial class PreferencesWindow : Window
 {
     private readonly Action _onStartCapture;
+    private readonly DispatcherTimer _saveDebounceTimer;
+    private bool _hasPendingWatermarkSave;
     private bool _loading = true;
 
     public PreferencesWindow(Action onStartCapture)
     {
         _onStartCapture = onStartCapture;
+        _saveDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        _saveDebounceTimer.Tick += (_, _) => FlushPendingWatermarkSave();
+
         InitializeComponent();
 
         foreach (var font in WatermarkConfig.PresetFonts)
@@ -45,12 +51,16 @@ public partial class PreferencesWindow : Window
 
     private void OnExternalWatermarkChanged()
     {
-        if (_loading) return;
-        Dispatcher.InvokeAsync(SyncFromSettings);
+        if (_loading || App.IsShuttingDown) return;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!App.IsShuttingDown && IsLoaded) SyncFromSettings();
+        }));
     }
 
     public void SyncFromSettings()
     {
+        FlushPendingWatermarkSave();
         LoadSettings();
     }
 
@@ -114,12 +124,14 @@ public partial class PreferencesWindow : Window
 
     private void CaptureNow_Click(object sender, RoutedEventArgs e)
     {
+        FlushPendingWatermarkSave();
         Hide();
         _onStartCapture();
     }
 
     private void QuitApp_Click(object sender, RoutedEventArgs e)
     {
+        FlushPendingWatermarkSave();
         if (System.Windows.Application.Current is App app)
         {
             app.RequestShutdown();
@@ -163,12 +175,12 @@ public partial class PreferencesWindow : Window
         if (_loading) return;
         var kind = (WatermarkKind)Math.Clamp(WmKindCombo.SelectedIndex, 0, 2);
         UpdateKindPanels(kind);
-        SaveWatermark();
+        SaveWatermark(debounced: false);
     }
 
-    private void WatermarkChanged(object sender, RoutedEventArgs e) => SaveWatermark();
-    private void WatermarkTextChanged(object sender, TextChangedEventArgs e) => SaveWatermark();
-    private void WatermarkComboChanged(object sender, SelectionChangedEventArgs e) => SaveWatermark();
+    private void WatermarkChanged(object sender, RoutedEventArgs e) => SaveWatermark(debounced: false);
+    private void WatermarkTextChanged(object sender, TextChangedEventArgs e) => SaveWatermark(debounced: true);
+    private void WatermarkComboChanged(object sender, SelectionChangedEventArgs e) => SaveWatermark(debounced: false);
 
     private void WatermarkSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
@@ -178,7 +190,7 @@ public partial class PreferencesWindow : Window
         WmEmojiSizeText.Text = $"{Math.Round(WmEmojiSizeSlider.Value)} px";
         WmImageSizeText.Text = $"{Math.Round(WmImageSizeSlider.Value)} px";
         WmOpacityText.Text = $"{Math.Round(WmOpacitySlider.Value)}%";
-        SaveWatermark();
+        SaveWatermark(debounced: true);
     }
 
     private void PickColor_Click(object sender, RoutedEventArgs e)
@@ -210,12 +222,13 @@ public partial class PreferencesWindow : Window
         {
             AppSettings.Shared.Watermark.ImagePath = dlg.FileName;
             WmImagePathText.Text = Path.GetFileName(dlg.FileName);
+            FlushPendingWatermarkSave();
             AppSettings.Shared.Save();
             RefreshWatermarkPreview();
         }
     }
 
-    private void SaveWatermark()
+    private void SaveWatermark(bool debounced)
     {
         if (_loading) return;
         var wm = AppSettings.Shared.Watermark;
@@ -238,8 +251,30 @@ public partial class PreferencesWindow : Window
         wm.ImageMaxDimension = (float)Math.Round(WmImageSizeSlider.Value);
         wm.Opacity = (float)(Math.Round(WmOpacitySlider.Value) / 100.0);
         wm.DefaultPosition = (WatermarkPosition)Math.Clamp(WmPositionCombo.SelectedIndex, 0, 4);
-        AppSettings.Shared.Save();
+
+        if (debounced)
+        {
+            _hasPendingWatermarkSave = true;
+            _saveDebounceTimer.Stop();
+            _saveDebounceTimer.Start();
+        }
+        else
+        {
+            _saveDebounceTimer.Stop();
+            _hasPendingWatermarkSave = false;
+            AppSettings.Shared.Save();
+        }
         RefreshWatermarkPreview();
+    }
+
+    private void FlushPendingWatermarkSave()
+    {
+        _saveDebounceTimer.Stop();
+        if (_hasPendingWatermarkSave)
+        {
+            _hasPendingWatermarkSave = false;
+            AppSettings.Shared.Save();
+        }
     }
 
     private void RefreshWatermarkPreview()
@@ -281,6 +316,7 @@ public partial class PreferencesWindow : Window
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
+        FlushPendingWatermarkSave();
         if (App.IsShuttingDown)
         {
             AppSettings.Shared.WatermarkChanged -= OnExternalWatermarkChanged;

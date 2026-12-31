@@ -36,6 +36,11 @@ final class MediaSettingsModel: ObservableObject {
         // Publish first. The existing AppSettings notification may synchronously
         // ask the hosting window to refresh; equal values then produce no loop.
         watermark = current
+        if key == \.enabledForScreenshot || key == \.enabledForGIF || key == \.enabledForVideo {
+            if !current.isAnyEnabled {
+                AppSettings.shared.rememberedWatermarkFormatMask = nil
+            }
+        }
         AppSettings.shared.watermarkConfig = current
     }
 
@@ -76,6 +81,8 @@ final class MediaSettingsModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.prompt = "选择水印图片"
+        HotKeyManager.shared.suspendForRecording()
+        defer { HotKeyManager.shared.resumeAfterRecording() }
         if panel.runModal() == .OK, let url = panel.url {
             WatermarkRenderer.invalidateImageCache()
             set(\.imagePath, url.path)

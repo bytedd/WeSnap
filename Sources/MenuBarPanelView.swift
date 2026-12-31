@@ -26,6 +26,13 @@ final class MenuBarPanelModel: ObservableObject {
     func refresh() {
         shortcutLabel = HotKeyManager.shared.currentCombo?.displayString ?? "未设置"
         let config = AppSettings.shared.watermarkConfig
+        if let saved = AppSettings.shared.rememberedWatermarkFormatMask {
+            watermarkPolicy = WatermarkTogglePolicy(
+                savedFormatMask: (saved.screenshot, saved.gif, saved.video)
+            )
+        } else {
+            watermarkPolicy = WatermarkTogglePolicy()
+        }
         watermarkEnabled = config.isAnyEnabled
         enabledFormatCount = [config.enabledForScreenshot, config.enabledForGIF, config.enabledForVideo].filter { $0 }.count
     }

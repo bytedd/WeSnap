@@ -24,8 +24,10 @@ enum MP4ExportCompressor {
         estimatedDataRate: Float,
         preset: ExportCompressionPreset
     ) -> TargetSpec {
-        var tw = naturalSize.width * preset.scaleMultiplier
-        var th = naturalSize.height * preset.scaleMultiplier
+        let safeW = (naturalSize.width.isFinite && naturalSize.width > 0) ? naturalSize.width : 16
+        let safeH = (naturalSize.height.isFinite && naturalSize.height > 0) ? naturalSize.height : 16
+        var tw = safeW * preset.scaleMultiplier
+        var th = safeH * preset.scaleMultiplier
         let longest = max(tw, th)
         if longest > preset.mp4MaxDimension && longest > 0 {
             let ratio = preset.mp4MaxDimension / longest
@@ -35,8 +37,8 @@ enum MP4ExportCompressor {
         let evenW = max(16, Int(tw.rounded()) & ~1)
         let evenH = max(16, Int(th.rounded()) & ~1)
 
-        let baseBitrate = estimatedDataRate > 100_000 ? Double(estimatedDataRate) : Double(evenW * evenH * 5)
-        let targetBitrate = max(600_000, Int((baseBitrate * preset.mp4BitrateMultiplier).rounded()))
+        let safeRate = (estimatedDataRate.isFinite && estimatedDataRate > 100_000) ? Double(estimatedDataRate) : Double(evenW * evenH * 5)
+        let targetBitrate = max(600_000, Int((safeRate * preset.mp4BitrateMultiplier).rounded()))
         return TargetSpec(width: evenW, height: evenH, bitrate: targetBitrate)
     }
 
@@ -73,6 +75,7 @@ enum MP4ExportCompressor {
                 }
                 let audioTracks = try await asset.loadTracks(withMediaType: .audio)
                 let naturalSize = try await videoTrack.load(.naturalSize)
+                let preferredTransform = try await videoTrack.load(.preferredTransform)
                 let estDataRate = try await videoTrack.load(.estimatedDataRate)
 
                 let spec = computeTargetSpec(
@@ -100,11 +103,13 @@ enum MP4ExportCompressor {
                     AVVideoCodecKey: AVVideoCodecType.h264,
                     AVVideoWidthKey: evenW,
                     AVVideoHeightKey: evenH,
+                    AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
                     AVVideoCompressionPropertiesKey: [
                         AVVideoAverageBitRateKey: targetBitrate,
                         AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel
                     ]
                 ])
+                videoIn.transform = preferredTransform
                 videoIn.expectsMediaDataInRealTime = false
                 guard writer.canAdd(videoIn) else {
                     throw NSError(domain: "WeSnap.MP4Export", code: -3, userInfo: [NSLocalizedDescriptionKey: "无法配置视频编码器"])
@@ -116,7 +121,8 @@ enum MP4ExportCompressor {
                 if let aTrack = audioTracks.first {
                     let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
                     aOut.alwaysCopiesSampleData = false
-                    let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
+                    let audioFormatHint = try? await aTrack.load(.formatDescriptions).first
+                    let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormatHint)
                     aIn.expectsMediaDataInRealTime = false
                     guard reader.canAdd(aOut) && writer.canAdd(aIn) else {
                         throw NSError(domain: "WeSnap.MP4Export", code: -5, userInfo: [NSLocalizedDescriptionKey: "无法保留原视频音频轨道"])
@@ -127,8 +133,12 @@ enum MP4ExportCompressor {
                     audioIn = aIn
                 }
 
-                guard reader.startReading(), writer.startWriting() else {
-                    throw reader.error ?? writer.error ?? NSError(domain: "WeSnap.MP4Export", code: -4, userInfo: [NSLocalizedDescriptionKey: "转码启动失败"])
+                guard reader.startReading() else {
+                    throw reader.error ?? NSError(domain: "WeSnap.MP4Export", code: -4, userInfo: [NSLocalizedDescriptionKey: "转码读取启动失败"])
+                }
+                guard writer.startWriting() else {
+                    reader.cancelReading()
+                    throw writer.error ?? NSError(domain: "WeSnap.MP4Export", code: -4, userInfo: [NSLocalizedDescriptionKey: "转码写入启动失败"])
                 }
                 writer.startSession(atSourceTime: .zero)
 
@@ -262,9 +272,9 @@ enum MP4ExportCompressor {
                 let didAbort: Bool = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                     coord.group.notify(queue: pumpQueue) {
                         let aborted = coord.wasAborted
-                        if coord.writer.status == .writing {
+                        if !aborted && coord.writer.status == .writing {
                             coord.writer.finishWriting {
-                                cont.resume(returning: aborted)
+                                cont.resume(returning: false)
                             }
                         } else {
                             coord.writer.cancelWriting()

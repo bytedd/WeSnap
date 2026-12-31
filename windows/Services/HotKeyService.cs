@@ -27,11 +27,13 @@ public sealed class HotKeyService : IDisposable
 
     private HwndSource? _source;
     private bool _registered;
+    private bool _disposed;
 
     public event Action? HotKeyPressed;
 
     public bool Register(uint modifiers = MOD_CONTROL | MOD_ALT, uint virtualKey = VK_A)
     {
+        if (_disposed) return false;
         Unregister();
         if (_source == null)
         {
@@ -61,7 +63,7 @@ public sealed class HotKeyService : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_ID)
+        if (msg == WM_HOTKEY && wParam == (IntPtr)HOTKEY_ID)
         {
             handled = true;
             HotKeyPressed?.Invoke();
@@ -71,6 +73,8 @@ public sealed class HotKeyService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         Unregister();
         if (_source != null)
         {

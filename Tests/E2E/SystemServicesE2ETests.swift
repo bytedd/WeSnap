@@ -59,6 +59,32 @@ enum SystemServicesE2ETests {
 
         r.register(.e2e, "NSPasteboard.general (Live XPC): lazy 4K PNG round-trip, quit flush & no-clobber") {
             let pb = NSPasteboard.general
+            let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
+                var dict: [NSPasteboard.PasteboardType: Data] = [:]
+                for type in item.types {
+                    if let data = item.data(forType: type) {
+                        dict[type] = data
+                    }
+                }
+                return dict
+            }
+            defer {
+                pb.clearContents()
+                if !savedItems.isEmpty {
+                    let restored: [NSPasteboardItem] = savedItems.compactMap { dict in
+                        guard !dict.isEmpty else { return nil }
+                        let item = NSPasteboardItem()
+                        for (type, data) in dict {
+                            item.setData(data, forType: type)
+                        }
+                        return item
+                    }
+                    if !restored.isEmpty {
+                        pb.writeObjects(restored)
+                    }
+                }
+            }
+
             pb.clearContents()
             let pasteboardAvailable = pb.setString("wesnap-probe", forType: .string) && (pb.string(forType: .string) == "wesnap-probe")
             if !pasteboardAvailable {

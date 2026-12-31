@@ -21,25 +21,29 @@ namespace WeSnap.UI;
 public sealed class RecordingHudWindow : Window
 {
     private readonly DispatcherTimer _timer;
-    private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+    private readonly System.Diagnostics.Stopwatch _clock = new();
     private readonly Run _timerPrimaryRun;
     private readonly RecordingFormat _format;
     private readonly Border? _gifProgressFill;
     private readonly Grid? _gifProgressTrack;
+    private readonly Ellipse _pulseHalo;
     private readonly TaskCompletionSource<bool> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private readonly Rect _captureSelection;
+    private readonly Rect _virtualBoundsDips;
+    private bool _excludedFromCapture;
+
     public Task<bool> Completion => _tcs.Task;
+
     public bool IsSafeForCapture
     {
         get
         {
             UpdateLayout();
+            RepositionForCurrentSize();
             return _excludedFromCapture || !new Rect(Left, Top, ActualWidth, ActualHeight).IntersectsWith(_captureSelection);
         }
     }
-
-    private readonly Rect _captureSelection;
-    private bool _excludedFromCapture;
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -64,6 +68,7 @@ public sealed class RecordingHudWindow : Window
     {
         _format = format;
         _captureSelection = selectionInVirtualDips;
+        _virtualBoundsDips = virtualBoundsDips;
 
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
@@ -74,27 +79,15 @@ public sealed class RecordingHudWindow : Window
         SizeToContent = SizeToContent.WidthAndHeight;
 
         bool isGif = format == RecordingFormat.Gif;
-        const double estW = 450;
-        const double estH = 58;
-        const double margin = 12;
-
-        double x = Math.Clamp(
-            selectionInVirtualDips.X + (selectionInVirtualDips.Width - estW) * 0.5,
-            virtualBoundsDips.Left + 8,
-            Math.Max(virtualBoundsDips.Left + 8, virtualBoundsDips.Right - estW - 8));
-        double y = selectionInVirtualDips.Bottom + margin;
-        if (y + estH > virtualBoundsDips.Bottom - 8)
-        {
-            y = Math.Max(virtualBoundsDips.Top + 8, selectionInVirtualDips.Top - estH - margin);
-        }
-        Left = x;
-        Top = y;
+        // Initial placement includes shadow host margins (24 horizontal, 24 vertical).
+        PositionOutsideSelection(estW: 474, estH: 82);
 
         // 1. 6-dot drag grip handle
         var grip = CreateDragGrip();
 
         // 2. Pulsing red recording indicator with soft halo
-        var pulseDot = CreatePulseDot();
+        var (pulseDot, pulseHalo) = CreatePulseDot();
+        _pulseHalo = pulseHalo;
 
         // 3. Soft pill badge ("GIF" / "MP4")
         var badge = new Border
@@ -219,7 +212,6 @@ public sealed class RecordingHudWindow : Window
             Child = cardContent
         };
 
-        // Keep rounded corner clipping accurate even as window auto-sizes
         innerClip.SizeChanged += (_, _) =>
         {
             innerClip.Clip = new RectangleGeometry(
@@ -252,10 +244,56 @@ public sealed class RecordingHudWindow : Window
         Content = shadowHost;
         SourceInitialized += (_, _) => _excludedFromCapture =
             SetWindowDisplayAffinity(new WindowInteropHelper(this).Handle, 0x11);
+        Loaded += (_, _) => RepositionForCurrentSize();
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
         _timer.Tick += (_, _) => UpdateTimerAndProgress();
+    }
+
+    /// <summary>
+    /// Starts the wall-clock HUD timer and progress bar right when frame capture actually begins.
+    /// </summary>
+    public void BeginTiming()
+    {
+        _clock.Restart();
+        UpdateTimerAndProgress();
         _timer.Start();
+    }
+
+    private void RepositionForCurrentSize()
+    {
+        if (ActualWidth > 1 && ActualHeight > 1)
+        {
+            PositionOutsideSelection(ActualWidth, ActualHeight);
+        }
+    }
+
+    private void PositionOutsideSelection(double estW, double estH)
+    {
+        const double gap = 8;
+        double x = Math.Clamp(
+            _captureSelection.X + (_captureSelection.Width - estW) * 0.5,
+            _virtualBoundsDips.Left + 4,
+            Math.Max(_virtualBoundsDips.Left + 4, _virtualBoundsDips.Right - estW - 4));
+
+        double yBelow = _captureSelection.Bottom + gap;
+        double yAbove = _captureSelection.Top - estH - gap;
+        double y;
+        if (yBelow + estH <= _virtualBoundsDips.Bottom - 4)
+        {
+            y = yBelow;
+        }
+        else if (yAbove >= _virtualBoundsDips.Top + 4)
+        {
+            y = yAbove;
+        }
+        else
+        {
+            y = Math.Clamp(yBelow, _virtualBoundsDips.Top + 4, Math.Max(_virtualBoundsDips.Top + 4, _virtualBoundsDips.Bottom - estH - 4));
+        }
+
+        Left = x;
+        Top = y;
     }
 
     private void UpdateTimerAndProgress()
@@ -310,7 +348,7 @@ public sealed class RecordingHudWindow : Window
         return canvas;
     }
 
-    private static UIElement CreatePulseDot()
+    private static (UIElement Container, Ellipse Halo) CreatePulseDot()
     {
         var grid = new Grid
         {
@@ -342,7 +380,7 @@ public sealed class RecordingHudWindow : Window
         };
         grid.Children.Add(halo);
         grid.Children.Add(core);
-        return grid;
+        return (grid, halo);
     }
 
     private static UIElement CreateAudioStatus(bool audioOn)
@@ -462,6 +500,8 @@ public sealed class RecordingHudWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _timer.Stop();
+        _clock.Stop();
+        _pulseHalo.BeginAnimation(UIElement.OpacityProperty, null);
         _tcs.TrySetResult(false);
         base.OnClosed(e);
     }

@@ -33,9 +33,10 @@ struct WatermarkTogglePolicy {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var statusPopover: NSPopover?
+    private var popoverOutsideClickMonitor: Any?
     private let menuPanelModel = MenuBarPanelModel()
     private var overlayWindow: CaptureOverlayWindow?
     private var captureTask: Task<Void, Never>?
@@ -119,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureTask?.cancel()
         captureTask = nil
         isCapturing = false
+        removePopoverOutsideClickMonitor()
         ImageExportHelper.flushPendingClipboardIfNeeded()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -159,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 setupMenuBar()
             }
         } else if let existing = statusItem {
+            removePopoverOutsideClickMonitor()
             statusPopover?.close()
             statusPopover = nil
             NSStatusBar.system.removeStatusItem(existing)
@@ -202,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let popover = NSPopover()
         popover.appearance = WeSnapTheme.lightAppearance
         popover.behavior = .transient
+        popover.delegate = self
         popover.contentViewController = host
         // SwiftUI fixed-size panel owns its ideal height; the popover remains
         // a native status-item anchor, not a custom floating menu window.
@@ -226,6 +230,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.contentSize = NSSize(width: 254, height: size.height > 0 ? size.height : 278)
         }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        installPopoverOutsideClickMonitor()
+    }
+
+    private func installPopoverOutsideClickMonitor() {
+        removePopoverOutsideClickMonitor()
+        popoverOutsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let popover = self.statusPopover, popover.isShown else { return }
+                popover.close()
+            }
+        }
+    }
+
+    private func removePopoverOutsideClickMonitor() {
+        if let monitor = popoverOutsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            popoverOutsideClickMonitor = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removePopoverOutsideClickMonitor()
     }
 
     /// Standard macOS application menu providing Command+Q quit and standard responder-chain Edit
@@ -240,10 +267,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(appMenuItem)
 
         let appMenu = NSMenu(title: "WeSnap")
-        let quitItem = NSMenuItem(title: "退出 WeSnap", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
+        let quitItem = NSMenuItem(
+            title: "退出 WeSnap",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.target = nil
         appMenu.addItem(quitItem)
         appMenuItem.submenu = appMenu
+
+        let fileMenuItem = NSMenuItem(title: "窗口", action: nil, keyEquivalent: "")
+        mainMenu.addItem(fileMenuItem)
+        let fileMenu = NSMenu(title: "窗口")
+        fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
 
         let editMenuItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
         mainMenu.addItem(editMenuItem)
@@ -272,7 +309,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func startScreenshot() {
         statusPopover?.close()
-        guard overlayWindow == nil, !isCapturing else {
+        guard overlayWindow == nil,
+              !isCapturing,
+              !ScreenRecordingController.isRecording,
+              NSApp.modalWindow == nil else {
             return
         }
         isCapturing = true
@@ -282,39 +322,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureTask = Task {
             do {
                 let captured = try await ScreenCaptureEngine.shared.captureActiveDisplay()
-                if Task.isCancelled {
-                    await MainActor.run {
-                        guard self.captureRequestID == requestID else { return }
-                        self.isCapturing = false
-                        self.captureTask = nil
-                    }
+                guard self.captureRequestID == requestID else { return }
+                self.isCapturing = false
+                self.captureTask = nil
+                guard !Task.isCancelled,
+                      self.overlayWindow == nil,
+                      !ScreenRecordingController.isRecording,
+                      NSApp.modalWindow == nil else {
                     return
                 }
-                await MainActor.run {
-                    guard self.captureRequestID == requestID else { return }
-                    self.isCapturing = false
-                    self.captureTask = nil
-                    guard self.overlayWindow == nil else { return }
-                    let win = CaptureOverlayWindow(captured: captured)
-                    win.onDismiss = { [weak self] in
-                        self?.overlayWindow = nil
-                    }
-                    win.onOpenPreferences = { [weak self] in
-                        self?.openPreferences()
-                    }
-                    self.overlayWindow = win
-                    win.present()
+                let win = CaptureOverlayWindow(captured: captured)
+                win.onDismiss = { [weak self] in
+                    self?.overlayWindow = nil
                 }
+                win.onOpenPreferences = { [weak self] in
+                    self?.openPreferences()
+                }
+                self.overlayWindow = win
+                win.present()
             } catch {
-                await MainActor.run {
-                    guard self.captureRequestID == requestID, !Task.isCancelled else { return }
-                    self.isCapturing = false
-                    self.captureTask = nil
-                    if case ScreenCaptureError.permissionDenied = error {
-                        self.showPermissionAlert(message: error.localizedDescription)
-                    } else {
-                        self.showCaptureFailureAlert(message: error.localizedDescription)
-                    }
+                guard self.captureRequestID == requestID else { return }
+                self.isCapturing = false
+                self.captureTask = nil
+                guard !Task.isCancelled else { return }
+                if case ScreenCaptureError.permissionDenied = error {
+                    self.showPermissionAlert(message: error.localizedDescription)
+                } else {
+                    self.showCaptureFailureAlert(message: error.localizedDescription)
                 }
             }
         }

@@ -15,6 +15,11 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         if let existing = sharedWindow {
             existing.onStartCapture = onStartCapture
             existing.settingsModel.refresh()
+            if !existing.isVisible {
+                let available = existing.requestedVisibleFrame ?? ScreenCaptureEngine.activeScreenVisibleFrame()
+                existing.setContentSize(Self.contentSize(available: available))
+                existing.centerWithin(available)
+            }
             if existing.isMiniaturized { existing.deminiaturize(nil) }
             NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
@@ -26,7 +31,11 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         win.makeKeyAndOrderFront(nil)
     }
 
-    static func closeIfOpen() { sharedWindow?.close() }
+    static func closeIfOpen() {
+        let win = sharedWindow
+        sharedWindow = nil
+        win?.close()
+    }
 
     var isShortcutRecording: Bool { settingsModel.recorder.isRecording }
     func beginShortcutRecordingForTesting() { settingsModel.recorder.startRecording() }
@@ -109,11 +118,15 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
 
     // AppSettings can post from any thread; move UI updates to MainActor.
     @objc nonisolated private func watermarkConfigExternallyChanged() {
-        Task { @MainActor [weak self] in self?.mediaSettingsModel.refresh() }
+        Task { @MainActor [weak self] in
+            guard let self, self.isVisible else { return }
+            self.mediaSettingsModel.refresh()
+        }
     }
 
     private func captureNow() {
         settingsModel.recorder.stopRecording(restorePrevious: true)
+        if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.orderOut(nil) }
         orderOut(nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             self?.onStartCapture?()
@@ -127,5 +140,8 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         settingsModel.recorder.stopRecording(restorePrevious: true)
         if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.orderOut(nil) }
+        if Self.sharedWindow === self {
+            Self.sharedWindow = nil
+        }
     }
 }

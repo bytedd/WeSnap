@@ -29,11 +29,21 @@ if (Test-Path $ZipPath) {
 }
 
 Write-Host "==> Packaging $ZipName..." -ForegroundColor Green
-$FilesToPack = Get-ChildItem -Path $PublishDir -File | Where-Object { $_.Extension -ne ".pdb" } | ForEach-Object { $_.FullName }
-if (-not $FilesToPack -or $FilesToPack.Count -eq 0) {
-    throw "No publish artifacts found in $PublishDir"
+$StageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("WeSnap_win_stage_" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+try {
+    Copy-Item -Path (Join-Path $PublishDir "*") -Destination $StageDir -Recurse -Force
+    Get-ChildItem -Path $StageDir -Filter "*.pdb" -Recurse -File | Remove-Item -Force
+    $StagedEntries = @(Get-ChildItem -Path $StageDir)
+    if ($StagedEntries.Count -eq 0) {
+        throw "No publish artifacts found in $PublishDir"
+    }
+    Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
+} finally {
+    if (Test-Path $StageDir) {
+        Remove-Item -Recurse -Force $StageDir
+    }
 }
-Compress-Archive -Path $FilesToPack -DestinationPath $ZipPath -CompressionLevel Optimal
 
 $Hash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
 $ShaPath = "$ZipPath.sha256"

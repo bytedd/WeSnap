@@ -36,7 +36,7 @@ final class PinnedWindow: NSPanel {
         container.layer?.cornerRadius = 4
         container.layer?.masksToBounds = true
         container.layer?.borderWidth = 1.5
-        container.layer?.borderColor = NSColor(calibratedRed: 0.03, green: 0.76, blue: 0.38, alpha: 0.85).cgColor
+        container.layer?.borderColor = WeSnapTheme.green.withAlphaComponent(0.85).cgColor
         container.owner = self
 
         imageView.frame = container.bounds
@@ -79,14 +79,26 @@ final class PinnedWindow: NSPanel {
         setFrameOrigin(newOrigin)
     }
 
+    func handleMouseUp(_ event: NSEvent) {
+        dragStartScreenPoint = nil
+        dragStartWindowOrigin = nil
+    }
+
     func handleScrollWheel(_ event: NSEvent) {
         // Ignore trackpad inertial momentum so zooming stops cleanly when fingers lift
         guard event.momentumPhase.isEmpty else { return }
         let delta = event.scrollingDeltaY
-        guard abs(delta) > 0.1 else { return }
-        let factor: CGFloat = delta > 0 ? 1.06 : 0.94
+        let factor: CGFloat
+        if event.hasPreciseScrollingDeltas {
+            guard abs(delta) > 0.01 else { return }
+            let clampedDelta = max(-30.0, min(30.0, delta))
+            factor = exp(clampedDelta * 0.008)
+        } else {
+            guard abs(delta) > 0.1 else { return }
+            factor = delta > 0 ? 1.06 : 0.94
+        }
         let newZoom = min(4.0, max(0.25, zoomScale * factor))
-        guard abs(newZoom - zoomScale) > 0.001 else { return }
+        guard abs(newZoom - zoomScale) > 0.0005 else { return }
         applyZoom(scale: newZoom)
     }
 
@@ -143,13 +155,14 @@ final class PinnedWindow: NSPanel {
             alert.informativeText = "无法生成图片，原剪贴板内容已保留。请重试。"
             alert.alertStyle = .warning
             alert.addButton(withTitle: "好")
+            alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
             NSApp.activate(ignoringOtherApps: true)
             alert.runModal()
         }
     }
 
     @objc private func saveImage() {
-        ImageExportHelper.saveWithPanel(cgImage, defaultPrefix: "WeSnap_Pin")
+        ImageExportHelper.saveWithPanel(cgImage, scaleFactor: scaleFactor, defaultPrefix: "WeSnap_Pin")
     }
 
     @objc private func runOCR() {
@@ -203,6 +216,10 @@ private final class PinnedContentView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         owner?.handleMouseDragged(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        owner?.handleMouseUp(event)
     }
 
     override func scrollWheel(with event: NSEvent) {

@@ -24,19 +24,27 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
   exit 1
 fi
 
-# 防止 SKIP_BUILD=1 时把旧的 Universal/Intel .app 误打包为 arm64。
+# 防止 SKIP_BUILD=1 时把旧的 Universal/Intel 或旧版本 .app 误打包。
 APP_BINARY="${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 if [[ ! -f "${APP_BINARY}" ]] || [[ "$(lipo -archs "${APP_BINARY}")" != "arm64" ]]; then
   echo "错误：WeSnap.app 必须是纯 arm64 二进制，请重新编译后打包。" >&2
   exit 1
 fi
-
-# 仅精确推出与本次目标卷名一致的旧挂载卷，避免误伤名称前缀相近的无关磁盘卷
-TARGET_VOL="/Volumes/${APP_NAME} v${VERSION_STR}"
-if [[ -d "${TARGET_VOL}" ]]; then
-  echo "==> 检测到已挂载同名旧卷 ${TARGET_VOL}，正在安全推出..."
-  hdiutil detach "${TARGET_VOL}" >/dev/null 2>&1 || hdiutil detach "${TARGET_VOL}" -force >/dev/null 2>&1 || true
+EXPECTED_PLIST_VER="${VERSION_STR%%-*}"
+ACTUAL_PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_BUNDLE}/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "${SKIP_BUILD:-0}" == "1" && "${ACTUAL_PLIST_VER}" != "${EXPECTED_PLIST_VER}" ]]; then
+  echo "错误：SKIP_BUILD=1 时检测到 WeSnap.app 版本 (${ACTUAL_PLIST_VER:-未知}) 与目标版本 (${EXPECTED_PLIST_VER}) 不一致，请重新编译。" >&2
+  exit 1
 fi
+
+# 仅精确推出与本次目标卷名一致（含 macOS 自动追加数字后缀）的旧挂载卷
+TARGET_VOL="/Volumes/${APP_NAME} v${VERSION_STR}"
+for vol in "${TARGET_VOL}" "${TARGET_VOL}"\ [0-9]*; do
+  if [[ -d "${vol}" ]]; then
+    echo "==> 检测到已挂载同名旧卷 ${vol}，正在安全推出..."
+    hdiutil detach "${vol}" >/dev/null 2>&1 || hdiutil detach "${vol}" -force >/dev/null 2>&1 || true
+  fi
+done
 
 mkdir -p "${DIST_DIR}"
 
@@ -46,7 +54,8 @@ TMP_OUT_DIR="$(mktemp -d)"
 TMP_DMG="${TMP_OUT_DIR}/${DMG_NAME}"
 trap 'rm -rf "${STAGE_DIR}" "${TMP_OUT_DIR}"' EXIT
 
-cp -R "${APP_BUNDLE}" "${STAGE_DIR}/${APP_NAME}.app"
+# Use ditto to preserve code signature extended attributes, symlinks, and bundle metadata.
+ditto "${APP_BUNDLE}" "${STAGE_DIR}/${APP_NAME}.app"
 ln -s /Applications "${STAGE_DIR}/Applications"
 
 echo "==> 正在创建 DMG: ${DMG_PATH}"

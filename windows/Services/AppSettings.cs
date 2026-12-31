@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
@@ -26,7 +27,7 @@ public sealed class AppSettingsData
 
 /// <summary>
 /// Local JSON persistence in %AppData%\WeSnap\settings.json + Registry Run key for Launch-at-Login.
-/// Uses atomic temp-file replacement to prevent settings corruption on crash or power loss.
+/// Uses thread-safe locking and write-through atomic temp-file replacement to prevent corruption.
 /// </summary>
 public sealed class AppSettings
 {
@@ -67,34 +68,46 @@ public sealed class AppSettings
 
     public bool LaunchAtLogin
     {
-        get => _data.LaunchAtLogin;
+        get { lock (_ioLock) { return _data.LaunchAtLogin; } }
         set
         {
-            if (_data.LaunchAtLogin == value) return;
+            lock (_ioLock)
+            {
+                if (_data.LaunchAtLogin == value) return;
+            }
             ApplyRegistryStartup(value);
-            _data.LaunchAtLogin = value;
+            lock (_ioLock)
+            {
+                _data.LaunchAtLogin = value;
+            }
             Save();
         }
     }
 
     public bool ShowMainWindowOnLaunch
     {
-        get => _data.ShowMainWindowOnLaunch;
+        get { lock (_ioLock) { return _data.ShowMainWindowOnLaunch; } }
         set
         {
-            if (_data.ShowMainWindowOnLaunch == value) return;
-            _data.ShowMainWindowOnLaunch = value;
+            lock (_ioLock)
+            {
+                if (_data.ShowMainWindowOnLaunch == value) return;
+                _data.ShowMainWindowOnLaunch = value;
+            }
             Save();
         }
     }
 
     public bool ShowTrayIcon
     {
-        get => _data.ShowTrayIcon;
+        get { lock (_ioLock) { return _data.ShowTrayIcon; } }
         set
         {
-            if (_data.ShowTrayIcon == value) return;
-            _data.ShowTrayIcon = value;
+            lock (_ioLock)
+            {
+                if (_data.ShowTrayIcon == value) return;
+                _data.ShowTrayIcon = value;
+            }
             Save();
             TrayVisibilityChanged?.Invoke(value);
         }
@@ -102,32 +115,41 @@ public sealed class AppSettings
 
     public bool RecordSystemAudio
     {
-        get => _data.RecordSystemAudio;
+        get { lock (_ioLock) { return _data.RecordSystemAudio; } }
         set
         {
-            if (_data.RecordSystemAudio == value) return;
-            _data.RecordSystemAudio = value;
+            lock (_ioLock)
+            {
+                if (_data.RecordSystemAudio == value) return;
+                _data.RecordSystemAudio = value;
+            }
             Save();
         }
     }
 
     public bool SolidMosaicMode
     {
-        get => _data.SolidMosaicMode;
+        get { lock (_ioLock) { return _data.SolidMosaicMode; } }
         set
         {
-            if (_data.SolidMosaicMode == value) return;
-            _data.SolidMosaicMode = value;
+            lock (_ioLock)
+            {
+                if (_data.SolidMosaicMode == value) return;
+                _data.SolidMosaicMode = value;
+            }
             Save();
         }
     }
 
     public WatermarkConfig Watermark
     {
-        get => _data.Watermark;
+        get { lock (_ioLock) { return _data.Watermark; } }
         set
         {
-            _data.Watermark = (value ?? new WatermarkConfig()).Normalize();
+            lock (_ioLock)
+            {
+                _data.Watermark = (value ?? new WatermarkConfig()).Normalize();
+            }
             Save();
             WatermarkChanged?.Invoke();
         }
@@ -135,7 +157,10 @@ public sealed class AppSettings
 
     public void NotifyWatermarkChanged()
     {
-        _data.Watermark.Normalize();
+        lock (_ioLock)
+        {
+            _data.Watermark.Normalize();
+        }
         Save();
         WatermarkChanged?.Invoke();
     }
@@ -151,8 +176,30 @@ public sealed class AppSettings
                 var dir = Path.GetDirectoryName(_settingsPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 var json = JsonSerializer.Serialize(_data, JsonOptions);
-                File.WriteAllText(tempPath, json);
-                File.Move(tempPath, _settingsPath, overwrite: true);
+                var bytes = Encoding.UTF8.GetBytes(json);
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                // Brief retry guards against transient Windows Defender / indexer file locks on replace.
+                Exception? lastMoveError = null;
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, _settingsPath, overwrite: true);
+                        lastMoveError = null;
+                        break;
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        lastMoveError = ex;
+                        if (attempt < 2) Thread.Sleep(20);
+                    }
+                }
+                if (lastMoveError != null) throw lastMoveError;
             }
             catch
             {
@@ -167,21 +214,27 @@ public sealed class AppSettings
     {
         lock (_ioLock)
         {
+            if (!File.Exists(_settingsPath)) return new AppSettingsData();
             try
             {
-                if (File.Exists(_settingsPath))
-                {
-                    var json = File.ReadAllText(_settingsPath);
-                    var loaded = JsonSerializer.Deserialize<AppSettingsData>(json, JsonOptions) ?? new AppSettingsData();
-                    loaded.Normalize();
-                    return loaded;
-                }
+                var json = File.ReadAllText(_settingsPath);
+                var loaded = JsonSerializer.Deserialize<AppSettingsData>(json, JsonOptions) ?? new AppSettingsData();
+                loaded.Normalize();
+                return loaded;
             }
             catch
             {
-                // Fall back to clean defaults if settings file is corrupted
+                // Preserve a backup of corrupted settings before falling back to clean defaults.
+                try
+                {
+                    var backupPath = _settingsPath + ".corrupt";
+                    File.Copy(_settingsPath, backupPath, overwrite: true);
+                }
+                catch
+                {
+                }
+                return new AppSettingsData();
             }
-            return new AppSettingsData();
         }
     }
 
@@ -202,7 +255,6 @@ public sealed class AppSettings
         {
             if (shouldEnable)
             {
-                // Always rewrite so the registered executable and arguments are current.
                 ApplyRegistryStartup(true);
             }
             else
@@ -216,7 +268,6 @@ public sealed class AppSettings
         {
             if (shouldEnable)
             {
-                // Keep UI state truthful when the registry cannot be repaired.
                 lock (_ioLock)
                 {
                     _data.LaunchAtLogin = false;

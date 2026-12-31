@@ -52,7 +52,9 @@ struct HotKeyCombo: Codable, Equatable {
         let functionKeys: Set<UInt32> = [
             UInt32(kVK_F1), UInt32(kVK_F2), UInt32(kVK_F3), UInt32(kVK_F4),
             UInt32(kVK_F5), UInt32(kVK_F6), UInt32(kVK_F7), UInt32(kVK_F8),
-            UInt32(kVK_F9), UInt32(kVK_F10), UInt32(kVK_F11), UInt32(kVK_F12)
+            UInt32(kVK_F9), UInt32(kVK_F10), UInt32(kVK_F11), UInt32(kVK_F12),
+            UInt32(kVK_F13), UInt32(kVK_F14), UInt32(kVK_F15), UInt32(kVK_F16),
+            UInt32(kVK_F17), UInt32(kVK_F18), UInt32(kVK_F19), UInt32(kVK_F20)
         ]
         if functionKeys.contains(keyCode) { return true }
 
@@ -60,8 +62,11 @@ struct HotKeyCombo: Codable, Equatable {
         return hasPrimaryModifier
     }
 
-    /// Rejects bare `⌘ + core editing/app key` shortcuts so users cannot accidentally hijack ⌘C/⌘V/⌘Q/⌘W/⌘Z globally.
+    /// Rejects bare `⌘ + core editing/app key` shortcuts and `⌥⌘⎋` (Force Quit) so users cannot hijack system shortcuts globally.
     static func isReservedSystemShortcut(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        if keyCode == UInt32(kVK_Escape), modifiers == UInt32(cmdKey | optionKey) {
+            return true
+        }
         guard modifiers == UInt32(cmdKey) else { return false }
         let reserved: Set<UInt32> = [
             UInt32(kVK_ANSI_Q), UInt32(kVK_ANSI_W), UInt32(kVK_ANSI_C),
@@ -129,6 +134,21 @@ struct HotKeyCombo: Codable, Equatable {
         case kVK_RightArrow: return "→"
         case kVK_UpArrow: return "↑"
         case kVK_DownArrow: return "↓"
+        case kVK_Escape: return "⎋"
+        case kVK_Home: return "↖"
+        case kVK_End: return "↘"
+        case kVK_PageUp: return "⇞"
+        case kVK_PageDown: return "⇟"
+        case kVK_ANSI_Keypad0: return "Num0"
+        case kVK_ANSI_Keypad1: return "Num1"
+        case kVK_ANSI_Keypad2: return "Num2"
+        case kVK_ANSI_Keypad3: return "Num3"
+        case kVK_ANSI_Keypad4: return "Num4"
+        case kVK_ANSI_Keypad5: return "Num5"
+        case kVK_ANSI_Keypad6: return "Num6"
+        case kVK_ANSI_Keypad7: return "Num7"
+        case kVK_ANSI_Keypad8: return "Num8"
+        case kVK_ANSI_Keypad9: return "Num9"
         case kVK_F1: return "F1"
         case kVK_F2: return "F2"
         case kVK_F3: return "F3"
@@ -141,6 +161,14 @@ struct HotKeyCombo: Codable, Equatable {
         case kVK_F10: return "F10"
         case kVK_F11: return "F11"
         case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
         default: return "Key(\(keyCode))"
         }
     }
@@ -205,8 +233,11 @@ final class HotKeyManager {
         isSuspendedForRecording = false
     }
 
+    private static let hotKeySignature: OSType = 0x57534E50 // 'WSNP'
+    private static let hotKeyIDValue: UInt32 = 1
+
     private init() {
-        installHandler()
+        _ = installHandlerIfNeeded()
     }
 
     // This process-lifetime singleton owns Carbon resources. AppDelegate calls
@@ -221,16 +252,35 @@ final class HotKeyManager {
         onComboChanged = nil
     }
 
-    private func installHandler() {
+    @discardableResult
+    private func installHandlerIfNeeded() -> Bool {
+        if eventHandlerRef != nil { return true }
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(
+        let status = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData -> OSStatus in
-                guard let userData = userData else { return noErr }
+            { _, event, userData -> OSStatus in
+                guard let event = event, let userData = userData else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                var hotKeyID = EventHotKeyID()
+                let paramStatus = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard paramStatus == noErr,
+                      hotKeyID.signature == HotKeyManager.hotKeySignature,
+                      hotKeyID.id == HotKeyManager.hotKeyIDValue else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
                 Task { @MainActor in
                     guard !manager.isSuspendedForRecording else { return }
@@ -243,6 +293,11 @@ final class HotKeyManager {
             selfPtr,
             &eventHandlerRef
         )
+        if status != noErr {
+            eventHandlerRef = nil
+            return false
+        }
+        return true
     }
 
     /// Temporarily unregisters the active hotkey while the user is recording a new shortcut in Preferences.
@@ -264,6 +319,12 @@ final class HotKeyManager {
         let previousCombo = currentCombo
         isSuspendedForRecording = false
         unregister()
+        if registrar is CarbonHotKeyRegistrar, !installHandlerIfNeeded() {
+            // Handler could not be installed; keep previous state clean.
+            currentCombo = nil
+            onComboChanged?(nil)
+            return false
+        }
         if let token = registrar.registerHotKey(keyCode: combo.keyCode, modifiers: combo.modifiers) {
             self.hotKeyToken = token
             self.currentCombo = combo

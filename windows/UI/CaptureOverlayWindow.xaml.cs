@@ -42,6 +42,8 @@ public partial class CaptureOverlayWindow : Window
     private readonly List<MaskMark> _maskMarks = new();
     private System.Drawing.Color _solidMaskColor = System.Drawing.Color.FromArgb(255, 245, 66, 54);
     private WatermarkSessionOverride _wmOverride = new();
+    private Bitmap? _cachedMaskedCrop;
+    private bool _maskCacheDirty = true;
     private RecordingService? _activeRecorder;
 
     // Kept assigned through StopAsync, quality selection and ExportAsync; exit must
@@ -75,25 +77,43 @@ public partial class CaptureOverlayWindow : Window
         _scaleX = physW / Width;
         _scaleY = physH / Height;
 
-        _frozenBitmap = new Bitmap(physW, physH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(_frozenBitmap))
-        {
-            g.CopyFromScreen(_physVirtualLeft, _physVirtualTop, 0, 0, new System.Drawing.Size(physW, physH), CopyPixelOperation.SourceCopy);
-        }
-
-        var hBmp = _frozenBitmap.GetHbitmap();
+        Bitmap? captured = null;
         try
         {
-            FrozenImage.Source = Imaging.CreateBitmapSourceFromHBitmap(
-                hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            captured = new Bitmap(physW, physH, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            using (var g = Graphics.FromImage(captured))
+            {
+                g.CopyFromScreen(_physVirtualLeft, _physVirtualTop, 0, 0, new System.Drawing.Size(physW, physH), CopyPixelOperation.SourceCopy);
+            }
+
+            var hBmp = captured.GetHbitmap();
+            try
+            {
+                FrozenImage.Source = Imaging.CreateBitmapSourceFromHBitmap(
+                    hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            }
+            finally
+            {
+                DeleteObject(hBmp);
+            }
+            _frozenBitmap = captured;
+            captured = null;
         }
         finally
         {
-            DeleteObject(hBmp);
+            captured?.Dispose();
         }
+
         FrozenImage.Width = Width;
         FrozenImage.Height = Height;
         UpdateDimOverlay();
+    }
+
+    private void InvalidateMaskPreviewCache()
+    {
+        _maskCacheDirty = true;
+        _cachedMaskedCrop?.Dispose();
+        _cachedMaskedCrop = null;
     }
 
     private WpfPoint ClampToCanvas(WpfPoint pt) => new(
@@ -130,6 +150,7 @@ public partial class CaptureOverlayWindow : Window
     {
         _ocrGeneration++;
         _maskMarks.Clear();
+        InvalidateMaskPreviewCache();
         _wmOverride = new WatermarkSessionOverride();
         WatermarkEditToggle.IsChecked = false;
         MosaicToggle.IsChecked = false;
@@ -172,7 +193,6 @@ public partial class CaptureOverlayWindow : Window
             var wmRect = CurrentWatermarkRectInView();
             if (!wmRect.IsEmpty)
             {
-                // Corner handle check for drag-resizing (supports Emoji / Image / Text)
                 var corners = new[]
                 {
                     wmRect.TopLeft, wmRect.TopRight, wmRect.BottomRight, wmRect.BottomLeft
@@ -208,6 +228,7 @@ public partial class CaptureOverlayWindow : Window
             _dragStart = pt;
             bool isSolid = SolidMaskToggle.IsChecked == true;
             _maskMarks.Add(new MaskMark(new WpfRect(pt, new System.Windows.Size(2, 2)), isSolid, _solidMaskColor));
+            InvalidateMaskPreviewCache();
             RootCanvas.CaptureMouse();
             RedrawMarks();
             return;
@@ -258,6 +279,7 @@ public partial class CaptureOverlayWindow : Window
             {
                 var prev = _maskMarks[^1];
                 _maskMarks[^1] = prev with { Rect = r };
+                InvalidateMaskPreviewCache();
                 RedrawMarks();
             }
             return;
@@ -365,10 +387,9 @@ public partial class CaptureOverlayWindow : Window
         if (_selection.IsEmpty) return;
 
         RefreshWatermarkAvailability();
-        // Use the actual screenshot compositor for preview: same colors, image, mask order and pixel geometry.
         if (_maskMarks.Count > 0 || ShouldPreviewWatermark)
         {
-            using var preview = RenderFinalCroppedBitmap(includeMarks: true, previewWatermark: ShouldPreviewWatermark);
+            using var preview = RenderPreviewBitmap(previewWatermark: ShouldPreviewWatermark);
             var hBmp = preview.GetHbitmap();
             try
             {
@@ -386,42 +407,64 @@ public partial class CaptureOverlayWindow : Window
         if (ShouldPreviewWatermark)
         {
             var wmRect = CurrentWatermarkRectInView();
-            if (!wmRect.IsEmpty)
+            if (!wmRect.IsEmpty && WatermarkEditToggle.IsChecked == true)
             {
-                if (WatermarkEditToggle.IsChecked == true)
+                var box = new System.Windows.Shapes.Rectangle
                 {
-                    var box = new System.Windows.Shapes.Rectangle
-                    {
-                        Width = wmRect.Width,
-                        Height = wmRect.Height,
-                        Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(7, 193, 96)),
-                        StrokeThickness = 1.5,
-                        StrokeDashArray = new DoubleCollection { 4, 3 }
-                    };
-                    Canvas.SetLeft(box, wmRect.X);
-                    Canvas.SetTop(box, wmRect.Y);
-                    OverlayMarksCanvas.Children.Add(box);
+                    Width = wmRect.Width,
+                    Height = wmRect.Height,
+                    Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(7, 193, 96)),
+                    StrokeThickness = 1.5,
+                    StrokeDashArray = new DoubleCollection { 4, 3 }
+                };
+                Canvas.SetLeft(box, wmRect.X);
+                Canvas.SetTop(box, wmRect.Y);
+                OverlayMarksCanvas.Children.Add(box);
 
-                    foreach (var c in new[] { wmRect.TopLeft, wmRect.TopRight, wmRect.BottomRight, wmRect.BottomLeft })
+                foreach (var c in new[] { wmRect.TopLeft, wmRect.TopRight, wmRect.BottomRight, wmRect.BottomLeft })
+                {
+                    var dot = new Ellipse
                     {
-                        var dot = new Ellipse
-                        {
-                            Width = 9,
-                            Height = 9,
-                            Fill = System.Windows.Media.Brushes.White,
-                            Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(7, 193, 96)),
-                            StrokeThickness = 1.5
-                        };
-                        Canvas.SetLeft(dot, c.X - 4.5);
-                        Canvas.SetTop(dot, c.Y - 4.5);
-                        OverlayMarksCanvas.Children.Add(dot);
-                    }
+                        Width = 9,
+                        Height = 9,
+                        Fill = System.Windows.Media.Brushes.White,
+                        Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(7, 193, 96)),
+                        StrokeThickness = 1.5
+                    };
+                    Canvas.SetLeft(dot, c.X - 4.5);
+                    Canvas.SetTop(dot, c.Y - 4.5);
+                    OverlayMarksCanvas.Children.Add(dot);
                 }
             }
         }
     }
 
-    private Bitmap RenderFinalCroppedBitmap(bool includeMarks, bool previewWatermark = false, bool includeWatermark = true)
+    private Bitmap RenderPreviewBitmap(bool previewWatermark)
+    {
+        if (_maskCacheDirty || _cachedMaskedCrop == null)
+        {
+            _cachedMaskedCrop?.Dispose();
+            _cachedMaskedCrop = RenderFinalCroppedBitmap(
+                includeMarks: true,
+                previewWatermark: false,
+                includeWatermark: false,
+                forceSolidMasks: false);
+            _maskCacheDirty = false;
+        }
+        var composite = (Bitmap)_cachedMaskedCrop.Clone();
+        if (previewWatermark)
+        {
+            using var g = Graphics.FromImage(composite);
+            WatermarkRenderer.Draw(g, AppSettings.Shared.Watermark, _wmOverride, new RectangleF(0, 0, composite.Width, composite.Height));
+        }
+        return composite;
+    }
+
+    private Bitmap RenderFinalCroppedBitmap(
+        bool includeMarks,
+        bool previewWatermark = false,
+        bool includeWatermark = true,
+        bool forceSolidMasks = false)
     {
         var crop = ViewRectToBitmapRect(_selection);
         var result = _frozenBitmap.Clone(crop, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -429,7 +472,7 @@ public partial class CaptureOverlayWindow : Window
         {
             if (_maskMarks.Count > 0)
             {
-                bool forceSolid = AppSettings.Shared.SolidMosaicMode || !includeWatermark;
+                bool forceSolid = AppSettings.Shared.SolidMosaicMode || forceSolidMasks;
                 var defaultSolidColor = System.Drawing.Color.FromArgb(255, 28, 28, 30);
                 var relRegions = _maskMarks.Select(m =>
                 {
@@ -539,7 +582,7 @@ public partial class CaptureOverlayWindow : Window
 
     private async Task StartRegionalRecordingAsync(RecordingFormat format)
     {
-        if (_selection.IsEmpty) return;
+        if (_selection.IsEmpty || _activeRecorder != null) return;
 
         var screenRect = ViewRectToPhysicalScreenRect(_selection);
         if (screenRect.Width < 16 || screenRect.Height < 16)
@@ -590,8 +633,16 @@ public partial class CaptureOverlayWindow : Window
                 Show();
                 return;
             }
-            try { recorder.Start(); }
-            catch { hud.Close(); throw; }
+            try
+            {
+                recorder.Start();
+                hud.BeginTiming();
+            }
+            catch
+            {
+                hud.Close();
+                throw;
+            }
             var completed = await Task.WhenAny(hud.Completion, recorder.CaptureCompletion);
             if (completed == recorder.CaptureCompletion && !hud.Completion.IsCompleted)
                 hud.Finish(save: true);
@@ -662,11 +713,11 @@ public partial class CaptureOverlayWindow : Window
     private async void Ocr_Click(object sender, RoutedEventArgs e)
     {
         if (_selection.IsEmpty) return;
+        var originalSelection = _selection;
+        int generation = ++_ocrGeneration;
         try
         {
-            var originalSelection = _selection;
-            int generation = ++_ocrGeneration;
-            using var clean = RenderFinalCroppedBitmap(includeMarks: true, includeWatermark: false);
+            using var clean = RenderFinalCroppedBitmap(includeMarks: true, includeWatermark: false, forceSolidMasks: true);
             var text = await OcrService.RecognizeTextAsync(clean);
             if (!IsLoaded || !IsVisible || _selection != originalSelection || generation != _ocrGeneration) return;
             if (!string.IsNullOrWhiteSpace(text))
@@ -688,6 +739,7 @@ public partial class CaptureOverlayWindow : Window
         }
         catch (Exception ex)
         {
+            if (!IsLoaded || !IsVisible || generation != _ocrGeneration) return;
             System.Windows.MessageBox.Show($"离线文字识别失败：{ex.Message}", "WeSnap OCR", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
@@ -750,6 +802,7 @@ public partial class CaptureOverlayWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        InvalidateMaskPreviewCache();
         _frozenBitmap.Dispose();
         base.OnClosed(e);
     }

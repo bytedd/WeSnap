@@ -10,7 +10,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 # Keep Clang module cache in a writable location so sandboxed / CI runs never fail on system cache permissions.
-MODULE_CACHE_DIR="${CLANG_MODULE_CACHE_PATH:-/tmp/wesnap-clang-module-cache}"
+MODULE_CACHE_DIR="${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/wesnap-clang-module-cache-$(id -u)}"
 mkdir -p "${MODULE_CACHE_DIR}"
 export CLANG_MODULE_CACHE_PATH="${MODULE_CACHE_DIR}"
 

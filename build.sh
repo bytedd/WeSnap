@@ -9,6 +9,7 @@ MACOS_DIR="${CONTENTS}/MacOS"
 RES_DIR="${CONTENTS}/Resources"
 
 VERSION_STR="${VERSION:-$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION")}"
+PLIST_SHORT_VERSION="${VERSION_STR%%-*}"
 BUILD_NUM="${BUILD_NUMBER:-1}"
 ARCH_MODE="${ARCH:-arm64}"
 if [[ "${ARCH_MODE}" != "arm64" ]]; then
@@ -17,11 +18,16 @@ if [[ "${ARCH_MODE}" != "arm64" ]]; then
 fi
 MIN_MACOS="14.0"
 
+# Keep Clang module cache in a per-user writable location so sandboxed / CI builds never fail on system cache permissions.
+MODULE_CACHE_DIR="${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/wesnap-clang-module-cache-$(id -u)}"
+mkdir -p "${MODULE_CACHE_DIR}"
+export CLANG_MODULE_CACHE_PATH="${MODULE_CACHE_DIR}"
+
 echo "==> 构建 ${APP_NAME} v${VERSION_STR} (build ${BUILD_NUM}, arch=${ARCH_MODE}, macOS ${MIN_MACOS}+)"
 
-# 生成 .icns（如果尚未生成或源图更新）
+# 生成 .icns（仅在缺失或显式 FORCE_REGEN_ICON=1 时生成，避免 git checkout mtime 触发无谓重生成）
 if [[ -f "${PROJECT_DIR}/assets/icon.png" ]]; then
-  if [[ ! -f "${PROJECT_DIR}/Resources/AppIcon.icns" || "${PROJECT_DIR}/assets/icon.png" -nt "${PROJECT_DIR}/Resources/AppIcon.icns" ]]; then
+  if [[ ! -f "${PROJECT_DIR}/Resources/AppIcon.icns" || "${FORCE_REGEN_ICON:-0}" == "1" ]]; then
     bash "${PROJECT_DIR}/scripts/generate-icon.sh"
   fi
 fi
@@ -74,7 +80,7 @@ compile_arch "arm64" "${MACOS_DIR}/${APP_NAME}"
 
 echo "==> 写入 Info.plist 与图标资源..."
 cp "${PROJECT_DIR}/Resources/Info.plist" "${CONTENTS}/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION_STR}" "${CONTENTS}/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${PLIST_SHORT_VERSION}" "${CONTENTS}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "${CONTENTS}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion ${MIN_MACOS}" "${CONTENTS}/Info.plist"
 
@@ -85,10 +91,14 @@ fi
 echo "==> 执行签名..."
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
   SIGN_IDENTITY="${CODESIGN_IDENTITY}"
-elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"WeSnap Dev"'; then
-  SIGN_IDENTITY="WeSnap Dev"
 else
-  SIGN_IDENTITY="-"
+  # Resolve exact SHA-1 hash for "WeSnap Dev" so duplicate certs never trigger ambiguous identity errors.
+  DEV_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"WeSnap Dev"/ { print $2; exit }')"
+  if [[ -n "${DEV_HASH}" ]]; then
+    SIGN_IDENTITY="${DEV_HASH}"
+  else
+    SIGN_IDENTITY="-"
+  fi
 fi
 echo "==> 使用签名身份: ${SIGN_IDENTITY}"
 codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"

@@ -1,8 +1,7 @@
 import Cocoa
 import ScreenCaptureKit
 
-struct CapturedScreen: @unchecked Sendable {
-    let screen: NSScreen?
+struct CapturedScreen: Sendable {
     let screenFrame: CGRect
     let displayID: CGDirectDisplayID
     let cgImage: CGImage
@@ -10,7 +9,6 @@ struct CapturedScreen: @unchecked Sendable {
     let windowRects: [CGRect] // In screen-local AppKit coordinates (origin bottom-left of this screen)
 
     init(screen: NSScreen, displayID: CGDirectDisplayID, cgImage: CGImage, scaleFactor: CGFloat, windowRects: [CGRect]) {
-        self.screen = screen
         self.screenFrame = screen.frame
         self.displayID = displayID
         self.cgImage = cgImage
@@ -19,7 +17,6 @@ struct CapturedScreen: @unchecked Sendable {
     }
 
     init(screenFrame: CGRect, displayID: CGDirectDisplayID, cgImage: CGImage, scaleFactor: CGFloat, windowRects: [CGRect]) {
-        self.screen = nil
         self.screenFrame = screenFrame
         self.displayID = displayID
         self.cgImage = cgImage
@@ -67,9 +64,22 @@ final class ScreenCaptureEngine: @unchecked Sendable {
 
     static func activeScreen() -> NSScreen? {
         let mouseLocation = NSEvent.mouseLocation
-        return NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
+        if let containing = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) {
+            return containing
+        }
+        // Handle exact right/top screen edges where NSMouseInRect treats maxX/maxY as exclusive.
+        if let nearest = NSScreen.screens.min(by: { a, b in
+            Self.squaredDistance(from: mouseLocation, to: a.frame) < Self.squaredDistance(from: mouseLocation, to: b.frame)
+        }) {
+            return nearest
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private static func squaredDistance(from point: NSPoint, to rect: NSRect) -> CGFloat {
+        let dx = point.x < rect.minX ? rect.minX - point.x : (point.x > rect.maxX ? point.x - rect.maxX : 0)
+        let dy = point.y < rect.minY ? rect.minY - point.y : (point.y > rect.maxY ? point.y - rect.maxY : 0)
+        return dx * dx + dy * dy
     }
 
     static func activeScreenVisibleFrame() -> NSRect {
@@ -87,14 +97,21 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         guard let screen = Self.activeScreen() else {
             throw ScreenCaptureError.displayNotFound
         }
+        let screenFrame = screen.frame
         let targetDisplayID = Self.displayID(for: screen)
         let scale = screen.backingScaleFactor
-        let windowRects = Self.visibleWindowRects(on: screen)
+        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.main?.frame.height
+            ?? screenFrame.height
 
+        async let windowRectsTask = Task.detached(priority: .userInitiated) {
+            Self.visibleWindowRects(screenFrame: screenFrame, primaryHeight: primaryHeight)
+        }.value
         let cgImage = try await Self.captureDisplayImage(displayID: targetDisplayID, scale: scale)
+        let windowRects = await windowRectsTask
 
         return CapturedScreen(
-            screen: screen,
+            screenFrame: screenFrame,
             displayID: targetDisplayID,
             cgImage: cgImage,
             scaleFactor: scale,
@@ -130,18 +147,29 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         config.scalesToFit = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        } catch {
+            if !Self.hasScreenRecordingPermission() {
+                throw ScreenCaptureError.permissionDenied
+            }
+            throw ScreenCaptureError.captureFailed(error.localizedDescription)
+        }
     }
 
     /// Returns visible on-screen window rects converted into `screen`'s local AppKit coordinates (origin bottom-left).
+    @MainActor
     static func visibleWindowRects(on screen: NSScreen) -> [CGRect] {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-
         let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
             ?? NSScreen.main?.frame.height
             ?? screen.frame.height
+        return visibleWindowRects(screenFrame: screen.frame, primaryHeight: primaryHeight)
+    }
+
+    nonisolated static func visibleWindowRects(screenFrame: CGRect, primaryHeight: CGFloat) -> [CGRect] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var results: [CGRect] = []
@@ -163,11 +191,11 @@ final class ScreenCaptureEngine: @unchecked Sendable {
                 height: cgRect.height
             )
 
-            let clipped = appKitGlobal.intersection(screen.frame)
+            let clipped = appKitGlobal.intersection(screenFrame)
             if !clipped.isNull, clipped.width >= 20, clipped.height >= 20 {
                 let local = CGRect(
-                    x: clipped.origin.x - screen.frame.origin.x,
-                    y: clipped.origin.y - screen.frame.origin.y,
+                    x: clipped.origin.x - screenFrame.origin.x,
+                    y: clipped.origin.y - screenFrame.origin.y,
                     width: clipped.width,
                     height: clipped.height
                 )

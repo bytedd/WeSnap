@@ -7,23 +7,29 @@ import UniformTypeIdentifiers
 /// the PNG is already ready (or nearly ready) by the time the user presses Cmd+V.
 final class LazyPNGClipboardProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
     private let cgImage: CGImage
+    private let scaleFactor: CGFloat
     private let lock = NSLock()
+    private let tiffLock = NSLock()
     private var encodedPNG: Data?
     private var encodedTIFF: Data?
     private let encodeGroup = DispatchGroup()
 
     init(
         cgImage: CGImage,
-        pngEncoder: @escaping @Sendable (CGImage) -> Data? = { ImageExportHelper.pngData(from: $0) }
+        scaleFactor: CGFloat = 1.0,
+        pngEncoder: (@Sendable (CGImage) -> Data?)? = nil
     ) {
         self.cgImage = cgImage
+        self.scaleFactor = scaleFactor
         super.init()
+        let effectiveScale = scaleFactor
+        let encoder: @Sendable (CGImage) -> Data? = pngEncoder ?? { ImageExportHelper.pngData(from: $0, scaleFactor: effectiveScale) }
         let group = encodeGroup
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             defer { group.leave() }
             guard let self = self else { return }
-            let data = pngEncoder(cgImage)
+            let data = encoder(cgImage)
             self.lock.lock()
             self.encodedPNG = data
             self.lock.unlock()
@@ -54,11 +60,30 @@ final class LazyPNGClipboardProvider: NSObject, NSPasteboardItemDataProvider, @u
         }
         lock.unlock()
 
+        // Single-flight TIFF generation prevents concurrent pasteboard queries from double-encoding 4K TIFFs.
+        tiffLock.lock()
+        defer { tiffLock.unlock() }
+
+        lock.lock()
+        if let existing = encodedTIFF {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.tiff.identifier as CFString, 1, nil) else {
             return nil
         }
-        CGImageDestinationAddImage(dest, cgImage, nil)
+        let dpi = max(1.0, scaleFactor.isFinite ? scaleFactor : 1.0) * 72.0
+        let props: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFCompression: 5 // LZW lossless compression
+            ]
+        ]
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         let out = data as Data
 
@@ -113,7 +138,19 @@ enum ImageExportHelper {
         private let lock = NSLock()
         private var activeProvider: LazyPNGClipboardProvider?
         private var activeChangeCount: Int = -1
+        private var copyGeneration: UInt64 = 0
         private var pasteboardClient: PasteboardClient = SystemPasteboardClient()
+
+        func nextCopyGeneration() -> UInt64 {
+            lock.withLock {
+                copyGeneration &+= 1
+                return copyGeneration
+            }
+        }
+
+        func isCurrentCopyGeneration(_ gen: UInt64) -> Bool {
+            lock.withLock { copyGeneration == gen }
+        }
 
         func client() -> PasteboardClient {
             lock.withLock { pasteboardClient }
@@ -169,6 +206,8 @@ enum ImageExportHelper {
 
     private static func formattedTimestamp() -> String {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
         f.dateFormat = "yyyyMMdd_HHmmss"
         return f.string(from: Date())
     }
@@ -182,10 +221,12 @@ enum ImageExportHelper {
         scaleFactor: CGFloat = 2.0,
         pngEncoder: (@Sendable (CGImage) -> Data?)? = nil
     ) -> Bool {
+        _ = providerStore.nextCopyGeneration()
         let pb = providerStore.client()
         let provider = LazyPNGClipboardProvider(
             cgImage: cgImage,
-            pngEncoder: pngEncoder ?? { ImageExportHelper.pngData(from: $0) }
+            scaleFactor: scaleFactor,
+            pngEncoder: pngEncoder
         )
         // Do not clear the user's pasteboard or report success until encoding has
         // actually produced bytes. The encode still starts off-main in the provider;
@@ -205,20 +246,30 @@ enum ImageExportHelper {
     }
 
     /// Non-blocking UI entry point: encodes off-main, then writes the pasteboard and reports
-    /// success only after bytes actually exist. The previous clipboard remains untouched on failure.
+    /// success only after bytes actually exist. Cancelled or superseded tasks never touch the clipboard.
     @MainActor
+    @discardableResult
     static func copyToClipboardWhenReady(
         _ cgImage: CGImage,
         scaleFactor: CGFloat = 2.0,
         pngEncoder: (@Sendable (CGImage) -> Data?)? = nil,
+        shouldCommit: (@MainActor () -> Bool)? = nil,
         completion: @escaping @MainActor (Bool) -> Void
-    ) {
+    ) -> Task<Void, Never> {
+        let generation = providerStore.nextCopyGeneration()
         let provider = LazyPNGClipboardProvider(
             cgImage: cgImage,
-            pngEncoder: pngEncoder ?? { ImageExportHelper.pngData(from: $0) }
+            scaleFactor: scaleFactor,
+            pngEncoder: pngEncoder
         )
-        Task { @MainActor in
-            guard let pngData = await provider.encodedPNGData() else {
+        return Task { @MainActor in
+            let pngData = await provider.encodedPNGData()
+            guard !Task.isCancelled,
+                  providerStore.isCurrentCopyGeneration(generation),
+                  shouldCommit?() ?? true else {
+                return
+            }
+            guard let pngData else {
                 completion(false)
                 return
             }
@@ -252,13 +303,24 @@ enum ImageExportHelper {
         providerStore.clearIfMatches(provider)
     }
 
-    /// Direct ImageIO PNG encoding (avoids intermediate `NSBitmapImageRep` allocation/copy).
-    static func pngData(from cgImage: CGImage) -> Data? {
+    /// Direct ImageIO PNG encoding with proper DPI / pHYs metadata so Retina captures paste and open at 1× logical size.
+    static func pngData(from cgImage: CGImage, scaleFactor: CGFloat = 1.0) -> Data? {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
             return nil
         }
-        CGImageDestinationAddImage(dest, cgImage, nil)
+        let safeScale = (scaleFactor.isFinite && scaleFactor > 0) ? scaleFactor : 1.0
+        let dpi = 72.0 * safeScale
+        let ppm = Int((dpi / 0.0254).rounded())
+        let props: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+            kCGImagePropertyPNGDictionary: [
+                kCGImagePropertyPNGXPixelsPerMeter: ppm,
+                kCGImagePropertyPNGYPixelsPerMeter: ppm
+            ]
+        ]
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
     }
@@ -275,8 +337,8 @@ enum ImageExportHelper {
     }
 
     /// Testable PNG file write shared by every save-panel entry point.
-    static func writePNG(_ cgImage: CGImage, to url: URL) throws {
-        guard let data = pngData(from: cgImage) else { throw SaveError.encodingFailed }
+    static func writePNG(_ cgImage: CGImage, scaleFactor: CGFloat = 1.0, to url: URL) throws {
+        guard let data = pngData(from: cgImage, scaleFactor: scaleFactor) else { throw SaveError.encodingFailed }
         try data.write(to: url, options: .atomic)
     }
 
@@ -287,13 +349,14 @@ enum ImageExportHelper {
         alert.informativeText = "\(error.localizedDescription)\n请检查目标目录权限和可用磁盘空间。"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "好")
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
 
     @MainActor
     @discardableResult
-    static func saveWithPanel(_ cgImage: CGImage, defaultPrefix: String = "WeSnap") -> Bool {
+    static func saveWithPanel(_ cgImage: CGImage, scaleFactor: CGFloat = 2.0, defaultPrefix: String = "WeSnap") -> Bool {
         let defaultName = "\(defaultPrefix)_\(formattedTimestamp()).png"
 
         let panel = NSSavePanel()
@@ -301,12 +364,12 @@ enum ImageExportHelper {
         panel.nameFieldStringValue = defaultName
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        panel.level = .floating
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
 
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try writePNG(cgImage, to: url)
+                try writePNG(cgImage, scaleFactor: scaleFactor, to: url)
                 return true
             } catch {
                 showSaveError(error)

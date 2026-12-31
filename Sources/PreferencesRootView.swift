@@ -13,6 +13,7 @@ final class PreferencesSettingsModel: ObservableObject {
     @Published private(set) var selectedTab: PreferencesTab = .general
     @Published private(set) var launchAtLogin = false
     @Published private(set) var launchRequiresApproval = false
+    @Published private(set) var launchStatusMessage: String?
     @Published private(set) var showMainOnLaunch = true
     @Published private(set) var showMenuBar = true
     @Published private(set) var hasScreenPermission = false
@@ -65,7 +66,8 @@ final class PreferencesSettingsModel: ObservableObject {
     }
 
     func setLaunchAtLogin(_ value: Bool) {
-        _ = AppSettings.shared.setLaunchAtLogin(value)
+        let (_, message) = AppSettings.shared.setLaunchAtLogin(value)
+        launchStatusMessage = message
         launchAtLogin = AppSettings.shared.launchAtLogin
         launchRequiresApproval = AppSettings.shared.launchAtLoginRequiresApproval
     }
@@ -82,7 +84,9 @@ final class PreferencesSettingsModel: ObservableObject {
 
     func setDefaultShortcut() {
         recorder.stopRecording(restorePrevious: false)
-        _ = HotKeyManager.shared.setWeChatShortcut()
+        if !HotKeyManager.shared.setWeChatShortcut() {
+            NSSound.beep()
+        }
         shortcut = HotKeyManager.shared.currentCombo
         recorder.setCombo(shortcut)
     }
@@ -124,8 +128,13 @@ extension View {
 @MainActor
 private struct ShortcutRecorderBridge: NSViewRepresentable {
     let recorder: ShortcutRecorderView
+    let isActive: Bool
     func makeNSView(context: Context) -> ShortcutRecorderView { recorder }
-    func updateNSView(_ nsView: ShortcutRecorderView, context: Context) {}
+    func updateNSView(_ nsView: ShortcutRecorderView, context: Context) {
+        if nsView.isHidden != !isActive {
+            nsView.isHidden = !isActive
+        }
+    }
 }
 
 @MainActor
@@ -164,10 +173,12 @@ struct PreferencesRootView: View {
                 generalPage
                     .opacity(model.selectedTab == .general ? 1 : 0)
                     .allowsHitTesting(model.selectedTab == .general)
+                    .disabled(model.selectedTab != .general)
                     .accessibilityHidden(model.selectedTab != .general)
                 MediaSettingsView(model: model.media)
                     .opacity(model.selectedTab == .media ? 1 : 0)
                     .allowsHitTesting(model.selectedTab == .media)
+                    .disabled(model.selectedTab != .media)
                     .accessibilityHidden(model.selectedTab != .media)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -200,7 +211,7 @@ struct PreferencesRootView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text("WeSnap").font(.system(size: 17, weight: .semibold))
-                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0") · 截图、录屏、离线 OCR 与安全马赛克")
+                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1") · 截图、录屏、离线 OCR 与安全马赛克")
                     .font(.system(size: 11.5))
                     .foregroundStyle(secondary)
                     .lineLimit(1)
@@ -208,7 +219,7 @@ struct PreferencesRootView: View {
             Spacer(minLength: 4)
             Button { model.onCapture?() } label: {
                 Text("立即截图")
-                    .foregroundStyle(Color(nsColor: NSColor(srgbRed: 0.02, green: 0.43, blue: 0.24, alpha: 1)))
+                    .foregroundStyle(Color(nsColor: WeSnapTheme.greenText))
                     .font(.system(size: 12, weight: .semibold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
@@ -230,14 +241,14 @@ struct PreferencesRootView: View {
                 VStack(alignment: .leading, spacing: 7) {
                     sectionTitle("启动与显示")
                     groupCard {
-                        settingRow(title: "开机自动启动", subtitle: model.launchRequiresApproval ? "请在系统设置的登录项中允许 WeSnap" : "登录 macOS 时自动在后台启动",
+                        settingRow(title: "开机自动启动", subtitle: model.launchStatusMessage ?? (model.launchRequiresApproval ? "请在系统设置的登录项中允许 WeSnap" : "登录 macOS 时自动在后台启动"),
                                    symbol: "power", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
                         divider
                         settingRow(title: "开机启动时展示主界面", subtitle: "关闭后静默运行，重新打开应用可唤起设置",
                                    symbol: "macwindow", isOn: Binding(get: { model.showMainOnLaunch }, set: { model.setShowMainOnLaunch($0) }))
                         divider
                         settingRow(title: "在菜单栏显示图标", subtitle: "隐藏后仍可使用快捷键和应用程序入口",
-                                   symbol: "menubarrectangle", isOn: Binding(get: { model.showMenuBar }, set: { model.setShowMenuBar($0) }))
+                                   symbol: "menubar.rectangle", isOn: Binding(get: { model.showMenuBar }, set: { model.setShowMenuBar($0) }))
                     }
                 }
                 VStack(alignment: .leading, spacing: 7) {
@@ -248,7 +259,7 @@ struct PreferencesRootView: View {
                                 iconTile("command")
                                 Text("开始截图").font(.system(size: 12.5, weight: .semibold))
                                 Spacer(minLength: 3)
-                                ShortcutRecorderBridge(recorder: model.recorder)
+                                ShortcutRecorderBridge(recorder: model.recorder, isActive: model.selectedTab == .general)
                                     .frame(width: 136, height: 30)
                                     .preferenceLayout("shortcutRecorder")
                                 Button(model.shortcut?.isWeChatDefault == true ? "已设 ⌃⌘A" : "设为 ⌃⌘A") {
@@ -278,7 +289,7 @@ struct PreferencesRootView: View {
                             Spacer()
                             Text(model.hasScreenPermission ? "已授权" : "未授权")
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(model.hasScreenPermission ? Color(nsColor: NSColor(srgbRed: 0.02, green: 0.43, blue: 0.24, alpha: 1)) : Color(nsColor: WeSnapTheme.cancelRed))
+                                .foregroundStyle(model.hasScreenPermission ? Color(nsColor: WeSnapTheme.greenText) : Color(nsColor: WeSnapTheme.cancelRed))
                             Button("打开设置…") { model.openScreenRecordingPrefs() }
                                 .controlSize(.small)
                         }

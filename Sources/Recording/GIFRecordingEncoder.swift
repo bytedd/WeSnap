@@ -2,278 +2,9 @@ import Cocoa
 import CoreMedia
 import CoreVideo
 
-// MARK: - Pure-CPU Streaming Multi-Core GIF89a Dirty-Rect Encoder
-
-/// Shared 255-color UI-optimized global palette (6x6x6 cube + 39 neutral grays, index 255 = transparent)
-/// and precomputed 32 KB 5-5-5 RGB -> PaletteIndex LUT for O(1) quantization.
-private enum FastGIFPalette {
-    static let transparentIndex: UInt8 = 255
-
-    static let rgbTable: [UInt8] = {
-        var table = [UInt8](repeating: 0, count: 256 * 3)
-        var idx = 0
-        // 216-color 6x6x6 uniform cube
-        for r in 0..<6 {
-            let rv = UInt8((r * 255 + 2) / 5)
-            for g in 0..<6 {
-                let gv = UInt8((g * 255 + 2) / 5)
-                for b in 0..<6 {
-                    let bv = UInt8((b * 255 + 2) / 5)
-                    table[idx * 3] = rv
-                    table[idx * 3 + 1] = gv
-                    table[idx * 3 + 2] = bv
-                    idx += 1
-                }
-            }
-        }
-        // 39 smooth neutral gray shades (index 216..254) for crisp light/dark desktop UI & text
-        for i in 0..<39 {
-            let v = UInt8(((i + 1) * 255) / 40)
-            table[(216 + i) * 3] = v
-            table[(216 + i) * 3 + 1] = v
-            table[(216 + i) * 3 + 2] = v
-        }
-        // Index 255 reserved for transparency
-        table[255 * 3] = 0
-        table[255 * 3 + 1] = 0
-        table[255 * 3 + 2] = 0
-        return table
-    }()
-
-    /// 32 KB LUT mapping 15-bit (r5 << 10 | g5 << 5 | b5) to nearest palette index 0...254.
-    static let lut555: [UInt8] = {
-        let pal = rgbTable
-        var lut = [UInt8](repeating: 0, count: 32768)
-        for r5 in 0..<32 {
-            let r8 = (r5 << 3) | (r5 >> 2)
-            for g5 in 0..<32 {
-                let g8 = (g5 << 3) | (g5 >> 2)
-                for b5 in 0..<32 {
-                    let b8 = (b5 << 3) | (b5 >> 2)
-                    var bestIdx = 0
-                    var bestDist = Int.max
-                    for p in 0..<255 {
-                        let dr = r8 - Int(pal[p * 3])
-                        let dg = g8 - Int(pal[p * 3 + 1])
-                        let db = b8 - Int(pal[p * 3 + 2])
-                        let d = dr * dr + dg * dg + db * db
-                        if d < bestDist {
-                            bestDist = d
-                            bestIdx = p
-                            if d == 0 { break }
-                        }
-                    }
-                    lut[(r5 << 10) | (g5 << 5) | b5] = UInt8(bestIdx)
-                }
-            }
-        }
-        return lut
-    }()
-}
-
-/// Fast pure-CPU GIF89a LZW encoder & decoder with flat open-addressing hash table.
-private enum FastGIFLZW {
-    static func encode(indices: UnsafePointer<UInt8>, count: Int, minCodeSize: Int = 8) -> [UInt8] {
-        var out = [UInt8]()
-        out.reserveCapacity(max(64, count / 3))
-        out.append(UInt8(minCodeSize))
-
-        let clearCode = 1 << minCodeSize
-        let eoiCode = clearCode + 1
-        var nextCode = eoiCode + 1
-        var codeSize = minCodeSize + 1
-        var maxCode = (1 << codeSize) - 1
-
-        let tableSize = 8192
-        let tableMask = tableSize - 1
-        var keys = [Int32](repeating: -1, count: tableSize)
-        var vals = [Int16](repeating: 0, count: tableSize)
-
-        var bitBuf: UInt32 = 0
-        var bitCount = 0
-        var subBlock = [UInt8](repeating: 0, count: 256)
-        var subLen = 0
-
-        @inline(__always) func flushSubBlock() {
-            if subLen > 0 {
-                out.append(UInt8(subLen))
-                out.append(contentsOf: subBlock[0..<subLen])
-                subLen = 0
-            }
-        }
-
-        @inline(__always) func emit(_ code: Int) {
-            bitBuf |= UInt32(code) << bitCount
-            bitCount += codeSize
-            while bitCount >= 8 {
-                subBlock[subLen] = UInt8(bitBuf & 0xFF)
-                subLen += 1
-                if subLen == 255 { flushSubBlock() }
-                bitBuf >>= 8
-                bitCount -= 8
-            }
-        }
-
-        emit(clearCode)
-        if count > 0 {
-            var prefix = Int(indices[0])
-            for i in 1..<count {
-                let suffix = Int(indices[i])
-                let key = Int32((prefix << 8) | suffix)
-                var slot = Int((UInt32(bitPattern: key) &* 2654435761) >> 19) & tableMask
-                var found = -1
-                while true {
-                    let k = keys[slot]
-                    if k == key {
-                        found = Int(vals[slot])
-                        break
-                    } else if k == -1 {
-                        break
-                    }
-                    slot = (slot + 1) & tableMask
-                }
-                if found != -1 {
-                    prefix = found
-                } else {
-                    emit(prefix)
-                    if nextCode < 4096 {
-                        keys[slot] = key
-                        vals[slot] = Int16(nextCode)
-                        nextCode += 1
-                        if nextCode > maxCode + 1 && codeSize < 12 {
-                            codeSize += 1
-                            maxCode = (1 << codeSize) - 1
-                        }
-                    } else {
-                        emit(clearCode)
-                        _ = keys.withUnsafeMutableBufferPointer { memset($0.baseAddress!, 0xFF, tableSize * 4) }
-                        nextCode = eoiCode + 1
-                        codeSize = minCodeSize + 1
-                        maxCode = (1 << codeSize) - 1
-                    }
-                    prefix = suffix
-                }
-            }
-            emit(prefix)
-            // Keep eoiCode bit-width synchronized with standard GIF decoders when final code crosses a power-of-2 boundary.
-            if nextCode == maxCode + 1 && codeSize < 12 {
-                codeSize += 1
-            }
-        }
-        emit(eoiCode)
-        if bitCount > 0 {
-            subBlock[subLen] = UInt8(bitBuf & 0xFF)
-            subLen += 1
-        }
-        flushSubBlock()
-        out.append(0)
-        return out
-    }
-
-    static func decode(lzwBlock: UnsafePointer<UInt8>, byteCount: Int, expectedPixels: Int) -> [UInt8] {
-        guard byteCount >= 2 else { return [UInt8](repeating: 0, count: expectedPixels) }
-        let minCodeSize = Int(lzwBlock[0])
-        let clearCode = 1 << minCodeSize
-        let eoiCode = clearCode + 1
-
-        var out = [UInt8]()
-        out.reserveCapacity(expectedPixels)
-
-        var prefix = [Int16](repeating: -1, count: 4096)
-        var suffix = [UInt8](repeating: 0, count: 4096)
-        var stack = [UInt8](repeating: 0, count: 4096)
-        for i in 0..<clearCode { suffix[i] = UInt8(i) }
-
-        var codeSize = minCodeSize + 1
-        var nextCode = eoiCode + 1
-        var oldCode = -1
-        var firstChar: UInt8 = 0
-
-        var pos = 1
-        var subRemaining = 0
-        var bitBuf: UInt32 = 0
-        var bitCount = 0
-
-        @inline(__always) func nextCodeValue() -> Int? {
-            while bitCount < codeSize {
-                if subRemaining == 0 {
-                    if pos >= byteCount { return nil }
-                    subRemaining = Int(lzwBlock[pos])
-                    pos += 1
-                    if subRemaining == 0 { return nil }
-                }
-                if pos >= byteCount { return nil }
-                bitBuf |= UInt32(lzwBlock[pos]) << bitCount
-                pos += 1
-                subRemaining -= 1
-                bitCount += 8
-            }
-            let mask = UInt32((1 << codeSize) - 1)
-            let code = Int(bitBuf & mask)
-            bitBuf >>= codeSize
-            bitCount -= codeSize
-            return code
-        }
-
-        while out.count < expectedPixels, let code = nextCodeValue() {
-            if code == clearCode {
-                codeSize = minCodeSize + 1
-                nextCode = eoiCode + 1
-                oldCode = -1
-                continue
-            }
-            if code == eoiCode { break }
-            if oldCode == -1 {
-                if code < clearCode {
-                    let b = UInt8(code)
-                    out.append(b)
-                    firstChar = b
-                    oldCode = code
-                }
-                continue
-            }
-
-            var inCode = code
-            var sp = 0
-            if code >= nextCode {
-                stack[sp] = firstChar
-                sp += 1
-                inCode = oldCode
-            }
-            while inCode >= clearCode && sp < 4095 {
-                stack[sp] = suffix[inCode]
-                sp += 1
-                inCode = Int(prefix[inCode])
-            }
-            if inCode >= 0 && inCode < clearCode {
-                firstChar = suffix[inCode]
-                stack[sp] = firstChar
-                sp += 1
-            }
-            while sp > 0 && out.count < expectedPixels {
-                sp -= 1
-                out.append(stack[sp])
-            }
-            if nextCode < 4096 {
-                prefix[nextCode] = Int16(oldCode)
-                suffix[nextCode] = firstChar
-                nextCode += 1
-                if nextCode == (1 << codeSize) && codeSize < 12 {
-                    codeSize += 1
-                }
-            }
-            oldCode = code
-        }
-        if out.count < expectedPixels {
-            out.append(contentsOf: repeatElement(0, count: expectedPixels - out.count))
-        }
-        return out
-    }
-}
-
 /// Pure-CPU streaming GIF89a encoder with dirty-rect sub-frames, transparent delta pixels,
-/// constant <25 MB RAM footprint during recording, instant original export, and multi-core
-/// parallel downscale re-encoding for balanced/compact presets.
+/// constant <25 MB RAM footprint during recording, instant original export, and area-averaged
+/// buffered downscale re-encoding for balanced/compact presets.
 final class GIFRecordingEncoder: @unchecked Sendable {
     private struct StreamFrameMeta {
         let left: Int
@@ -286,8 +17,18 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         let lzwByteLength: Int
         var delaySeconds: Double
         var delayCentiseconds: UInt16
-        let signature: UInt64
         let hasTransparency: Bool
+    }
+
+    private enum ExportReadError: LocalizedError {
+        case truncatedCache(expected: Int, actual: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .truncatedCache(let expected, let actual):
+                return "GIF 临时缓存数据损坏或被截断（期望 \(expected) 字节，实际 \(actual) 字节）。"
+            }
+        }
     }
 
     private let baseDelay: Double
@@ -300,12 +41,14 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     private var workBGRA: [UInt8] = []
     private var prevIndices: [UInt8] = []
     private var frameMetas: [StreamFrameMeta] = []
+    private let lzwScratch = GIFLZWEncoderScratch()
 
     private var tempStreamURL: URL?
     private var fileHandle: FileHandle?
     private var currentFileOffset: UInt64 = 0
     private var trailerWritten: Bool = false
     private var streamFailed: Bool = false
+    private var needsKeyframe: Bool = false
     private(set) var lastErrorMessage: String?
     /// First write failure observed while streaming. Kept separately from export errors so the
     /// controller can warn that only the already-written prefix is recoverable.
@@ -357,7 +100,8 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                     return
                 }
                 // Replace the preceding frame's estimated base duration with its true hold time.
-                mergeDelayIntoLastFrame(addSeconds: max(0.02, min(60, delta)) - baseDelay)
+                let clampedDelta = min(60.0, delta)
+                mergeDelayIntoLastFrame(addSeconds: clampedDelta - baseDelay)
             }
             lastFramePTS = pts
         }
@@ -425,19 +169,23 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     }
 
     private func appendProcessedWorkBGRA(width: Int, height: Int, delaySeconds: Double) {
-        let sig: UInt64 = workBGRA.withUnsafeBufferPointer { ptr in
-            FastFrameHash.bgraStrideHash64(ptr.baseAddress!, width: width, height: height, bytesPerRow: width * 4)
-        }
-
-        if frameMetas.isEmpty {
-            canvasWidth = width
-            canvasHeight = height
-            openStreamFile(width: width, height: height)
-            guard !streamFailed, fileHandle != nil else { return }
+        if frameMetas.isEmpty || needsKeyframe {
+            let isFirst = frameMetas.isEmpty
+            if isFirst {
+                canvasWidth = width
+                canvasHeight = height
+                openStreamFile(width: width, height: height)
+                guard !streamFailed, fileHandle != nil else { return }
+            } else {
+                guard width == canvasWidth, height == canvasHeight else { return }
+            }
+            needsKeyframe = false
             prevBGRA = workBGRA
-            prevIndices = [UInt8](repeating: 0, count: width * height)
+            if prevIndices.count != width * height {
+                prevIndices = [UInt8](repeating: 0, count: width * height)
+            }
 
-            let lut = FastGIFPalette.lut555
+            let lut = GIFPalette.lut555
             workBGRA.withUnsafeBufferPointer { srcBuf in
                 prevIndices.withUnsafeMutableBufferPointer { dstBuf in
                     let sp = srcBuf.baseAddress!
@@ -452,15 +200,16 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                     }
                 }
             }
-            let lzw = prevIndices.withUnsafeBufferPointer { FastGIFLZW.encode(indices: $0.baseAddress!, count: width * height) }
+            let lzw = prevIndices.withUnsafeBufferPointer {
+                GIFLZWCodec.encode(indices: $0.baseAddress!, count: width * height, scratch: lzwScratch)
+            }
             writeFrameBlock(
                 left: 0, top: 0, width: width, height: height,
-                lzw: lzw, delaySeconds: delaySeconds, signature: sig, hasTransparency: false
+                lzw: lzw, delaySeconds: delaySeconds, hasTransparency: false
             )
             return
         }
 
-        // Dimensions must match frame 0
         guard width == canvasWidth, height == canvasHeight else { return }
 
         // Alignment-safe, odd-width-exact 64-bit RGB diff scan to find minimal dirty bounding box.
@@ -506,7 +255,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             }
         }
 
-        // Identical frame -> merge delay into previous frame (up to 650s GIF GCE limit)
         if maxY < minY {
             if let last = frameMetas.last, last.delaySeconds < 650.0 {
                 mergeDelayIntoLastFrame(addSeconds: delaySeconds)
@@ -516,8 +264,8 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
         let dw = maxX - minX + 1
         let dh = maxY - minY + 1
-        let lut = FastGIFPalette.lut555
-        var subIndices = [UInt8](repeating: FastGIFPalette.transparentIndex, count: dw * dh)
+        let lut = GIFPalette.lut555
+        var subIndices = [UInt8](repeating: GIFPalette.transparentIndex, count: dw * dh)
         var anyPaletteChange = false
 
         workBGRA.withUnsafeBufferPointer { cBuf in
@@ -559,10 +307,12 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             return
         }
 
-        let lzw = subIndices.withUnsafeBufferPointer { FastGIFLZW.encode(indices: $0.baseAddress!, count: dw * dh) }
+        let lzw = subIndices.withUnsafeBufferPointer {
+            GIFLZWCodec.encode(indices: $0.baseAddress!, count: dw * dh, scratch: lzwScratch)
+        }
         writeFrameBlock(
             left: minX, top: minY, width: dw, height: dh,
-            lzw: lzw, delaySeconds: delaySeconds, signature: sig, hasTransparency: true
+            lzw: lzw, delaySeconds: delaySeconds, hasTransparency: true
         )
     }
 
@@ -600,7 +350,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     private static func makeGIFHeaderAndNetscape(width: Int, height: Int) -> [UInt8] {
         var bytes = [UInt8]()
         bytes.reserveCapacity(13 + 768 + 19)
-        // GIF89a Header
         bytes.append(contentsOf: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]) // "GIF89a"
         bytes.append(UInt8(width & 0xFF))
         bytes.append(UInt8((width >> 8) & 0xFF))
@@ -609,8 +358,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         bytes.append(0xF7) // Global Color Table (256 colors)
         bytes.append(0x00) // Background color index
         bytes.append(0x00) // Aspect ratio
-        // Global Color Table (768 bytes)
-        bytes.append(contentsOf: FastGIFPalette.rgbTable)
+        bytes.append(contentsOf: GIFPalette.rgbTable)
         // NETSCAPE2.0 Infinite Loop Application Extension
         bytes.append(contentsOf: [
             0x21, 0xFF, 0x0B,
@@ -626,17 +374,14 @@ final class GIFRecordingEncoder: @unchecked Sendable {
     ) -> [UInt8] {
         var b = [UInt8]()
         b.reserveCapacity(18)
-        // Graphic Control Extension (8 bytes)
         b.append(0x21)
         b.append(0xF9)
         b.append(0x04)
-        // Disposal = 1 (Do Not Dispose = 0x04), Transparent flag = bit 0
         b.append(hasTransparency ? 0x05 : 0x04)
-        b.append(UInt8(delayCS & 0xFF))       // offset +4
-        b.append(UInt8((delayCS >> 8) & 0xFF)) // offset +5
-        b.append(FastGIFPalette.transparentIndex)
+        b.append(UInt8(delayCS & 0xFF))
+        b.append(UInt8((delayCS >> 8) & 0xFF))
+        b.append(GIFPalette.transparentIndex)
         b.append(0x00)
-        // Image Descriptor (10 bytes)
         b.append(0x2C)
         b.append(UInt8(left & 0xFF))
         b.append(UInt8((left >> 8) & 0xFF))
@@ -646,25 +391,22 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         b.append(UInt8((width >> 8) & 0xFF))
         b.append(UInt8(height & 0xFF))
         b.append(UInt8((height >> 8) & 0xFF))
-        b.append(0x00) // No local color table, not interlaced
+        b.append(0x00)
         return b
     }
 
     private func writeFrameBlock(
         left: Int, top: Int, width: Int, height: Int,
-        lzw: [UInt8], delaySeconds: Double, signature: UInt64, hasTransparency: Bool
+        lzw: [UInt8], delaySeconds: Double, hasTransparency: Bool
     ) {
         guard !streamFailed, let fh = fileHandle else { return }
         let effectiveDelay = delaySeconds.isFinite ? max(0.02, delaySeconds) : baseDelay
         let proposedExactDuration = exactDurationSeconds + effectiveDelay
         guard proposedExactDuration.isFinite else { return }
-        // Quantize the cumulative timeline rather than each frame independently. This carries the
-        // remainder into the next frame and keeps long recordings within +/-5 ms of real time.
         let targetCentiseconds = Int((proposedExactDuration * 100.0).rounded())
         let delayCS = UInt16(max(2, min(65535, targetCentiseconds - quantizedDurationCentiseconds)))
         do {
             if trailerWritten {
-                // Rewind 1-byte trailer if another frame arrives after a previous export
                 currentFileOffset = max(0, currentFileOffset - 1)
                 try fh.seek(toOffset: currentFileOffset)
                 trailerWritten = false
@@ -689,7 +431,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                 lzwByteLength: lzw.count,
                 delaySeconds: effectiveDelay,
                 delayCentiseconds: delayCS,
-                signature: signature,
                 hasTransparency: hasTransparency
             ))
             exactDurationSeconds = proposedExactDuration
@@ -703,7 +444,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         guard !streamFailed, let lastIdx = frameMetas.indices.last, let fh = fileHandle else { return }
         let oldDelay = frameMetas[lastIdx].delaySeconds
         let oldCentiseconds = Int(frameMetas[lastIdx].delayCentiseconds)
-        let updatedDelay = max(0.02, min(650, oldDelay + (addSeconds.isFinite ? addSeconds : 0)))
+        let updatedDelay = max(0.001, min(650, oldDelay + (addSeconds.isFinite ? addSeconds : 0)))
         let proposedExactDuration = max(0, exactDurationSeconds - oldDelay + updatedDelay)
         let previousQuantized = max(0, quantizedDurationCentiseconds - oldCentiseconds)
         let targetCentiseconds = Int((proposedExactDuration * 100.0).rounded())
@@ -732,9 +473,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         }
     }
 
-    /// Enforces the configured duration cap by shortening the last frame or dropping tail frames.
-    /// The on-disk stream is truncated alongside metadata so the GIF trailer is written at the
-    /// exact end of the retained data.
     private func trimTimelineIfNeeded(to limit: Double) {
         guard exactDurationSeconds > limit + 0.0005, !streamFailed, fileHandle != nil else { return }
         while exactDurationSeconds > limit + 0.0005, let last = frameMetas.last {
@@ -756,14 +494,12 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
     private func removeLastFrameFromStream() -> Bool {
         guard let last = frameMetas.last, let fh = fileHandle else { return false }
-        // Truncate at the removed frame's GCE/header start, not at the end of its
-        // LZW payload. Truncating at the payload end would leave an orphan frame in
-        // the original GIF while only removing its metadata, bypassing the hard cap.
         let endOffset = last.frameStartFileOffset
         do {
             try fh.truncate(atOffset: endOffset)
             currentFileOffset = endOffset
             trailerWritten = false
+            needsKeyframe = true
             frameMetas.removeLast()
             return true
         } catch {
@@ -774,8 +510,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
     private func finalizeStreamFileIfNeeded() -> Bool {
         if streamFailed {
-            // A failed write only invalidates the partially written frame. Complete prefix frames
-            // remain recoverable: reopen, discard the partial tail, then append a fresh trailer.
             guard !frameMetas.isEmpty, let url = tempStreamURL else { return false }
             do {
                 let recoveredHandle = try FileHandle(forUpdating: url)
@@ -790,8 +524,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             }
         }
         guard let fh = fileHandle else { return false }
-        // Callers that only exercise the frame-count limit may export without finishTiming();
-        // enforce the wall-clock cap only after the recording timeline was explicitly finalized.
         if timingFinished {
             trimTimelineIfNeeded(to: maxDurationSeconds)
         }
@@ -813,12 +545,11 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
     /// Exports GIF using the selected compression preset:
     /// - `.original`: <5 ms atomic copy of the already-streamed GIF89a file (zero re-encoding)
-    /// - `.balanced` / `.compact`: downscale + dirty-rect LZW re-pack from compact stream
+    /// - `.balanced` / `.compact`: RGB area-averaged downscale + dirty-rect LZW re-pack with buffered I/O
     func writeGIF(to url: URL, preset: ExportCompressionPreset) -> Bool {
         guard !frameMetas.isEmpty, let streamURL = tempStreamURL else { return false }
         guard finalizeStreamFileIfNeeded() else { return false }
 
-        // Fast path: Original 100% (or when target size matches canvas and stride == 1)
         let (targetW, targetH) = Self.targetDimensions(
             origW: canvasWidth, origH: canvasHeight,
             scale: preset.scaleMultiplier, maxDim: preset.gifMaxDimension
@@ -838,8 +569,6 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             }
         }
 
-        // Streaming Balanced / Compact export: O(1) frame memory (only 2 scaled canvases alive at once)
-        // and correct delay attribution (skipped strided frames extend the previous emitted frame).
         let srcW = canvasWidth
         let srcH = canvasHeight
 
@@ -871,41 +600,59 @@ final class GIFRecordingEncoder: @unchecked Sendable {
             var outClosed = false
             defer { if !outClosed { try? outFH.close() } }
 
-            try outFH.write(contentsOf: Self.makeGIFHeaderAndNetscape(width: targetW, height: targetH))
+            var outBuffer = [UInt8]()
+            outBuffer.reserveCapacity(262_144)
+            let flushOutBuffer = { () throws in
+                if !outBuffer.isEmpty {
+                    try outFH.write(contentsOf: outBuffer)
+                    outBuffer.removeAll(keepingCapacity: true)
+                }
+            }
+            let appendOut = { (bytes: [UInt8]) throws in
+                outBuffer.append(contentsOf: bytes)
+                if outBuffer.count >= 262_144 {
+                    try flushOutBuffer()
+                }
+            }
+
+            try appendOut(Self.makeGIFHeaderAndNetscape(width: targetW, height: targetH))
 
             var canvas = [UInt8](repeating: 0, count: srcW * srcH)
             var curScaled = [UInt8](repeating: 0, count: targetW * targetH)
             var prevScaled: [UInt8]? = nil
             var nextEmitCursor = 0
+            let exportScratch = GIFLZWEncoderScratch()
 
             for (idx, meta) in frameMetas.enumerated() {
                 guard nextEmitCursor < emitIndices.count else { break }
 
                 if meta.lzwByteLength > 0 {
                     try inFH.seek(toOffset: meta.lzwFileOffset)
-                    if let lzwData = try inFH.read(upToCount: meta.lzwByteLength), lzwData.count == meta.lzwByteLength {
-                        let decoded: [UInt8] = lzwData.withUnsafeBytes { rawBuf in
-                            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                                return [UInt8](repeating: 0, count: meta.width * meta.height)
-                            }
-                            return FastGIFLZW.decode(
-                                lzwBlock: base,
-                                byteCount: meta.lzwByteLength,
-                                expectedPixels: meta.width * meta.height
-                            )
+                    guard let lzwData = try inFH.read(upToCount: meta.lzwByteLength),
+                          lzwData.count == meta.lzwByteLength else {
+                        throw ExportReadError.truncatedCache(expected: meta.lzwByteLength, actual: 0)
+                    }
+                    let decoded: [UInt8] = lzwData.withUnsafeBytes { rawBuf in
+                        guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                            return [UInt8](repeating: 0, count: meta.width * meta.height)
                         }
-                        canvas.withUnsafeMutableBufferPointer { cBuf in
-                            decoded.withUnsafeBufferPointer { dBuf in
-                                let cp = cBuf.baseAddress!
-                                let dp = dBuf.baseAddress!
-                                for dy in 0..<meta.height {
-                                    let dstRow = (meta.top + dy) * srcW + meta.left
-                                    let srcRow = dy * meta.width
-                                    for dx in 0..<meta.width {
-                                        let v = dp[srcRow + dx]
-                                        if !meta.hasTransparency || v != FastGIFPalette.transparentIndex {
-                                            cp[dstRow + dx] = v
-                                        }
+                        return GIFLZWCodec.decode(
+                            lzwBlock: base,
+                            byteCount: meta.lzwByteLength,
+                            expectedPixels: meta.width * meta.height
+                        )
+                    }
+                    canvas.withUnsafeMutableBufferPointer { cBuf in
+                        decoded.withUnsafeBufferPointer { dBuf in
+                            let cp = cBuf.baseAddress!
+                            let dp = dBuf.baseAddress!
+                            for dy in 0..<meta.height {
+                                let dstRow = (meta.top + dy) * srcW + meta.left
+                                let srcRow = dy * meta.width
+                                for dx in 0..<meta.width {
+                                    let v = dp[srcRow + dx]
+                                    if !meta.hasTransparency || v != GIFPalette.transparentIndex {
+                                        cp[dstRow + dx] = v
                                     }
                                 }
                             }
@@ -920,30 +667,27 @@ final class GIFRecordingEncoder: @unchecked Sendable {
 
                 curScaled.withUnsafeMutableBufferPointer { sBuf in
                     canvas.withUnsafeBufferPointer { cBuf in
-                        let sp = sBuf.baseAddress!
-                        let cp = cBuf.baseAddress!
-                        for ty in 0..<targetH {
-                            let sy = (ty * srcH) / targetH
-                            let srcRow = sy * srcW
-                            let dstRow = ty * targetW
-                            for tx in 0..<targetW {
-                                let sx = (tx * srcW) / targetW
-                                sp[dstRow + tx] = cp[srcRow + sx]
-                            }
-                        }
+                        GIFPalette.downscaleIndexedCanvas(
+                            src: cBuf.baseAddress!,
+                            srcW: srcW,
+                            srcH: srcH,
+                            dst: sBuf.baseAddress!,
+                            dstW: targetW,
+                            dstH: targetH
+                        )
                     }
                 }
 
                 if prevScaled == nil {
                     let lzw = curScaled.withUnsafeBufferPointer {
-                        FastGIFLZW.encode(indices: $0.baseAddress!, count: targetW * targetH)
+                        GIFLZWCodec.encode(indices: $0.baseAddress!, count: targetW * targetH, scratch: exportScratch)
                     }
                     let hdr = Self.makeFrameHeader(
                         left: 0, top: 0, width: targetW, height: targetH,
                         delayCS: delayCS, hasTransparency: false
                     )
-                    try outFH.write(contentsOf: hdr)
-                    try outFH.write(contentsOf: lzw)
+                    try appendOut(hdr)
+                    try appendOut(lzw)
                     prevScaled = curScaled
                 } else {
                     var minY = targetH, maxY = -1, minX = targetW, maxX = -1
@@ -964,15 +708,17 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                         }
                     }
                     if maxY < minY {
-                        let single: [UInt8] = [FastGIFPalette.transparentIndex]
-                        let lzw = single.withUnsafeBufferPointer { FastGIFLZW.encode(indices: $0.baseAddress!, count: 1) }
+                        let single: [UInt8] = [GIFPalette.transparentIndex]
+                        let lzw = single.withUnsafeBufferPointer {
+                            GIFLZWCodec.encode(indices: $0.baseAddress!, count: 1, scratch: exportScratch)
+                        }
                         let hdr = Self.makeFrameHeader(left: 0, top: 0, width: 1, height: 1, delayCS: delayCS, hasTransparency: true)
-                        try outFH.write(contentsOf: hdr)
-                        try outFH.write(contentsOf: lzw)
+                        try appendOut(hdr)
+                        try appendOut(lzw)
                     } else {
                         let dw = maxX - minX + 1
                         let dh = maxY - minY + 1
-                        var sub = [UInt8](repeating: FastGIFPalette.transparentIndex, count: dw * dh)
+                        var sub = [UInt8](repeating: GIFPalette.transparentIndex, count: dw * dh)
                         curScaled.withUnsafeBufferPointer { cB in
                             prevScaled!.withUnsafeMutableBufferPointer { pB in
                                 let cp = cB.baseAddress!, pp = pB.baseAddress!
@@ -989,18 +735,21 @@ final class GIFRecordingEncoder: @unchecked Sendable {
                                 }
                             }
                         }
-                        let lzw = sub.withUnsafeBufferPointer { FastGIFLZW.encode(indices: $0.baseAddress!, count: dw * dh) }
+                        let lzw = sub.withUnsafeBufferPointer {
+                            GIFLZWCodec.encode(indices: $0.baseAddress!, count: dw * dh, scratch: exportScratch)
+                        }
                         let hdr = Self.makeFrameHeader(
                             left: minX, top: minY, width: dw, height: dh,
                             delayCS: delayCS, hasTransparency: true
                         )
-                        try outFH.write(contentsOf: hdr)
-                        try outFH.write(contentsOf: lzw)
+                        try appendOut(hdr)
+                        try appendOut(lzw)
                     }
                 }
             }
 
-            try outFH.write(contentsOf: [0x3B]) // Trailer
+            try appendOut([0x3B]) // Trailer
+            try flushOutBuffer()
             try outFH.close()
             outClosed = true
             try ImageExportHelper.installStagedFile(stagingURL, at: url)
@@ -1028,6 +777,7 @@ final class GIFRecordingEncoder: @unchecked Sendable {
         currentFileOffset = 0
         trailerWritten = false
         streamFailed = false
+        needsKeyframe = false
         lastErrorMessage = nil
         streamFailureMessage = nil
         exactDurationSeconds = 0

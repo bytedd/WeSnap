@@ -15,7 +15,6 @@ final class AppSettings: @unchecked Sendable {
 
     private static let showMainWindowKey = "WeSnap.ShowMainWindowOnLaunch"
     private static let showMenuBarIconKey = "WeSnap.ShowMenuBarIcon"
-    private static let launchAtLoginKey = "WeSnap.LaunchAtLogin"
     private static let annotationDragEnabledKey = "WeSnap.AnnotationDragEnabled"
     private static let recordSystemAudioKey = "WeSnap.RecordSystemAudio"
     private static let solidMosaicModeKey = "WeSnap.SolidMosaicMode"
@@ -59,7 +58,6 @@ final class AppSettings: @unchecked Sendable {
         store.register(defaults: [
             Self.showMainWindowKey: true,
             Self.showMenuBarIconKey: true,
-            Self.launchAtLoginKey: false,
             Self.annotationDragEnabledKey: true,
             Self.recordSystemAudioKey: false,
             Self.solidMosaicModeKey: false
@@ -117,10 +115,10 @@ final class AppSettings: @unchecked Sendable {
     var watermarkConfig: WatermarkConfig {
         get { lock.withLock { cachedWatermarkConfig } }
         set {
-            let encoded = try? JSONEncoder().encode(newValue)
+            let normalized = newValue.normalized()
             lock.withLock {
-                cachedWatermarkConfig = newValue
-                if let data = encoded {
+                cachedWatermarkConfig = normalized
+                if let data = try? JSONEncoder().encode(normalized) {
                     defaults.set(data, forKey: Self.watermarkConfigKey)
                 }
             }
@@ -138,10 +136,11 @@ final class AppSettings: @unchecked Sendable {
             }
         }
         set {
-            let encoded = newValue.flatMap { try? JSONEncoder().encode($0) }
             lock.withLock {
-                if let encoded {
-                    defaults.set(encoded, forKey: Self.rememberedWatermarkFormatsKey)
+                if let newValue {
+                    if let encoded = try? JSONEncoder().encode(newValue) {
+                        defaults.set(encoded, forKey: Self.rememberedWatermarkFormatsKey)
+                    }
                 } else {
                     defaults.removeObject(forKey: Self.rememberedWatermarkFormatsKey)
                 }
@@ -172,9 +171,9 @@ final class AppSettings: @unchecked Sendable {
             }
             if let callback = callback {
                 if Thread.isMainThread {
-                    MainActor.assumeIsolated { callback(newValue) }
+                    MainActor.assumeIsolated { callback(self.showMenuBarIcon) }
                 } else {
-                    Task { @MainActor in callback(newValue) }
+                    Task { @MainActor in callback(self.showMenuBarIcon) }
                 }
             }
         }
@@ -198,21 +197,12 @@ final class AppSettings: @unchecked Sendable {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            lock.withLock {
-                defaults.set(enabled, forKey: Self.launchAtLoginKey)
-            }
             return (true, nil)
         } catch {
             if enabled && SMAppService.mainApp.status == .requiresApproval {
-                lock.withLock {
-                    defaults.set(true, forKey: Self.launchAtLoginKey)
-                }
                 return (true, "请在「系统设置 → 通用 → 登录项」中允许 WeSnap 开机启动")
             }
             if !enabled && (SMAppService.mainApp.status == .notRegistered || SMAppService.mainApp.status == .notFound) {
-                lock.withLock {
-                    defaults.set(false, forKey: Self.launchAtLoginKey)
-                }
                 return (true, nil)
             }
             return (false, "设置开机启动失败：请确保 WeSnap.app 位于「应用程序」文件夹中（\(error.localizedDescription)）")

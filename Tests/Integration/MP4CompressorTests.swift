@@ -22,8 +22,18 @@ enum MP4CompressorTests {
     @MainActor
     static func loadVideoDimensions(at url: URL) -> CGSize? {
         final class Box: @unchecked Sendable {
-            var size: CGSize?
-            var done = false
+            private let lock = NSLock()
+            private var _size: CGSize?
+            private var _done = false
+
+            var size: CGSize? {
+                get { lock.withLock { _size } }
+                set { lock.withLock { _size = newValue } }
+            }
+            var done: Bool {
+                get { lock.withLock { _done } }
+                set { lock.withLock { _done = newValue } }
+            }
         }
         let box = Box()
         Task.detached {

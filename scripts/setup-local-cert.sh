@@ -2,6 +2,11 @@
 set -euo pipefail
 
 CERT_NAME="${1:-WeSnap Dev}"
+if [[ -z "${CERT_NAME}" || "${CERT_NAME}" == *$'\n'* || "${CERT_NAME}" == *$'\r'* || "${CERT_NAME}" == *\"* ]]; then
+  echo "错误：证书名称包含非法字符。" >&2
+  exit 1
+fi
+
 KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
 
 if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${CERT_NAME}\""; then
@@ -10,7 +15,11 @@ if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${CERT_NAM
 fi
 
 TMP_DIR="$(mktemp -d)"
+chmod 700 "${TMP_DIR}"
 trap 'rm -rf "${TMP_DIR}"' EXIT
+
+PASS_FILE="${TMP_DIR}/p12.pass"
+(umask 077 && openssl rand -hex 16 > "${PASS_FILE}")
 
 cat > "${TMP_DIR}/cert.cfg" << EOF
 [req]
@@ -41,22 +50,24 @@ openssl pkcs12 -export \
   -out "${TMP_DIR}/cert.p12" \
   -inkey "${TMP_DIR}/key.pem" \
   -in "${TMP_DIR}/cert.pem" \
-  -passout pass:wesnap-local >/dev/null 2>&1 || \
+  -passout "file:${PASS_FILE}" >/dev/null 2>&1 || \
 openssl pkcs12 -export \
   -out "${TMP_DIR}/cert.p12" \
   -inkey "${TMP_DIR}/key.pem" \
   -in "${TMP_DIR}/cert.pem" \
-  -passout pass:wesnap-local >/dev/null 2>&1
+  -passout "file:${PASS_FILE}" >/dev/null 2>&1
 
 echo "==> 正在导入证书到登录钥匙串（如弹出系统密码框请授权）..."
+P12_PASS="$(cat "${PASS_FILE}")"
 security import "${TMP_DIR}/cert.p12" \
   -k "${KEYCHAIN}" \
-  -P "wesnap-local" \
+  -P "${P12_PASS}" \
   -T /usr/bin/codesign \
   -T /usr/bin/security
+unset P12_PASS
 
-echo "==> 正在将证书设为代码签名受信任..."
-security add-trusted-cert -d -r trustRoot -p codeSign -k "${KEYCHAIN}" "${TMP_DIR}/cert.pem"
+echo "==> 正在将证书设为登录钥匙串代码签名受信任..."
+security add-trusted-cert -r trustRoot -p codeSign -k "${KEYCHAIN}" "${TMP_DIR}/cert.pem"
 
 echo ""
 echo "==> 完成！验证当前可用签名身份："

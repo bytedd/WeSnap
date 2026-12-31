@@ -143,4 +143,28 @@ public sealed class MosaicProcessorTests
         Assert.Equal(0, frame[solidOff + 2]);
         Assert.Equal(255, frame[solidOff + 3]);
     }
+
+    [Fact]
+    public void ApplyInPlaceBgra_SessionSeed_IsDeterministicWithinSession_AndDistinctAcrossSessions()
+    {
+        int w = 64, h = 64;
+        var regions = new[]
+        {
+            new MosaicProcessor.MaskRegion(new Rectangle(8, 8, 48, 48), IsSolid: false, Color.Black, BlockSize: 16)
+        };
+
+        ulong seedA = 0x1234_5678_9ABC_DEF0UL;
+        ulong seedB = 0x0FED_CBA9_8765_4321UL;
+
+        var f1 = TestFixtures.MakeSolidBgra(w, h, 128, 128, 128);
+        var f2 = TestFixtures.MakeSolidBgra(w, h, 128, 128, 128);
+        var f3 = TestFixtures.MakeSolidBgra(w, h, 128, 128, 128);
+
+        MosaicProcessor.ApplyMaskRegionsInPlaceBgra(f1, w, h, regions, sessionSeed: seedA);
+        MosaicProcessor.ApplyMaskRegionsInPlaceBgra(f2, w, h, regions, sessionSeed: seedA);
+        MosaicProcessor.ApplyMaskRegionsInPlaceBgra(f3, w, h, regions, sessionSeed: seedB);
+
+        Assert.Equal(f1, f2);
+        Assert.NotEqual(f1, f3);
+    }
 }

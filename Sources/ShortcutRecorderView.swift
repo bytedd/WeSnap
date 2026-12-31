@@ -1,3 +1,4 @@
+import Carbon
 import Cocoa
 
 /// Modern macOS System-Settings-style click-to-record shortcut field.
@@ -6,14 +7,15 @@ final class ShortcutRecorderView: NSView {
 
     private(set) var isRecording = false { didSet { refreshUI() } }
     private var currentCombo: HotKeyCombo? = HotKeyManager.shared.currentCombo
-    // AppKit's opaque monitor token is accessed exclusively on MainActor.
-    // The immutable handle allows nonisolated deinit to schedule its removal.
+    // AppKit's opaque monitor tokens are accessed exclusively on MainActor.
+    // The immutable handle allows nonisolated deinit to schedule removal safely.
     private struct MonitorHandle: @unchecked Sendable {
         let token: Any
         @MainActor func remove() { NSEvent.removeMonitor(token) }
     }
 
     private var localKeyMonitor: MonitorHandle?
+    private var localClickMonitor: MonitorHandle?
 
     private let label = NSTextField(labelWithString: "")
     private let clearBtn = NSButton(frame: .zero)
@@ -62,16 +64,23 @@ final class ShortcutRecorderView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
-        if let monitor = localKeyMonitor {
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { monitor.remove() }
-            } else {
-                Task { @MainActor in monitor.remove() }
-            }
+        let handles = [localKeyMonitor, localClickMonitor].compactMap { $0 }
+        guard !handles.isEmpty else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { handles.forEach { $0.remove() } }
+        } else {
+            Task { @MainActor in handles.forEach { $0.remove() } }
         }
     }
 
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { !isHidden }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil && isRecording {
+            stopRecording(restorePrevious: true)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     override func resignFirstResponder() -> Bool {
         if isRecording {
@@ -110,6 +119,22 @@ final class ShortcutRecorderView: NSView {
             localKeyMonitor = MonitorHandle(token: token)
         } else {
             stopRecording(restorePrevious: true)
+            return
+        }
+
+        if let clickToken = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { [weak self] event in
+            guard let self = self, self.isRecording else { return event }
+            if event.window === self.window {
+                let pt = self.convert(event.locationInWindow, from: nil)
+                if !self.bounds.contains(pt) {
+                    self.stopRecording(restorePrevious: true)
+                }
+            } else {
+                self.stopRecording(restorePrevious: true)
+            }
+            return event
+        }) {
+            localClickMonitor = MonitorHandle(token: clickToken)
         }
     }
 
@@ -119,6 +144,10 @@ final class ShortcutRecorderView: NSView {
         if let monitor = localKeyMonitor {
             monitor.remove()
             localKeyMonitor = nil
+        }
+        if let clickMonitor = localClickMonitor {
+            clickMonitor.remove()
+            localClickMonitor = nil
         }
         if restorePrevious {
             HotKeyManager.shared.resumeAfterRecording()
@@ -138,12 +167,12 @@ final class ShortcutRecorderView: NSView {
         if event.isARepeat { return nil }
         let mods = HotKeyCombo.carbonModifiers(from: event.modifierFlags)
         // Bare Esc cancels recording
-        if event.keyCode == 53 && mods == 0 {
+        if Int(event.keyCode) == kVK_Escape && mods == 0 {
             stopRecording(restorePrevious: true)
             return nil
         }
         // Delete / Backspace without modifiers clears shortcut
-        if (event.keyCode == 51 || event.keyCode == 117) && mods == 0 {
+        if (Int(event.keyCode) == kVK_Delete || Int(event.keyCode) == kVK_ForwardDelete) && mods == 0 {
             clearClicked()
             return nil
         }
@@ -166,7 +195,8 @@ final class ShortcutRecorderView: NSView {
             refreshUI()
             onShortcutChanged?(newCombo)
         } else {
-            HotKeyManager.shared.resumeAfterRecording()
+            // HotKeyManager.register already performed atomic rollback to previousCombo.
+            NSSound.beep()
             currentCombo = HotKeyManager.shared.currentCombo
             refreshUI()
             onShortcutChanged?(currentCombo)
@@ -202,97 +232,6 @@ final class ShortcutRecorderView: NSView {
             layer?.backgroundColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
             layer?.borderColor = NSColor(calibratedWhite: 0.0, alpha: 0.12).cgColor
             layer?.borderWidth = 1.0
-        }
-    }
-}
-
-/// Preview uses the production renderer on a synthetic, local desktop sample.
-/// The real selected anchor, font, stroke, color, size and opacity are visible.
-final class WatermarkPreviewView: NSView {
-    var config: WatermarkConfig = .default {
-        didSet { if oldValue != config { needsDisplay = true } }
-    }
-    var darkSample = false {
-        didSet { if oldValue != darkSample { needsDisplay = true } }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.masksToBounds = true
-        layer?.borderWidth = 0.75
-        layer?.borderColor = NSColor(calibratedWhite: 0, alpha: 0.12).cgColor
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let b = bounds
-        guard b.width > 4, b.height > 4 else { return }
-        let base = NSColor(calibratedWhite: darkSample ? 0.16 : 0.92, alpha: 1)
-        let body = NSColor(calibratedWhite: darkSample ? 0.23 : 1, alpha: 1)
-        let side = NSColor(calibratedWhite: darkSample ? 0.20 : 0.96, alpha: 1)
-        let ink = NSColor(calibratedWhite: darkSample ? 0.88 : 0.24, alpha: 1)
-        let muted = NSColor(calibratedWhite: darkSample ? 0.48 : 0.80, alpha: 1)
-        ctx.setFillColor(base.cgColor)
-        ctx.fill(b)
-
-        func rounded(_ rect: CGRect, color: NSColor, radius: CGFloat = 3) {
-            guard rect.width > 0, rect.height > 0 else { return }
-            ctx.setFillColor(color.cgColor)
-            ctx.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
-            ctx.fillPath()
-        }
-
-        let sample = b.insetBy(dx: 13, dy: 12)
-        guard sample.width > 30, sample.height > 24 else { return }
-        rounded(sample.offsetBy(dx: 0, dy: -1), color: NSColor(calibratedWhite: 0, alpha: 0.10), radius: 7)
-        rounded(sample, color: body, radius: 7)
-        let barH: CGFloat = 18
-        let titleBar = CGRect(x: sample.minX, y: sample.maxY - barH, width: sample.width, height: barH)
-        rounded(titleBar, color: side, radius: 5)
-        for i in 0..<3 {
-            rounded(CGRect(x: titleBar.minX + 7 + CGFloat(i) * 7, y: titleBar.midY - 2, width: 4, height: 4),
-                    color: muted, radius: 2)
-        }
-        let sidebarW = sample.width * 0.27
-        let sidebar = CGRect(x: sample.minX, y: sample.minY, width: sidebarW, height: sample.height - barH)
-        rounded(sidebar, color: side)
-        for i in 0..<4 {
-            let y = sidebar.maxY - 13 - CGFloat(i) * 10
-            rounded(CGRect(x: sidebar.minX + 8, y: y, width: max(4, sidebar.width - 16), height: 3),
-                    color: i == 1 ? WeSnapTheme.green.withAlphaComponent(0.45) : muted)
-        }
-        let title = "项目概览" as NSString
-        title.draw(at: CGPoint(x: sidebar.maxX + 10, y: sample.maxY - 40),
-                   withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: ink])
-        let contentX = sidebar.maxX + 10
-        let contentW = max(6, sample.maxX - contentX - 11)
-        for (i, factor) in [CGFloat(1), 0.76, 0.9].enumerated() {
-            rounded(CGRect(x: contentX, y: sample.maxY - 49 - CGFloat(i) * 9,
-                           width: contentW * factor, height: 4), color: muted.withAlphaComponent(0.7))
-        }
-        for (idx, height) in [CGFloat(7), 13, 10, 19, 15].enumerated() {
-            rounded(CGRect(x: contentX + CGFloat(idx) * 13, y: sample.minY + 9, width: 9, height: height),
-                    color: WeSnapTheme.green.withAlphaComponent(0.25))
-        }
-
-        if WatermarkRenderer.hasRenderableContent(for: config) {
-            ctx.saveGState()
-            ctx.clip(to: b)
-            WatermarkRenderer.draw(config: config, override: nil, in: ctx, canvasRect: b)
-            ctx.restoreGState()
-        } else {
-            let message = config.kind == .image ? "请选择水印图片" : "请输入水印内容"
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: ink
-            ]
-            let sz = (message as NSString).size(withAttributes: attrs)
-            let hint = CGRect(x: b.midX - sz.width / 2 - 8, y: b.midY - sz.height / 2 - 4,
-                              width: sz.width + 16, height: sz.height + 8)
-            rounded(hint, color: body.withAlphaComponent(0.96), radius: 5)
-            (message as NSString).draw(at: CGPoint(x: hint.minX + 8, y: hint.minY + 4), withAttributes: attrs)
         }
     }
 }

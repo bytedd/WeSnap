@@ -77,31 +77,14 @@ public sealed class WatermarkConfig
         "✨", "🔥", "📌", "©️", "🔒", "🚀", "💡", "🐾"
     };
 
-    public Color GetTextColor()
-    {
-        try
-        {
-            return ColorTranslator.FromHtml(TextColorHex);
-        }
-        catch
-        {
-            return Color.White;
-        }
-    }
+    public Color GetTextColor() =>
+        TryParseStrictHex(TextColorHex, out var color) ? color : Color.White;
 
-    public Color GetStrokeColor()
-    {
-        try
-        {
-            return ColorTranslator.FromHtml(StrokeColorHex);
-        }
-        catch
-        {
-            return Color.FromArgb(0x1F, 0x23, 0x29);
-        }
-    }
+    public Color GetStrokeColor() =>
+        TryParseStrictHex(StrokeColorHex, out var color) ? color : Color.FromArgb(0x1F, 0x23, 0x29);
 
-    public float ClampedStrokeWidth => Math.Clamp(StrokeWidth, 0.5f, 8.0f);
+    public float ClampedStrokeWidth =>
+        float.IsFinite(StrokeWidth) ? Math.Clamp(StrokeWidth, 0.5f, 8.0f) : 2.0f;
 
     public WatermarkConfig Clone() => (WatermarkConfig)MemberwiseClone();
 
@@ -133,18 +116,57 @@ public sealed class WatermarkConfig
     private static float NormalizeFinite(float value, float fallback, float min, float max) =>
         float.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
 
+    private static bool TryParseStrictHex(string? value, out Color color)
+    {
+        color = default;
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        if (!trimmed.StartsWith('#')) return false;
+        var hex = trimmed.AsSpan(1);
+        if (hex.Length == 3)
+        {
+            if (!TryHexDigit(hex[0], out int r) || !TryHexDigit(hex[1], out int g) || !TryHexDigit(hex[2], out int b))
+                return false;
+            color = Color.FromArgb(255, (r << 4) | r, (g << 4) | g, (b << 4) | b);
+            return true;
+        }
+        if (hex.Length == 6)
+        {
+            if (!TryHexByte(hex[0], hex[1], out int r)
+                || !TryHexByte(hex[2], hex[3], out int g)
+                || !TryHexByte(hex[4], hex[5], out int b))
+                return false;
+            color = Color.FromArgb(255, r, g, b);
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryHexDigit(char c, out int val)
+    {
+        if (c >= '0' && c <= '9') { val = c - '0'; return true; }
+        if (c >= 'a' && c <= 'f') { val = c - 'a' + 10; return true; }
+        if (c >= 'A' && c <= 'F') { val = c - 'A' + 10; return true; }
+        val = 0;
+        return false;
+    }
+
+    private static bool TryHexByte(char hi, char lo, out int val)
+    {
+        if (TryHexDigit(hi, out int h) && TryHexDigit(lo, out int l))
+        {
+            val = (h << 4) | l;
+            return true;
+        }
+        val = 0;
+        return false;
+    }
+
     private static string NormalizeHex(string? value, string fallback)
     {
-        if (string.IsNullOrWhiteSpace(value)) return fallback;
-        try
-        {
-            _ = ColorTranslator.FromHtml(value);
-            return value.Trim().ToUpperInvariant();
-        }
-        catch
-        {
-            return fallback;
-        }
+        return TryParseStrictHex(value, out var color)
+            ? $"#{color.R:X2}{color.G:X2}{color.B:X2}"
+            : fallback;
     }
 }
 
@@ -162,7 +184,7 @@ public sealed class WatermarkSessionOverride
 
     public void ClampScale()
     {
-        ScaleMultiplier = Math.Clamp(ScaleMultiplier, 0.35f, 4.0f);
+        ScaleMultiplier = float.IsFinite(ScaleMultiplier) ? Math.Clamp(ScaleMultiplier, 0.35f, 4.0f) : 1.0f;
     }
 }
 

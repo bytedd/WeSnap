@@ -166,8 +166,8 @@ final class UndoE2EDriver {
 
     private func typeUnicode(_ text: String) {
         focusGuard()
-        for ch in text.unicodeScalars {
-            var unit = UniChar(ch.value)
+        for codeUnit in text.utf16 {
+            var unit = UniChar(codeUnit)
             guard let down = CGEvent(keyboardEventSource: keySource, virtualKey: 0, keyDown: true),
                   let up = CGEvent(keyboardEventSource: keySource, virtualKey: 0, keyDown: false) else {
                 fail("无法创建 Unicode 输入事件")
@@ -341,5 +341,6 @@ final class UndoE2EAppDelegate: NSObject, NSApplicationDelegate {
 let app = NSApplication.shared
 let delegate = UndoE2EAppDelegate()
 app.delegate = delegate
+app.mainMenu = AppDelegate.makeMainMenu()
 app.setActivationPolicy(.regular)
 app.run()

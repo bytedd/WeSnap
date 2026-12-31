@@ -10,7 +10,7 @@ fi
 TMP_DIR="$(mktemp -d /tmp/wesnap-undo-e2e.XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-MODULE_CACHE_DIR="${CLANG_MODULE_CACHE_PATH:-/tmp/wesnap-clang-module-cache}"
+MODULE_CACHE_DIR="${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/wesnap-clang-module-cache-$(id -u)}"
 mkdir -p "${MODULE_CACHE_DIR}"
 export CLANG_MODULE_CACHE_PATH="${MODULE_CACHE_DIR}"
 

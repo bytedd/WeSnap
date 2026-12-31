@@ -227,4 +227,44 @@ public sealed class WatermarkTests
             Assert.True(painted, $"{cfg.Kind} watermark should remain visible after shrinking to fit");
         }
     }
+
+    [Fact]
+    public void WatermarkConfig_StrictHexValidation_AndImageCacheRefreshOnModification()
+    {
+        var cfg = new WatermarkConfig
+        {
+            TextColorHex = "Transparent",
+            StrokeColorHex = "#abc"
+        }.Normalize();
+        Assert.Equal("#FFFFFF", cfg.TextColorHex);
+        Assert.Equal("#AABBCC", cfg.StrokeColorHex);
+
+        var ov = new WatermarkSessionOverride { ScaleMultiplier = float.NaN };
+        ov.ClampScale();
+        Assert.Equal(1.0f, ov.ScaleMultiplier);
+
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            WatermarkRenderer.InvalidateImageCache();
+            var path = Path.Combine(dir, "cached_logo.png");
+            using (var b1 = new Bitmap(80, 40, PixelFormat.Format32bppArgb))
+                b1.Save(path, ImageFormat.Png);
+
+            using var canvas = new Bitmap(200, 120, PixelFormat.Format32bppArgb);
+            using var g = Graphics.FromImage(canvas);
+            var imgCfg = new WatermarkConfig { Kind = WatermarkKind.Image, ImagePath = path, ImageMaxDimension = 80f };
+            var sz1 = WatermarkRenderer.MeasureIntrinsicSize(imgCfg, 1.0f, g);
+            Assert.InRange(sz1.Width, 79f, 81f);
+            Assert.InRange(sz1.Height, 39f, 41f);
+
+            using (var b2 = new Bitmap(40, 80, PixelFormat.Format32bppArgb))
+                b2.Save(path, ImageFormat.Png);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
+
+            var sz2 = WatermarkRenderer.MeasureIntrinsicSize(imgCfg, 1.0f, g);
+            Assert.InRange(sz2.Width, 39f, 41f);
+            Assert.InRange(sz2.Height, 79f, 81f);
+            WatermarkRenderer.InvalidateImageCache();
+        });
+    }
 }

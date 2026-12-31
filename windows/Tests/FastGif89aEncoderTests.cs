@@ -272,6 +272,57 @@ public sealed class FastGif89aEncoderTests
         });
     }
 
+    [Fact]
+    public void CompactPreset_EvenFrameCount_PreservesFinalFrameState()
+    {
+        int w = 80, h = 60;
+        var f0 = TestFixtures.MakeSolidBgra(w, h, 240, 240, 240);
+        var f1 = TestFixtures.MakeSolidBgra(w, h, 40, 180, 40);
+        var f2 = TestFixtures.MakeSolidBgra(w, h, 200, 40, 40);
+        var f3 = TestFixtures.MakeSolidBgra(w, h, 20, 40, 230); // Final frame (index 3, odd index)
+
+        using var enc = new FastGif89aEncoder(maxFrames: 20);
+        enc.AppendBgraFrame(f0, w, h, 80, 0);
+        enc.AppendBgraFrame(f1, w, h, 80, 0);
+        enc.AppendBgraFrame(f2, w, h, 80, 0);
+        enc.AppendBgraFrame(f3, w, h, 80, 0);
+        Assert.Equal(4, enc.FrameCount);
+
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            var path = Path.Combine(dir, "compact_even.gif");
+            Assert.True(enc.Export(path, ExportCompressionPreset.Compact));
+            using var img = Image.FromFile(path);
+            var dim = new FrameDimension(img.FrameDimensionsList[0]);
+            int frames = img.GetFrameCount(dim);
+            Assert.Equal(3, frames); // indices 0, 2, 3
+
+            img.SelectActiveFrame(dim, frames - 1);
+            using var lastBmp = new Bitmap(img);
+            var px = lastBmp.GetPixel(lastBmp.Width / 2, lastBmp.Height / 2);
+            Assert.True(px.R > 180 && px.B < 60, $"Compact export must preserve final frame color, got {px}");
+        });
+    }
+
+    [Fact]
+    public void UndersizedBuffer_AndZeroDelayFirstFrame_DoNotCorruptEncoderState()
+    {
+        int w = 32, h = 24;
+        var valid = TestFixtures.MakeSolidBgra(w, h, 50, 180, 80);
+        var undersized = new byte[16];
+
+        using var enc = new FastGif89aEncoder(maxFrames: 10);
+        enc.AppendBgraFrame(undersized, w, h, 80, 0);
+        Assert.Equal(0, enc.FrameCount);
+
+        // Zero-delay initial frame cannot emit, and must leave encoder clean for a valid frame.
+        enc.AppendBgraFrame(valid, w, h, 0, 0);
+        Assert.Equal(0, enc.FrameCount);
+
+        enc.AppendBgraFrame(valid, w, h, 80, 0);
+        Assert.Equal(1, enc.FrameCount);
+    }
+
     private static int SumFrameDelaysCs(Image img, int frameCount)
     {
         // GIF FrameDelay (0x5100) is an array of 32-bit centisecond values, one per frame.

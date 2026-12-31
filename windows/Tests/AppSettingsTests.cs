@@ -131,4 +131,32 @@ public sealed class AppSettingsTests
             Assert.Equal(1f, wm.Opacity);
         });
     }
+
+    [Fact]
+    public void CorruptJson_CreatesBackup_AndConcurrentReadsWritesStaySafe()
+    {
+        TestFixtures.WithTempDirectory(dir =>
+        {
+            var corruptPath = Path.Combine(dir, "corrupt_backup.json");
+            File.WriteAllText(corruptPath, "{{broken");
+            _ = new AppSettings(corruptPath);
+            Assert.True(File.Exists(corruptPath + ".corrupt"));
+
+            var path = Path.Combine(dir, "concurrent.json");
+            var settings = new AppSettings(path);
+            var tasks = Enumerable.Range(0, 8).Select(i => Task.Run(() =>
+            {
+                for (int step = 0; step < 10; step++)
+                {
+                    settings.SolidMosaicMode = ((i + step) & 1) == 0;
+                    _ = settings.ShowMainWindowOnLaunch;
+                    _ = settings.Watermark.Text;
+                }
+            })).ToArray();
+            Task.WaitAll(tasks);
+
+            var reloaded = new AppSettings(path);
+            Assert.NotNull(reloaded.Watermark);
+        });
+    }
 }

@@ -157,6 +157,7 @@ final class TestRunner {
         PinnedWindow.closeAll()
         OCRResultPanel.closeAll()
         PreferencesWindow.closeIfOpen()
+        HotKeyManager.shared.resumeAfterRecording()
         HotKeyManager.shared.unregister()
         HotKeyManager.shared.onTrigger = nil
         HotKeyManager.shared.onComboChanged = nil

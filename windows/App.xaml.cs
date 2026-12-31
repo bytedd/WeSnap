@@ -46,7 +46,10 @@ public partial class App : System.Windows.Application
 
         _reopenEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WeSnap.Windows.Reopen");
         _reopenWait = ThreadPool.RegisterWaitForSingleObject(_reopenEvent, (_, _) =>
-            Dispatcher.BeginInvoke(new Action(ShowPreferences)), null, Timeout.Infinite, false);
+        {
+            if (IsShuttingDown) return;
+            Dispatcher.BeginInvoke(new Action(ShowPreferences));
+        }, null, Timeout.Infinite, false);
 
         SessionEnding += (_, _) => IsShuttingDown = true;
 
@@ -54,24 +57,39 @@ public partial class App : System.Windows.Application
         settings.ReconcileLaunchAtLogin();
         settings.TrayVisibilityChanged += visible =>
         {
-            if (_trayIcon != null) _trayIcon.Visible = visible;
+            if (IsShuttingDown) return;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_trayIcon != null) _trayIcon.Visible = visible;
+            }));
         };
 
         SetupTrayIcon(settings.ShowTrayIcon);
-        bool warnedPersistence = false;
+        int warnedPersistence = 0;
         settings.PersistenceFailed += () =>
         {
-            if (warnedPersistence) return;
-            warnedPersistence = true;
+            if (IsShuttingDown || Interlocked.Exchange(ref warnedPersistence, 1) != 0) return;
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                System.Windows.MessageBox.Show("设置无法写入磁盘，本次运行有效但重启后可能丢失。", "WeSnap 设置保存失败");
-                warnedPersistence = false;
+                try
+                {
+                    if (!IsShuttingDown)
+                    {
+                        System.Windows.MessageBox.Show("设置无法写入磁盘，本次运行有效但重启后可能丢失。", "WeSnap 设置保存失败");
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref warnedPersistence, 0);
+                }
             }));
         };
 
         _hotKeyService = new HotKeyService();
-        _hotKeyService.HotKeyPressed += () => Dispatcher.Invoke(StartCapture);
+        _hotKeyService.HotKeyPressed += () =>
+        {
+            if (!IsShuttingDown) Dispatcher.BeginInvoke(new Action(StartCapture));
+        };
         if (!_hotKeyService.Register())
         {
             _trayIcon?.ShowBalloonTip(
@@ -98,19 +116,23 @@ public partial class App : System.Windows.Application
         };
 
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("立即截图 (Ctrl+Alt+A)", null, (_, _) => Dispatcher.Invoke(StartCapture));
-        menu.Items.Add("偏好设置...", null, (_, _) => Dispatcher.Invoke(ShowPreferences));
+        menu.Items.Add("立即截图 (Ctrl+Alt+A)", null, (_, _) => Dispatcher.BeginInvoke(new Action(StartCapture)));
+        menu.Items.Add("偏好设置...", null, (_, _) => Dispatcher.BeginInvoke(new Action(ShowPreferences)));
         menu.Items.Add(new Forms.ToolStripSeparator());
 
         var wmToggleItem = new Forms.ToolStripMenuItem("开启水印") { CheckOnClick = true };
-        wmToggleItem.Click += (_, _) => Dispatcher.Invoke(() =>
+        wmToggleItem.Click += (_, _) =>
         {
             bool enabled = wmToggleItem.Checked;
-            var wm = AppSettings.Shared.Watermark;
-            _watermarkTogglePolicy.ApplyToggle(enabled, wm);
-            AppSettings.Shared.NotifyWatermarkChanged();
-            wmToggleItem.Text = enabled ? "水印已开启" : "开启水印";
-        });
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (IsShuttingDown) return;
+                var wm = AppSettings.Shared.Watermark;
+                _watermarkTogglePolicy.ApplyToggle(enabled, wm);
+                AppSettings.Shared.NotifyWatermarkChanged();
+                wmToggleItem.Text = enabled ? "水印已开启" : "开启水印";
+            }));
+        };
         menu.Opening += (_, _) =>
         {
             var wm = AppSettings.Shared.Watermark;
@@ -121,18 +143,20 @@ public partial class App : System.Windows.Application
         menu.Items.Add(wmToggleItem);
 
         menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("退出 WeSnap", null, (_, _) => Dispatcher.Invoke(RequestShutdown));
+        menu.Items.Add("退出 WeSnap", null, (_, _) => Dispatcher.BeginInvoke(new Action(RequestShutdown)));
 
         _trayMenu = menu;
         _trayIcon.ContextMenuStrip = menu;
-        _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowPreferences);
+        _trayIcon.DoubleClick += (_, _) => Dispatcher.BeginInvoke(new Action(ShowPreferences));
     }
 
     public void ShowPreferences()
     {
-        if (_prefsWindow == null || !_prefsWindow.IsLoaded)
+        if (IsShuttingDown) return;
+        if (_prefsWindow == null)
         {
             _prefsWindow = new PreferencesWindow(StartCapture);
+            _prefsWindow.Closed += (_, _) => _prefsWindow = null;
         }
         _prefsWindow.SyncFromSettings();
         _prefsWindow.Show();
@@ -145,11 +169,11 @@ public partial class App : System.Windows.Application
 
     public void StartCapture()
     {
-        if (_activeOverlay != null) return;
+        if (IsShuttingDown || _activeOverlay != null) return;
         _prefsWindow?.Hide();
         try
         {
-            var overlay = new CaptureOverlayWindow(() => Dispatcher.BeginInvoke(ShowPreferences));
+            var overlay = new CaptureOverlayWindow(() => Dispatcher.BeginInvoke(new Action(ShowPreferences)));
             overlay.Closed += (_, _) => _activeOverlay = null;
             _activeOverlay = overlay;
             overlay.Show();
@@ -183,8 +207,19 @@ public partial class App : System.Windows.Application
         try { _activeOverlay?.AbortActiveRecordingForExit(); } catch { }
         try { _activeOverlay?.Close(); } catch { }
         _activeOverlay = null;
-        _reopenWait?.Unregister(null);
+
+        if (_reopenWait != null)
+        {
+            using var waitDone = new ManualResetEvent(false);
+            if (_reopenWait.Unregister(waitDone))
+            {
+                waitDone.WaitOne(250);
+            }
+            _reopenWait = null;
+        }
         _reopenEvent?.Dispose();
+        _reopenEvent = null;
+
         _hotKeyService?.Dispose();
         _hotKeyService = null;
         if (_trayIcon != null)

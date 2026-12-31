@@ -1,35 +1,52 @@
 import Cocoa
 
-/// Inline WeChat-style side panel displayed right beside the screenshot selection inside CaptureOverlayView.
-final class OCRSidePanelView: NSView {
-    var onClose: (() -> Void)?
-
-    private let titleLabel = NSTextField(labelWithString: "提取文字")
-    private let statusLabel = NSTextField(labelWithString: "正在离线识别...")
-    private let scrollView = NSScrollView()
-    private let textView = NSTextView()
-    private var activeRequestID = UUID()
-    private var activeOCRToken: OCRRequestToken?
-    private let weChatGreen = WeSnapTheme.green
-
-    deinit {
-        activeOCRToken?.cancel()
+/// Shared NSTextView configuration & clipboard helpers for both inline and floating OCR panels.
+@MainActor
+private enum OCRPanelTextHelper {
+    static func configure(
+        textView: NSTextView,
+        initialWidth: CGFloat,
+        initialHeight: CGFloat,
+        drawsBackground: Bool,
+        backgroundColor: NSColor? = nil
+    ) {
+        let w = max(160, initialWidth)
+        let h = max(120, initialHeight)
+        textView.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.drawsBackground = drawsBackground
+        if let backgroundColor {
+            textView.backgroundColor = backgroundColor
+        }
+        textView.textColor = WeSnapTheme.textPrimary
+        textView.insertionPointColor = WeSnapTheme.green
+        let font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        textView.font = font
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 4
+        para.lineBreakMode = .byWordWrapping
+        textView.defaultParagraphStyle = para
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: WeSnapTheme.textPrimary,
+            .paragraphStyle: para
+        ]
+        textView.textContainerInset = NSSize(width: 14, height: 12)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.lineBreakMode = .byWordWrapping
+        textView.textContainer?.containerSize = NSSize(
+            width: max(1, w - textView.textContainerInset.width * 2),
+            height: CGFloat.greatestFiniteMagnitude
+        )
     }
 
-    func cancelActiveOCR() {
-        activeOCRToken?.cancel()
-        activeOCRToken = nil
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupUI()
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func layout() {
-        super.layout()
+    static func syncContainerWidth(textView: NSTextView, scrollView: NSScrollView) {
         let contentW = max(120, scrollView.contentSize.width)
         if abs(textView.frame.width - contentW) > 0.5 {
             textView.frame.size.width = contentW
@@ -41,26 +58,64 @@ final class OCRSidePanelView: NSView {
         }
     }
 
+    static func setFormattedText(_ text: String, on textView: NSTextView) {
+        let attrs = textView.typingAttributes
+        textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+    }
+
+    static func copyTextToPasteboard(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+/// Inline WeChat-style side panel displayed right beside the screenshot selection inside CaptureOverlayView.
+final class OCRSidePanelView: NSView {
+    var onClose: (() -> Void)?
+
+    private let titleLabel = NSTextField(labelWithString: "提取文字")
+    private let statusLabel = NSTextField(labelWithString: "正在离线识别...")
+    private let scrollView = NSScrollView()
+    private let textView = NSTextView()
+    private var activeRequestID = UUID()
+    private var activeOCRToken: OCRRequestToken?
+    private var statusRestoreTask: Task<Void, Never>?
+    private var lastPermanentStatus: String = "正在离线识别..."
+    private let weChatGreen = WeSnapTheme.green
+
+    deinit {
+        activeOCRToken?.cancel()
+        statusRestoreTask?.cancel()
+    }
+
+    func cancelActiveOCR() {
+        activeOCRToken?.cancel()
+        activeOCRToken = nil
+        statusRestoreTask?.cancel()
+        statusRestoreTask = nil
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        OCRPanelTextHelper.syncContainerWidth(textView: textView, scrollView: scrollView)
+    }
+
     private func setupUI() {
-        appearance = WeSnapTheme.lightAppearance
-        wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.985, alpha: 0.97).cgColor
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 0.75
-        layer?.borderColor = NSColor(calibratedWhite: 0.0, alpha: 0.10).cgColor
-        shadow = {
-            let s = NSShadow()
-            s.shadowOffset = NSSize(width: 0, height: -2)
-            s.shadowBlurRadius = 14
-            s.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.24)
-            return s
-        }()
+        WeSnapTheme.applyFloatingCardStyle(to: self, cornerRadius: 10, withShadow: true)
 
         let header = NSView()
         header.translatesAutoresizingMaskIntoConstraints = false
 
         titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-        titleLabel.textColor = NSColor(calibratedWhite: 0.12, alpha: 1.0)
+        titleLabel.textColor = WeSnapTheme.textPrimary
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let closeBtn = NSButton(frame: .zero)
@@ -73,7 +128,7 @@ final class OCRSidePanelView: NSView {
         if let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭") {
             closeBtn.image = img.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         }
-        closeBtn.contentTintColor = NSColor(calibratedWhite: 0.45, alpha: 1.0)
+        closeBtn.contentTintColor = WeSnapTheme.textSecondary
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
 
         header.addSubview(titleLabel)
@@ -81,7 +136,7 @@ final class OCRSidePanelView: NSView {
 
         let topDivider = NSView()
         topDivider.wantsLayer = true
-        topDivider.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.08).cgColor
+        topDivider.layer?.backgroundColor = WeSnapTheme.groupedCardBorder.cgColor
         topDivider.translatesAutoresizingMaskIntoConstraints = false
 
         scrollView.hasVerticalScroller = true
@@ -91,38 +146,18 @@ final class OCRSidePanelView: NSView {
         scrollView.drawsBackground = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        let initialW = max(200, frame.width)
-        textView.frame = NSRect(x: 0, y: 0, width: initialW, height: max(120, frame.height - 82))
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.isEditable = true
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.textColor = NSColor(calibratedWhite: 0.12, alpha: 1.0)
-        textView.insertionPointColor = weChatGreen
-        textView.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 4
-        para.lineBreakMode = .byWordWrapping
-        textView.defaultParagraphStyle = para
-        textView.typingAttributes = [
-            .font: NSFont.systemFont(ofSize: 13.5, weight: .regular),
-            .foregroundColor: NSColor(calibratedWhite: 0.12, alpha: 1.0),
-            .paragraphStyle: para
-        ]
-        textView.textContainerInset = NSSize(width: 14, height: 12)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.lineBreakMode = .byWordWrapping
-        textView.textContainer?.containerSize = NSSize(width: initialW, height: CGFloat.greatestFiniteMagnitude)
+        OCRPanelTextHelper.configure(
+            textView: textView,
+            initialWidth: max(200, frame.width),
+            initialHeight: max(120, frame.height - 82),
+            drawsBackground: false
+        )
         textView.setAccessibilityIdentifier("ocrSidePanel.textView")
         scrollView.documentView = textView
 
         let bottomDivider = NSView()
         bottomDivider.wantsLayer = true
-        bottomDivider.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.08).cgColor
+        bottomDivider.layer?.backgroundColor = WeSnapTheme.groupedCardBorder.cgColor
         bottomDivider.translatesAutoresizingMaskIntoConstraints = false
 
         let footer = NSView()
@@ -204,6 +239,24 @@ final class OCRSidePanelView: NSView {
         ])
     }
 
+    private func setPermanentStatus(_ status: String) {
+        statusRestoreTask?.cancel()
+        statusRestoreTask = nil
+        lastPermanentStatus = status
+        statusLabel.stringValue = status
+    }
+
+    private func flashCopyConfirmation(_ message: String) {
+        statusRestoreTask?.cancel()
+        statusLabel.stringValue = message
+        let restoreText = lastPermanentStatus
+        statusRestoreTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusLabel.stringValue = restoreText
+        }
+    }
+
     /// Immediately displays precomputed Live-Text OCR lines without running a redundant Vision pass.
     func displayPrecomputedLines(_ lines: [OCRRecognizedLine]) {
         activeOCRToken?.cancel()
@@ -212,11 +265,11 @@ final class OCRSidePanelView: NSView {
         let boxes = lines.map { OCRTextBox(text: $0.text, boundingBox: $0.boundingBox) }
         let formatted = OCREngine.formatLayoutPreserving(boxes)
         if formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            statusLabel.stringValue = "未检测到文字"
-            textView.string = ""
+            setPermanentStatus("未检测到文字")
+            OCRPanelTextHelper.setFormattedText("", on: textView)
         } else {
-            statusLabel.stringValue = "共 \(OCREngine.nonWhitespaceCharacterCount(in: formatted)) 字 · 保留原排版"
-            textView.string = formatted
+            setPermanentStatus("共 \(OCREngine.nonWhitespaceCharacterCount(in: formatted)) 字 · 保留原排版")
+            OCRPanelTextHelper.setFormattedText(formatted, on: textView)
         }
     }
 
@@ -224,44 +277,37 @@ final class OCRSidePanelView: NSView {
         activeOCRToken?.cancel()
         let reqID = UUID()
         activeRequestID = reqID
-        statusLabel.stringValue = "正在离线识别..."
-        textView.string = ""
+        setPermanentStatus("正在离线识别...")
+        OCRPanelTextHelper.setFormattedText("", on: textView)
         activeOCRToken = OCREngine.shared.recognizeText(in: cgImage) { [weak self] result in
-            MainActor.assumeIsolated {
-                guard let self = self, self.activeRequestID == reqID else { return }
-                self.activeOCRToken = nil
-                switch result {
-                case .success(let text):
-                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        self.statusLabel.stringValue = "未检测到文字"
-                        self.textView.string = ""
-                    } else {
-                        self.statusLabel.stringValue = "共 \(OCREngine.nonWhitespaceCharacterCount(in: text)) 字 · 保留原排版"
-                        self.textView.string = text
-                    }
-                case .failure(let error):
-                    self.statusLabel.stringValue = "识别失败：\(error.localizedDescription)"
+            guard let self = self, self.activeRequestID == reqID else { return }
+            self.activeOCRToken = nil
+            switch result {
+            case .success(let text):
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.setPermanentStatus("未检测到文字")
+                    OCRPanelTextHelper.setFormattedText("", on: self.textView)
+                } else {
+                    self.setPermanentStatus("共 \(OCREngine.nonWhitespaceCharacterCount(in: text)) 字 · 保留原排版")
+                    OCRPanelTextHelper.setFormattedText(text, on: self.textView)
                 }
+            case .failure(let error):
+                self.setPermanentStatus("识别失败：\(error.localizedDescription)")
             }
         }
     }
 
     @objc private func copyAllText() {
-        let text = textView.string
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        if OCRPanelTextHelper.copyTextToPasteboard(textView.string) {
+            flashCopyConfirmation("已复制全部文字")
+        }
     }
 
     @objc private func copyMergedText() {
-        let text = textView.string
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let merged = OCREngine.mergeWrappedLines(textView.string)
+        if OCRPanelTextHelper.copyTextToPasteboard(merged) {
+            flashCopyConfirmation("已合并换行并复制")
+        }
     }
 
     @objc private func closeTapped() {
@@ -269,24 +315,26 @@ final class OCRSidePanelView: NSView {
     }
 }
 
-/// Standalone floating OCR panel (used by PinnedWindow and ScrollPreviewWindow).
-final class OCRResultPanel: NSPanel {
+/// Standalone floating OCR panel (used by PinnedWindow).
+final class OCRResultPanel: NSPanel, NSWindowDelegate {
     private static var activePanels: [OCRResultPanel] = []
+    private let scrollView = NSScrollView()
     private let textView = NSTextView()
     private let statusLabel = NSTextField(labelWithString: "正在离线识别文字...")
     private var activeOCRToken: OCRRequestToken?
+    private var statusRestoreTask: Task<Void, Never>?
+    private var lastPermanentStatus: String = "正在离线识别文字..."
 
     init(previewImage: CGImage, scaleFactor: CGFloat) {
         let safeScale = max(1.0, scaleFactor)
         let panelWidth: CGFloat = 720
         let panelHeight: CGFloat = 480
         let visibleFrame = ScreenCaptureEngine.activeScreenVisibleFrame()
-        let rect = NSRect(
-            x: visibleFrame.midX - panelWidth / 2,
-            y: visibleFrame.midY - panelHeight / 2,
-            width: panelWidth,
-            height: panelHeight
-        )
+        let cascadeIndex = Self.activePanels.count % 6
+        let offset = CGFloat(cascadeIndex) * 24.0
+        let originX = min(visibleFrame.maxX - panelWidth, max(visibleFrame.minX, visibleFrame.midX - panelWidth / 2 + offset))
+        let originY = max(visibleFrame.minY, min(visibleFrame.maxY - panelHeight, visibleFrame.midY - panelHeight / 2 - offset))
+        let rect = NSRect(x: originX, y: originY, width: panelWidth, height: panelHeight)
 
         super.init(
             contentRect: rect,
@@ -299,37 +347,40 @@ final class OCRResultPanel: NSPanel {
         self.level = .floating
         self.isReleasedWhenClosed = false
         self.appearance = WeSnapTheme.lightAppearance
-        self.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0)
+        self.backgroundColor = NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1.0)
         self.minSize = NSSize(width: 500, height: 340)
+        self.delegate = self
 
         setupUI(previewImage: previewImage, scaleFactor: safeScale)
         Self.activePanels.append(self)
 
         activeOCRToken = OCREngine.shared.recognizeText(in: previewImage) { [weak self] result in
-            MainActor.assumeIsolated {
-                guard let self = self else { return }
-                self.activeOCRToken = nil
-                switch result {
-                case .success(let text):
-                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        self.statusLabel.stringValue = "未检测到文字"
-                        self.textView.string = ""
-                    } else {
-                        self.statusLabel.stringValue = "识别完成 · 共 \(OCREngine.nonWhitespaceCharacterCount(in: text)) 字（保留原排版）"
-                        self.textView.string = text
-                    }
-                case .failure(let error):
-                    self.statusLabel.stringValue = "识别失败：\(error.localizedDescription)"
+            guard let self = self else { return }
+            self.activeOCRToken = nil
+            switch result {
+            case .success(let text):
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.setPermanentStatus("未检测到文字")
+                    OCRPanelTextHelper.setFormattedText("", on: self.textView)
+                } else {
+                    self.setPermanentStatus("识别完成 · 共 \(OCREngine.nonWhitespaceCharacterCount(in: text)) 字（保留原排版）")
+                    OCRPanelTextHelper.setFormattedText(text, on: self.textView)
                 }
+            case .failure(let error):
+                self.setPermanentStatus("识别失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        OCRPanelTextHelper.syncContainerWidth(textView: textView, scrollView: scrollView)
     }
 
     private func setupUI(previewImage: CGImage, scaleFactor: CGFloat) {
         let root = NSView(frame: contentLayoutRect)
         root.autoresizingMask = [.width, .height]
         root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0).cgColor
+        root.layer?.backgroundColor = NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1.0).cgColor
         contentView = root
 
         let split = NSSplitView(frame: .zero)
@@ -339,7 +390,7 @@ final class OCRResultPanel: NSPanel {
 
         let leftContainer = NSView()
         leftContainer.wantsLayer = true
-        leftContainer.layer?.backgroundColor = NSColor(calibratedWhite: 0.95, alpha: 1.0).cgColor
+        leftContainer.layer?.backgroundColor = WeSnapTheme.controlFill.cgColor
 
         let imageView = NSImageView()
         imageView.image = NSImage(
@@ -356,29 +407,18 @@ final class OCRResultPanel: NSPanel {
             imageView.bottomAnchor.constraint(equalTo: leftContainer.bottomAnchor, constant: -12)
         ])
 
-        let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.borderType = .noBorder
-        scrollView.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0)
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.isEditable = true
-        textView.isSelectable = true
-        textView.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0)
-        textView.textColor = NSColor(calibratedWhite: 0.14, alpha: 1.0)
-        textView.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 4
-        para.lineBreakMode = .byWordWrapping
-        textView.defaultParagraphStyle = para
-        textView.textContainerInset = NSSize(width: 14, height: 12)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.lineBreakMode = .byWordWrapping
-        textView.textContainer?.containerSize = NSSize(width: 360, height: CGFloat.greatestFiniteMagnitude)
+        scrollView.backgroundColor = NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1.0)
+        OCRPanelTextHelper.configure(
+            textView: textView,
+            initialWidth: 400,
+            initialHeight: 400,
+            drawsBackground: true,
+            backgroundColor: NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1.0)
+        )
+        textView.setAccessibilityIdentifier("ocrResultPanel.textView")
         scrollView.documentView = textView
 
         split.addArrangedSubview(leftContainer)
@@ -388,22 +428,25 @@ final class OCRResultPanel: NSPanel {
 
         let bottomBar = NSView()
         bottomBar.wantsLayer = true
-        bottomBar.layer?.backgroundColor = NSColor(calibratedWhite: 0.99, alpha: 1.0).cgColor
+        bottomBar.layer?.backgroundColor = NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 1.0).cgColor
         bottomBar.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel.font = NSFont.systemFont(ofSize: 12)
         statusLabel.textColor = WeSnapTheme.textSecondary
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.setAccessibilityIdentifier("ocrResultPanel.statusLabel")
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let copyBtn = NSButton(title: "复制全部文字", target: self, action: #selector(copyAllText))
         copyBtn.bezelStyle = .rounded
         copyBtn.contentTintColor = WeSnapTheme.green
+        copyBtn.setAccessibilityIdentifier("ocrResultPanel.copyBtn")
         copyBtn.translatesAutoresizingMaskIntoConstraints = false
 
         let copyNoNewlineBtn = NSButton(title: "合并换行并复制", target: self, action: #selector(copyMergedText))
         copyNoNewlineBtn.bezelStyle = .rounded
+        copyNoNewlineBtn.setAccessibilityIdentifier("ocrResultPanel.mergeBtn")
         copyNoNewlineBtn.translatesAutoresizingMaskIntoConstraints = false
 
         bottomBar.addSubview(statusLabel)
@@ -438,30 +481,46 @@ final class OCRResultPanel: NSPanel {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             split.setPosition(self.frame.width * 0.42, ofDividerAt: 0)
+            OCRPanelTextHelper.syncContainerWidth(textView: self.textView, scrollView: self.scrollView)
+        }
+    }
+
+    private func setPermanentStatus(_ status: String) {
+        statusRestoreTask?.cancel()
+        statusRestoreTask = nil
+        lastPermanentStatus = status
+        statusLabel.stringValue = status
+    }
+
+    private func flashCopyConfirmation(_ message: String) {
+        statusRestoreTask?.cancel()
+        statusLabel.stringValue = message
+        let restoreText = lastPermanentStatus
+        statusRestoreTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusLabel.stringValue = restoreText
         }
     }
 
     @objc private func copyAllText() {
-        let text = textView.string
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        if OCRPanelTextHelper.copyTextToPasteboard(textView.string) {
+            flashCopyConfirmation("已复制全部文字")
+        }
     }
 
     @objc private func copyMergedText() {
-        let text = textView.string
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let merged = OCREngine.mergeWrappedLines(textView.string)
+        if OCRPanelTextHelper.copyTextToPasteboard(merged) {
+            flashCopyConfirmation("已合并换行并复制")
+        }
     }
 
     override func close() {
         activeOCRToken?.cancel()
         activeOCRToken = nil
+        statusRestoreTask?.cancel()
+        statusRestoreTask = nil
         super.close()
         Self.activePanels.removeAll { $0 === self }
     }

@@ -12,6 +12,7 @@ private func runTestMain() -> Int32 {
     WatermarkTests.registerAll()
     RecordingLogicTests.registerAll()
     PolicyAndHotKeyTests.registerAll()
+    HardeningRegressionTests.registerAll()
 
     // L1 Component & Controlled I/O Integration Suites
     GIFEncoderTests.registerAll()

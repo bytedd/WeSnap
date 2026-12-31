@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2027-01-01
+
+### Changed
+- **全工程模块化重构**：将 macOS `OverlayWindow`、`ScreenRecordingEngine`、`AnnotationModels`、`GIFRecordingEncoder`、`ToolbarView`、`WatermarkEngine`、`OCREngine` 及 Windows `FastGif89aEncoder`、`RecordingService` 按高内聚职责拆分为独立模块（零外部接口破坏）。
+- **性能优化**：`AnnotationStore` 缓存 Z-order 与边界包围盒使 1000 次标注命中测试提速 2.3×；水印与录屏标注叠层改用紧致 ROI 暂存缓冲（约 64 KB 替代 33 MB 4K 全画布分配）；双端 GIF 调色板改用闭式 5-5-5 LUT 与面积平均 RGB 缩放。
+- **构建与 CI 加固**：`build.sh` 与测试脚本内置按用户隔离的 Clang Module Cache 兜底，DMG 打包改用 `ditto` 保留签名元数据，GitHub Actions 收紧最小权限、增加 `concurrency` 防冗余并发并固定 Nightly 资产名防堆积。
+
+### Fixed
+- **macOS**：修复 `⌘Q` 菜单绑定、全局热键回调签名校验、工具栏透明区域事件死区、双击空白完成被 OCR 自毁打断、微拖拽丢失悬停窗口、重编辑文字改色覆盖自定义字号、文字编辑态重做误清画布栈、异步剪贴板复制取消竞态、Retina 2× PNG/TIFF DPI 元数据缺失、Display P3 取色与预乘 Alpha 偏差、录屏 `SCStream` 状态机竞态及 `DispatchQueue.main.sync` 潜在死锁；录屏抗 Depix 马赛克升级为单会话随机种子 + SplitMix64 确定性抖动。
+- **Windows**：修复 `MediaStreamSource` 并发读取/重置/帧时长重叠与 `StorageFolder` 路径兼容性、Compact GIF 偶数帧丢末帧及静止帧哑块膨胀、抓屏 Alpha 噪声破坏 MP4 去重、托盘/热键同步调度潜在死锁、设置并发锁与写入防抖，新增水印图片 mtime/EXIF 缓存与 14 组双端回归用例。
+
 ## [1.3.0] - 2027-01-01
 
 ### Added
