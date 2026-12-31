@@ -39,7 +39,8 @@ enum AnnotationTests {
                 ("brush-stroke", .brush(points: [CGPoint(x: 20, y: 200), CGPoint(x: 60, y: 230), CGPoint(x: 110, y: 190)], color: .systemBlue, lineWidth: 4), CGRect(x: 30, y: 120, width: 210, height: 120)),
                 ("mosaic", .mosaic(points: [CGPoint(x: 60, y: 60), CGPoint(x: 140, y: 100)], brushWidth: 28, blockSize: 16), CGRect(x: 90, y: 360, width: 230, height: 140)),
                 ("solidMask", .solidMask(points: [CGPoint(x: 240, y: 140), CGPoint(x: 340, y: 140)], brushWidth: 24, color: NSColor(srgbRed: 0.13, green: 0.59, blue: 0.95, alpha: 1.0)), CGRect(x: 450, y: 280, width: 260, height: 80)),
-                ("text", .text(origin: CGPoint(x: 40, y: 240), text: "WeSnap 标注测试", color: .red, fontSize: 20), CGRect(x: 60, y: 40, width: 420, height: 100))
+                ("text", .text(origin: CGPoint(x: 40, y: 240), text: "WeSnap 标注测试", color: .red, fontSize: 20), CGRect(x: 60, y: 40, width: 420, height: 100)),
+                ("emoji", .emoji(rect: CGRect(x: 200, y: 120, width: 64, height: 64), symbol: "😀"), CGRect(x: 400, y: 232, width: 128, height: 128))
             ]
 
             for (label, item, roiTopLeft) in toolCases {
@@ -207,6 +208,21 @@ enum AnnotationTests {
             let boundaryPixel = readPixelRGBA(from: rendered, x: 12, yTop: 12)
             expect(boundaryPixel.r > 80,
                    "Cross-boundary mosaic block must not be sampled from hidden original pixels (r=\(boundaryPixel.r))")
+        }
+
+        r.register(.unit, "Emoji: hit-test, move and proportional corner resize") {
+            let item = AnnotationItem.emoji(rect: CGRect(x: 20, y: 40, width: 44, height: 44), symbol: "❤️")
+            expect(item.isMeaningful)
+            expect(item.hitTest(point: CGPoint(x: 42, y: 62)))
+            expectEqual(item.editableHandles().count, 4)
+            let moved = item.translated(by: 10, dy: -20)
+            expectEqual(moved, .emoji(rect: CGRect(x: 30, y: 20, width: 44, height: 44), symbol: "❤️"))
+            let larger = item.adjustingHandle(.rectTopRight, to: CGPoint(x: 108, y: 128))
+            expectEqual(larger, .emoji(rect: CGRect(x: 20, y: 40, width: 88, height: 88), symbol: "❤️"))
+            let smaller = larger.adjustingHandle(.rectTopRight, to: CGPoint(x: 42, y: 62))
+            expectEqual(smaller.boundingRect(), CGRect(x: 20, y: 40, width: 22, height: 22))
+            expectEqual(smaller.adjustingHandle(.rectTopRight, to: CGPoint(x: 0, y: 0)).boundingRect().size,
+                        CGSize(width: 16, height: 16))
         }
 
         r.register(.unit, "AnnotationItem: hit-test, exact hover handles & drag translation across all shapes") {

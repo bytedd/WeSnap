@@ -105,6 +105,100 @@ enum OverlayStateMachineTests {
                    "OCR side panel must not cover toolbar controls when avoidable")
         }
 
+        r.register(.integration, "CaptureOverlayView: screenshot mosaics stay pixelated at 1x and 2x with recording solid mode enabled") {
+            AppSettings.shared.solidMosaicMode = true
+            let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+            let selection = CGRect(x: 200, y: 300, width: 700, height: 400)
+            for scale: CGFloat in [1, 2] {
+                let base = makeCanvas(width: Int(bounds.width * scale), height: Int(bounds.height * scale)) { ctx in
+                    ctx.setFillColor(NSColor.black.cgColor)
+                    ctx.fill(CGRect(x: 0, y: 0, width: 600 * scale, height: 800 * scale))
+                }
+                let overlay = CaptureOverlayView(captured: CapturedScreen(
+                    screenFrame: bounds, displayID: 0, cgImage: base, scaleFactor: scale, windowRects: []
+                ), initialMouseLocation: .zero)
+                defer { overlay.releaseHeavyResources() }
+                overlay.setSelectionRectForTesting(selection)
+                overlay.toolbarDidSelectTool(.mosaic)
+                func event(_ type: NSEvent.EventType, _ x: CGFloat) -> NSEvent {
+                    NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: 500), modifierFlags: [], timestamp: 0,
+                        windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                }
+                overlay.mouseDown(with: event(.leftMouseDown, 300))
+                overlay.mouseDragged(with: event(.leftMouseDragged, 800))
+                overlay.mouseUp(with: event(.leftMouseUp, 800))
+                let contents = try require(overlay.committedAnnotationsLayer.contents)
+                let image = contents as! CGImage
+                let layerFrame = overlay.committedAnnotationsLayer.frame.offsetBy(dx: selection.minX, dy: selection.minY)
+                let yTop = Int((layerFrame.maxY - 500) * scale)
+                let dark = readPixelRGBA(from: image, x: Int((400 - layerFrame.minX) * scale), yTop: yTop)
+                let bright = readPixelRGBA(from: image, x: Int((700 - layerFrame.minX) * scale), yTop: yTop)
+                expect(dark.r < 30 && bright.r > 220 && dark.a == 255 && bright.a == 255,
+                       "Screenshot mosaic must sample the image at \(scale)x irrespective of the recording preference")
+            }
+        }
+
+        r.register(.integration, "CaptureOverlayView: emoji placement, move, resize, undo and toolbar drag") {
+            let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let overlay = CaptureOverlayView(captured: CapturedScreen(
+                screenFrame: bounds, displayID: 0,
+                cgImage: makeCanvas(width: 1440, height: 900), scaleFactor: 1, windowRects: []
+            ), initialMouseLocation: .zero)
+            defer { overlay.releaseHeavyResources() }
+            overlay.toolbarDidToggleAnnotationDrag(true)
+            let selection = CGRect(x: 200, y: 300, width: 700, height: 500)
+            overlay.setSelectionRectForTesting(selection)
+            let toolbar = try require(overlay.subviews.compactMap { $0 as? ToolbarView }.first)
+            let emojiButton = try require(findView(in: toolbar, identifier: "toolbar.tool.emoji") as? NSButton)
+            emojiButton.performClick(nil)
+            let heart = try require(findView(in: toolbar, identifier: "toolbar.emoji.❤️") as? NSButton)
+            heart.performClick(nil)
+
+            func event(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            let center = CGPoint(x: 350, y: 450)
+            overlay.mouseDown(with: event(.leftMouseDown, center))
+            overlay.mouseUp(with: event(.leftMouseUp, center))
+            let original = AnnotationItem.emoji(rect: CGRect(x: 328, y: 428, width: 44, height: 44), symbol: "❤️")
+            expectEqual(overlay.currentAnnotations, [original])
+            let movedCenter = CGPoint(x: 420, y: 500)
+            overlay.mouseDown(with: event(.leftMouseDown, center))
+            overlay.mouseDragged(with: event(.leftMouseDragged, movedCenter))
+            overlay.mouseUp(with: event(.leftMouseUp, movedCenter))
+            let moved = original.translated(by: 70, dy: 50)
+            expectEqual(overlay.currentAnnotations, [moved])
+            let handle = CGPoint(x: 442, y: 522)
+            let destination = CGPoint(x: 486, y: 566)
+            overlay.mouseDown(with: event(.leftMouseDown, handle))
+            overlay.mouseDragged(with: event(.leftMouseDragged, destination))
+            overlay.mouseUp(with: event(.leftMouseUp, destination))
+            let resized = moved.adjustingHandle(.rectTopRight, to: destination)
+            expectEqual(overlay.currentAnnotations, [resized])
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations, [moved])
+            overlay.toolbarDidTapRedo()
+            expectEqual(overlay.currentAnnotations, [resized])
+
+            toolbar.layoutSubtreeIfNeeded()
+            let grip = try require(findView(in: toolbar, identifier: "toolbar.dragGrip"))
+            let start = grip.convert(CGPoint(x: grip.bounds.midX, y: grip.bounds.midY), to: overlay)
+            expect(overlay.hitTest(start) === toolbar, "Grip clicks must target the toolbar drag handler")
+            let beforeDrag = toolbar.frame
+            let end = CGPoint(x: start.x + 60, y: start.y + 30)
+            toolbar.mouseDown(with: event(.leftMouseDown, start))
+            toolbar.mouseDragged(with: event(.leftMouseDragged, end))
+            toolbar.mouseUp(with: event(.leftMouseUp, end))
+            expectEqual(toolbar.frame.origin, CGPoint(x: beforeDrag.minX + 60, y: beforeDrag.minY + 30))
+            expectEqual(overlay.currentSelectionRect, selection)
+            let mainBar = try require(findView(in: toolbar, identifier: "toolbar.mainBar"))
+            let mainOrigin = mainBar.convert(CGPoint.zero, to: overlay)
+            emojiButton.performClick(nil)
+            expectEqual(mainBar.convert(CGPoint.zero, to: overlay), mainOrigin,
+                        "Hiding emoji choices must preserve manually positioned main toolbar")
+        }
+
         r.register(.integration, "CaptureOverlayText: editor stays inside selection, soft wraps become durable newlines & empty gestures are rejected") {
             let selection = CGRect(x: 100, y: 100, width: 200, height: 100)
             let nearBottomRight = CaptureOverlayGeometry.textEditorFrame(

@@ -47,7 +47,7 @@ enum ToolbarAndOCRUITests {
             }
             expect(badTooltips.isEmpty, "Toolbar must not advertise removed shortcut tooltips: \(badTooltips)")
 
-            for tool: AnnotationTool in [.none, .rectangle, .line, .mosaic, .solidMask, .text] {
+            for tool: AnnotationTool in [.none, .rectangle, .line, .mosaic, .solidMask, .emoji, .text] {
                 if toolbar.activeTool != tool {
                     toolbar.selectTool(tool)
                 }

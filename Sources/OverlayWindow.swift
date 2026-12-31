@@ -464,7 +464,6 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private let pixelSampler: FastPixelSampler
     private var pixelatedCache: [Int: CGImage] = [:]
-    private var mosaicCacheSolidMode: Bool = false
     private var activeTextView: NSTextView?
     private var activeTextOrigin: CGPoint?
     private var editingTextAnnotationIndex: Int?
@@ -668,17 +667,11 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func ensureMosaicCache(for blockSize: CGFloat) {
         let key = Int(blockSize.rounded())
-        let useSolid = AppSettings.shared.solidMosaicMode
-        if pixelatedCache[key] != nil && mosaicCacheSolidMode == useSolid { return }
-        if mosaicCacheSolidMode != useSolid {
-            pixelatedCache.removeAll()
-            mosaicCacheSolidMode = useSolid
-        }
+        if pixelatedCache[key] != nil { return }
         if let pix = AnnotationRenderer.makePixelatedImage(
             from: captured.cgImage,
             blockSize: blockSize,
-            scaleFactor: captured.scaleFactor,
-            solidRedaction: useSolid
+            scaleFactor: captured.scaleFactor
         ) {
             pixelatedCache[key] = pix
         }
@@ -872,7 +865,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             return max(20, lw * 5)
         case .mosaic(_, let bw, _), .solidMask(_, let bw, _):
             return bw + 8
-        case .text:
+        case .text, .emoji:
             return 12
         }
     }
@@ -1037,8 +1030,13 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
 
     private func drawAnnotationHoverOverlay(for item: AnnotationItem, hoveredHandle: AnnotationHandle?, in ctx: CGContext) {
         ctx.saveGState()
-        if case .text = item {
-            let box = item.boundingRect().insetBy(dx: -4, dy: -2)
+        let selectionBox: CGRect?
+        switch item {
+        case .text: selectionBox = item.boundingRect().insetBy(dx: -4, dy: -2)
+        case .emoji: selectionBox = item.boundingRect()
+        default: selectionBox = nil
+        }
+        if let box = selectionBox {
             let dashed = CGPath(roundedRect: box, cornerWidth: 4, cornerHeight: 4, transform: nil)
             ctx.addPath(dashed)
             ctx.setStrokeColor(weChatGreen.withAlphaComponent(0.85).cgColor)
@@ -1490,6 +1488,21 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
                 clearLiveTextSelection()
                 if activeTool == .text {
                     beginTextEditor(at: pt)
+                } else if activeTool == .emoji {
+                    let size = min(44, rect.width, rect.height)
+                    let origin = CGPoint(x: max(rect.minX, min(pt.x - size / 2, rect.maxX - size)),
+                                         y: max(rect.minY, min(pt.y - size / 2, rect.maxY - size)))
+                    let item = AnnotationItem.emoji(rect: CGRect(origin: origin, size: CGSize(width: size, height: size)),
+                                                    symbol: toolbar.selectedEmoji)
+                    guard item.isMeaningful else { return }
+                    annotations.append(item)
+                    annotationBoundsCache.append(item.boundingRect())
+                    undoStack.append(.add(item))
+                    redoStack.removeAll()
+                    toolbar.setUndoRedoEnabled(canUndo: true, canRedo: false)
+                    hoveredAnnotationIndex = annotations.count - 1
+                    rebuildCommittedAnnotationsLayer()
+                    invalidateInteractiveOverlay()
                 } else if activeTool == .line && style.lineOrientation == .polyline {
                     let start = clampedToSelection(pt)
                     polylineDraftPoints = [start]
@@ -1943,7 +1956,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         var targetPt: CGPoint
         let clampToSelection: Bool
         switch originalItem {
-        case .arrow, .line, .polyline, .rectangle, .ellipse: clampToSelection = true
+        case .arrow, .line, .polyline, .rectangle, .ellipse, .emoji: clampToSelection = true
         default: clampToSelection = false
         }
         targetPt = clampToSelection ? clampedToSelection(pt) : pt
@@ -1977,7 +1990,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             draftAnnotation = .brush(points: [pt], color: style.color, lineWidth: style.lineWidth)
         case .mosaic:
             ensureMosaicCache(for: style.mosaicBlockSize)
-            let brushW = style.mosaicBlockSize * 1.4
+            let brushW = style.mosaicBlockSize * 2
             draftAnnotation = .mosaic(points: [pt], brushWidth: brushW, blockSize: style.mosaicBlockSize)
         case .solidMask:
             let brushW = style.mosaicBlockSize * 1.4
@@ -2571,8 +2584,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
             toolbarSize: toolbar.preferredSize,
             bounds: bounds
         )
-        toolbar.frame = placement.frame
-        toolbar.layoutBars(styleBarBelow: placement.styleBarBelow)
+        toolbar.place(at: placement.frame, styleBarBelow: placement.styleBarBelow)
         toolbar.isHidden = false
         syncWatermarkLayer(allowRasterize: true)
     }

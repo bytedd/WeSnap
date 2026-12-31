@@ -12,6 +12,7 @@ enum AnnotationTool: Equatable {
     case mosaic
     case solidMask
     case text
+    case emoji
 }
 
 enum LineOrientation: Equatable, Sendable {
@@ -82,6 +83,7 @@ enum AnnotationItem: Equatable {
     case mosaic(points: [CGPoint], brushWidth: CGFloat, blockSize: CGFloat)
     case solidMask(points: [CGPoint], brushWidth: CGFloat, color: NSColor)
     case text(origin: CGPoint, text: String, color: NSColor, fontSize: CGFloat)
+    case emoji(rect: CGRect, symbol: String)
 
     /// Whether the gesture produced a visible, editable annotation.
     /// Clicking without dragging must not leave invisible items in undo history or hit-testing.
@@ -104,6 +106,8 @@ enum AnnotationItem: Equatable {
             return !points.isEmpty
         case .text(_, let text, _, _):
             return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .emoji(let rect, let symbol):
+            return !symbol.isEmpty && rect.width >= 2 && rect.height >= 2
         }
     }
 
@@ -153,6 +157,8 @@ enum AnnotationItem: Equatable {
                 brushWidth: brushWidth,
                 color: color
             )
+        case .emoji(let rect, let symbol):
+            return .emoji(rect: rect.offsetBy(dx: dx, dy: dy), symbol: symbol)
         case .text(let origin, let text, let color, let fontSize):
             return .text(
                 origin: CGPoint(x: origin.x + dx, y: origin.y + dy),
@@ -201,7 +207,7 @@ enum AnnotationItem: Equatable {
     /// Bounding rectangle of the annotation in view points (used for text frames and fast hit-test rejection).
     func boundingRect() -> CGRect {
         switch self {
-        case .rectangle(let rect, _, _), .ellipse(let rect, _, _):
+        case .rectangle(let rect, _, _), .ellipse(let rect, _, _), .emoji(let rect, _):
             return rect.standardized
         case .arrow(let start, let end, _, _), .line(let start, let end, _, _, _):
             return CGRect(
@@ -311,6 +317,8 @@ enum AnnotationItem: Equatable {
             }
             return false
 
+        case .emoji(let rect, let symbol):
+            return !symbol.isEmpty && rect.insetBy(dx: -4, dy: -4).contains(point)
         case .text(_, let text, _, _):
             guard !text.isEmpty else { return false }
             return boundingRect().insetBy(dx: -6, dy: -4).contains(point)
@@ -337,7 +345,7 @@ enum AnnotationItem: Equatable {
     /// Interactive handles that support direct-manipulation dragging (rectangle corners, ellipse cardinals, arrow endpoints, text corners).
     func editableHandles() -> [(handle: AnnotationHandle, point: CGPoint)] {
         switch self {
-        case .rectangle(let rawRect, _, _):
+        case .rectangle(let rawRect, _, _), .emoji(let rawRect, _):
             let r = rawRect.standardized
             return [
                 (.rectTopLeft, CGPoint(x: r.minX, y: r.maxY)),
@@ -409,6 +417,30 @@ enum AnnotationItem: Equatable {
                 height: abs(dragPoint.y - anchor.y)
             )
             return .rectangle(rect: updated, color: color, lineWidth: lineWidth)
+
+        case .emoji(let rect, let symbol):
+            let anchor: CGPoint
+            let direction: CGPoint
+            switch handle {
+            case .rectTopLeft:
+                anchor = CGPoint(x: rect.maxX, y: rect.minY)
+                direction = CGPoint(x: -1, y: 1)
+            case .rectTopRight:
+                anchor = CGPoint(x: rect.minX, y: rect.minY)
+                direction = CGPoint(x: 1, y: 1)
+            case .rectBottomRight:
+                anchor = CGPoint(x: rect.minX, y: rect.maxY)
+                direction = CGPoint(x: 1, y: -1)
+            case .rectBottomLeft:
+                anchor = CGPoint(x: rect.maxX, y: rect.maxY)
+                direction = CGPoint(x: -1, y: -1)
+            default: return self
+            }
+            let projected = ((dragPoint.x - anchor.x) * direction.x + (dragPoint.y - anchor.y) * direction.y) / 2
+            let size = max(min(16, rect.width), projected)
+            let origin = CGPoint(x: direction.x < 0 ? anchor.x - size : anchor.x,
+                                 y: direction.y < 0 ? anchor.y - size : anchor.y)
+            return .emoji(rect: CGRect(origin: origin, size: CGSize(width: size, height: size)), symbol: symbol)
 
         case .ellipse(let rawRect, let color, let lineWidth):
             let r = rawRect.standardized
@@ -596,13 +628,12 @@ final class AnnotationRenderer {
         let smallW = max(1, (w + step - 1) / step)
         let smallH = max(1, (h + step - 1) / step)
 
-        var pixels = [UInt8](repeating: 0, count: smallW * smallH * 4)
         guard let smallCtx = CGContext(
-            data: &pixels,
+            data: nil,
             width: smallW,
             height: smallH,
             bitsPerComponent: 8,
-            bytesPerRow: smallW * 4,
+            bytesPerRow: 0,
             space: WeSnapTheme.sRGBColorSpace,
             bitmapInfo: bitmapInfo
         ) else { return nil }
@@ -619,16 +650,17 @@ final class AnnotationRenderer {
         // Anti-Depix hardening: perturb each mosaic block's RGB channels independently with cryptographic random jitter (±22)
         // so deterministic pixel-average dictionary attacks cannot invert obscured text and tiles stay visibly distinct.
         var rng = SystemRandomNumberGenerator()
-        let count = smallW * smallH
-        for idx in 0..<count {
-            let base = idx * 4
-            let jB = Int.random(in: -22...22, using: &rng)
-            let jG = Int.random(in: -22...22, using: &rng)
-            let jR = Int.random(in: -22...22, using: &rng)
-            pixels[base] = UInt8(max(0, min(255, Int(pixels[base]) + jB)))
-            pixels[base + 1] = UInt8(max(0, min(255, Int(pixels[base + 1]) + jG)))
-            pixels[base + 2] = UInt8(max(0, min(255, Int(pixels[base + 2]) + jR)))
-            pixels[base + 3] = 255
+        guard let data = smallCtx.data else { return nil }
+        let pixels = data.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<smallH {
+            for x in 0..<smallW {
+                let offset = y * smallCtx.bytesPerRow + x * 4
+                for channel in 0..<3 {
+                    let jitter = Int.random(in: -22...22, using: &rng)
+                    pixels[offset + channel] = UInt8(clamping: Int(pixels[offset + channel]) + jitter)
+                }
+                pixels[offset + 3] = 255
+            }
         }
         return smallCtx.makeImage()
     }
@@ -779,7 +811,7 @@ final class AnnotationRenderer {
                 : path.copy(strokingWithWidth: brushWidth, lineCap: .round, lineJoin: .round, miterLimit: 2)
             ctx.addPath(stroked)
             ctx.clip()
-            if let pixImage = pixelatedCache[key] ?? pixelatedCache.values.first {
+            if let pixImage = pixelatedCache[key] {
                 ctx.interpolationQuality = .none
                 ctx.draw(pixImage, in: viewBounds)
             } else {
@@ -806,6 +838,22 @@ final class AnnotationRenderer {
                 }
                 ctx.strokePath()
             }
+
+        case .emoji(let rect, let symbol):
+            guard !symbol.isEmpty, rect.width > 0, rect.height > 0 else { return }
+            let font = NSFont(name: "AppleColorEmoji", size: rect.height) ?? NSFont.systemFont(ofSize: rect.height)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font]
+            let glyph = symbol as NSString
+            let measured = glyph.size(withAttributes: attrs)
+            guard measured.width > 0, measured.height > 0 else { return }
+            let scale = min(rect.width / measured.width, rect.height / measured.height)
+            ctx.translateBy(x: rect.midX - measured.width * scale / 2,
+                            y: rect.midY - measured.height * scale / 2)
+            ctx.scaleBy(x: scale, y: scale)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            glyph.draw(at: .zero, withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
 
         case .text(let origin, let text, let color, let fontSize):
             guard !text.isEmpty else { return }
@@ -870,7 +918,7 @@ final class AnnotationRenderer {
         // contains the solid cover. This prevents a block straddling a solid boundary from
         // carrying an average derived from the original protected pixels into visible output.
         var effectivePixelatedCache = pixelatedCache
-        if includeAnnotations, !AppSettings.shared.solidMosaicMode {
+        if includeAnnotations {
             let solidMasks = annotations.filter {
                 if case .solidMask = $0 { return true }
                 return false
@@ -878,19 +926,16 @@ final class AnnotationRenderer {
             let mosaicBlockSizes = Set(annotations.compactMap { item -> Int? in
                 if case .mosaic(_, _, let blockSize) = item { return Int(blockSize.rounded()) }
                 return nil
-            })
-            if !solidMasks.isEmpty, !mosaicBlockSizes.isEmpty,
-               let sanitized = makeSanitizedMosaicSource(
-                   from: baseImage, viewSize: viewSize, solidMasks: solidMasks
-               ) {
-                let fullViewBounds = CGRect(origin: .zero, size: viewSize)
+            }).intersection(pixelatedCache.keys)
+            if !solidMasks.isEmpty, !mosaicBlockSizes.isEmpty {
+                let sanitized = makeSanitizedMosaicSource(
+                    from: baseImage, viewSize: viewSize, solidMasks: solidMasks
+                )
                 for size in mosaicBlockSizes {
-                    effectivePixelatedCache[size] = makePixelatedImage(
-                        from: sanitized,
-                        blockSize: CGFloat(size),
-                        scaleFactor: CGFloat(baseImage.width) / fullViewBounds.width,
-                        solidRedaction: false
-                    )
+                    effectivePixelatedCache[size] = sanitized.flatMap {
+                        makePixelatedImage(from: $0, blockSize: CGFloat(size),
+                                           scaleFactor: CGFloat(baseImage.width) / viewSize.width)
+                    }
                 }
             }
         }

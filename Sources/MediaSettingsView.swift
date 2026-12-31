@@ -495,7 +495,7 @@ struct MediaSettingsView: View {
             Divider().padding(.horizontal, 14)
             settingRow(
                 title: "高安全实心遮罩",
-                subtitle: "将马赛克替换为不透明遮罩，适合敏感信息",
+                subtitle: "录屏时将马赛克替换为不透明遮罩，适合敏感信息",
                 symbol: "checkmark.shield",
                 isOn: Binding(get: { model.solidMosaicMode }, set: { model.setSolidMosaicMode($0) })
             )

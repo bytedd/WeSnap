@@ -214,6 +214,12 @@ final class ToolbarView: NSView {
     private let mainBar = NSView()
     private let mainStack = NSStackView()
     private let styleBar = NSView()
+    private let emojiBar = NSView()
+    private let dragGrip = NSImageView()
+    private var emojiButtons: [NSButton] = []
+    private(set) var selectedEmoji = "😀"
+    private var dragStart: (mouse: CGPoint, origin: CGPoint)?
+    private var manualMainOrigin: CGPoint?
 
     private var toolButtons: [AnnotationTool: ToolbarIconButton] = [:]
     private var dragToggleButton: ToolbarIconButton!
@@ -262,6 +268,7 @@ final class ToolbarView: NSView {
         wantsLayer = true
         setupMainBar()
         setupStyleBar()
+        setupEmojiBar()
         layoutBars(styleBarBelow: true)
     }
 
@@ -291,16 +298,28 @@ final class ToolbarView: NSView {
             stack.bottomAnchor.constraint(equalTo: mainBar.bottomAnchor)
         ])
 
+        dragGrip.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "拖动工具栏")
+        dragGrip.contentTintColor = iconNormalColor
+        dragGrip.toolTip = "按住拖动工具栏"
+        dragGrip.setAccessibilityIdentifier("toolbar.dragGrip")
+        dragGrip.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dragGrip.widthAnchor.constraint(equalToConstant: 18),
+            dragGrip.heightAnchor.constraint(equalToConstant: 30)
+        ])
+        stack.addArrangedSubview(dragGrip)
+
         // Annotation tools (matching WeChat macOS order & crisp light-stroke icons)
         let tools: [(AnnotationTool, String, String, String)] = [
             (.rectangle, "rectangle", "矩形标注", "框选重点区域"),
             (.ellipse, "circle", "椭圆标注", "圈出重点内容"),
             (.arrow, "arrow.up.right", "箭头标注", "绘制指向箭头"),
             (.line, "line.diagonal", "直线 / 折线", "绘制水平直线、垂直直线、自由斜线或连续折线"),
-            (.brush, "pencil", "画笔涂鸦", "自由手绘线条"),
+            (.brush, "scribble", "画笔涂鸦", "自由手绘线条"),
             (.mosaic, "checkerboard.rectangle", "像素马赛克", "涂抹真实像素格马赛克（防 Depix 还原）"),
             (.solidMask, "square.fill", "色块遮罩", "纯色涂抹遮挡敏感信息，支持在下方选色"),
-            (.text, "t.square", "添加文字", "在截图上输入文字说明")
+            (.text, "t.square", "添加文字", "在截图上输入文字说明"),
+            (.emoji, "face.smiling", "添加表情", "选择表情后点击截图放置，拖动表情或四角调整位置和大小")
         ]
 
         for (tool, symbol, title, detail) in tools {
@@ -506,6 +525,53 @@ final class ToolbarView: NSView {
         refreshStyleSelection()
     }
 
+    private func setupEmojiBar() {
+        applyCardStyle(to: emojiBar)
+        emojiBar.setAccessibilityIdentifier("toolbar.emojiBar")
+        addSubview(emojiBar)
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        emojiBar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: emojiBar.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: emojiBar.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: emojiBar.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: emojiBar.bottomAnchor)
+        ])
+        for symbol in ["😀", "😂", "😍", "😎", "🤔", "😭", "😡", "👍", "❤️", "🎉", "🔥", "✅"] {
+            let button = NSButton(title: symbol, target: self, action: #selector(emojiClicked(_:)))
+            button.isBordered = false
+            button.font = NSFont.systemFont(ofSize: 23)
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 7
+            button.setAccessibilityIdentifier("toolbar.emoji.\(symbol)")
+            button.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                button.widthAnchor.constraint(equalToConstant: 32),
+                button.heightAnchor.constraint(equalToConstant: 32)
+            ])
+            emojiButtons.append(button)
+            stack.addArrangedSubview(button)
+        }
+        refreshEmojiSelection()
+    }
+
+    @objc private func emojiClicked(_ sender: NSButton) {
+        selectedEmoji = sender.title
+        refreshEmojiSelection()
+    }
+
+    private func refreshEmojiSelection() {
+        for button in emojiButtons {
+            button.layer?.backgroundColor = (button.title == selectedEmoji
+                ? weChatGreen.withAlphaComponent(0.15) : NSColor.clear).cgColor
+        }
+    }
+
     func layoutBars(styleBarBelow: Bool) {
         let totalW = preferredSize.width
         let styleW: CGFloat
@@ -513,22 +579,72 @@ final class ToolbarView: NSView {
             styleW = 132
         } else if activeTool == .line {
             styleW = 502
+        } else if activeTool == .emoji {
+            styleW = 448
         } else {
             styleW = 336
         }
+        styleBar.isHidden = !showsStyleBar || activeTool == .emoji
+        emojiBar.isHidden = activeTool != .emoji
         if showsStyleBar {
-            styleBar.isHidden = false
-            if styleBarBelow {
-                mainBar.frame = NSRect(x: 0, y: styleHeight + gap, width: totalW, height: mainHeight)
-                styleBar.frame = NSRect(x: 0, y: 0, width: styleW, height: styleHeight)
-            } else {
-                mainBar.frame = NSRect(x: 0, y: 0, width: totalW, height: mainHeight)
-                styleBar.frame = NSRect(x: 0, y: mainHeight + gap, width: styleW, height: styleHeight)
-            }
+            let mainY = styleBarBelow ? styleHeight + gap : 0
+            let styleY = styleBarBelow ? 0 : mainHeight + gap
+            mainBar.frame = NSRect(x: 0, y: mainY, width: totalW, height: mainHeight)
+            let styleFrame = NSRect(x: 0, y: styleY, width: styleW, height: styleHeight)
+            styleBar.frame = styleFrame
+            emojiBar.frame = styleFrame
         } else {
-            styleBar.isHidden = true
             mainBar.frame = NSRect(x: 0, y: 0, width: totalW, height: mainHeight)
         }
+    }
+
+    /// Preserve the main bar's position when opening or closing its options after a manual drag.
+    func place(at defaultFrame: CGRect, styleBarBelow defaultStyleBelow: Bool) {
+        let below = manualMainOrigin.map { $0.y - styleHeight - gap >= (superview?.bounds.minY ?? 0) }
+            ?? defaultStyleBelow
+        frame = defaultFrame
+        layoutBars(styleBarBelow: below)
+        if let origin = manualMainOrigin {
+            setFrameOrigin(clampedOrigin(CGPoint(x: origin.x, y: origin.y - mainBar.frame.minY)))
+        }
+    }
+
+    private func clampedOrigin(_ origin: CGPoint) -> CGPoint {
+        guard let bounds = superview?.bounds else { return origin }
+        return CGPoint(x: max(bounds.minX, min(origin.x, bounds.maxX - frame.width)),
+                       y: max(bounds.minY, min(origin.y, bounds.maxY - frame.height)))
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit is NSButton ? hit : self
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(convert(dragGrip.bounds, from: dragGrip), cursor: .openHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        tooltipController.cancelAndHide()
+        dragStart = (event.locationInWindow, frame.origin)
+        NSCursor.closedHand.set()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart else { return }
+        let mouse = event.locationInWindow
+        let origin = clampedOrigin(CGPoint(x: start.origin.x + mouse.x - start.mouse.x,
+                                           y: start.origin.y + mouse.y - start.mouse.y))
+        setFrameOrigin(origin)
+        manualMainOrigin = CGPoint(x: origin.x, y: origin.y + mainBar.frame.minY)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+        NSCursor.arrow.set()
     }
 
     func setUndoRedoEnabled(canUndo: Bool, canRedo: Bool) {
@@ -784,6 +900,7 @@ final class ToolbarView: NSView {
         case .solidMask: return 6
         case .text: return 7
         case .line: return 8
+        case .emoji: return 9
         }
     }
 
@@ -797,6 +914,7 @@ final class ToolbarView: NSView {
         case 6: return .solidMask
         case 7: return .text
         case 8: return .line
+        case 9: return .emoji
         default: return .none
         }
     }
