@@ -84,9 +84,36 @@ struct RecordingMaskRegion {
     }
 }
 
+/// Session-only snapshot of the two independent defaults. GIF never carries audio.
+struct RecordingAudioSelection: Equatable {
+    let system: Bool
+    let microphone: Bool
+
+    static let silent = RecordingAudioSelection(system: false, microphone: false)
+    static let systemOnly = RecordingAudioSelection(system: true, microphone: false)
+    static let microphoneOnly = RecordingAudioSelection(system: false, microphone: true)
+    static let both = RecordingAudioSelection(system: true, microphone: true)
+    static let all: [RecordingAudioSelection] = [.silent, .systemOnly, .microphoneOnly, .both]
+
+    var summary: String {
+        switch (system, microphone) {
+        case (true, true): return "系统＋麦克风"
+        case (true, false): return "系统声音"
+        case (false, true): return "麦克风"
+        case (false, false): return "静音"
+        }
+    }
+}
+
 struct RecordingOptions {
     let format: RecordingFormat
     let captureSystemAudio: Bool
+    let captureMicrophone: Bool
+    let microphoneDeviceID: String?
+
+    var audioSelection: RecordingAudioSelection {
+        RecordingAudioSelection(system: captureSystemAudio, microphone: captureMicrophone)
+    }
     /// Normalized mask regions (0...1, AppKit bottom-left origin) inside the recording rect.
     let maskRegions: [RecordingMaskRegion]
     /// Selection-local non-mask annotations (rectangle, ellipse, arrow, brush, text, emoji) preserved from capture.
@@ -101,6 +128,8 @@ struct RecordingOptions {
     init(
         format: RecordingFormat,
         captureSystemAudio: Bool,
+        captureMicrophone: Bool = false,
+        microphoneDeviceID: String? = nil,
         maskRegions: [RecordingMaskRegion],
         overlayAnnotations: [AnnotationItem] = [],
         selectionSize: CGSize = .zero,
@@ -108,7 +137,9 @@ struct RecordingOptions {
         watermarkOverride: WatermarkSessionOverride?
     ) {
         self.format = format
-        self.captureSystemAudio = captureSystemAudio
+        self.captureSystemAudio = format == .mp4 && captureSystemAudio
+        self.captureMicrophone = format == .mp4 && captureMicrophone
+        self.microphoneDeviceID = self.captureMicrophone ? microphoneDeviceID : nil
         self.maskRegions = maskRegions
         self.overlayAnnotations = overlayAnnotations
         self.selectionSize = selectionSize
@@ -120,13 +151,17 @@ struct RecordingOptions {
     init(
         format: RecordingFormat,
         captureSystemAudio: Bool,
+        captureMicrophone: Bool = false,
+        microphoneDeviceID: String? = nil,
         mosaicRectsNormalized: [CGRect],
         solidRedaction: Bool,
         watermarkConfig: WatermarkConfig,
         watermarkOverride: WatermarkSessionOverride?
     ) {
         self.format = format
-        self.captureSystemAudio = captureSystemAudio
+        self.captureSystemAudio = format == .mp4 && captureSystemAudio
+        self.captureMicrophone = format == .mp4 && captureMicrophone
+        self.microphoneDeviceID = self.captureMicrophone ? microphoneDeviceID : nil
         self.maskRegions = mosaicRectsNormalized.map {
             RecordingMaskRegion(rectNormalized: $0, isSolid: solidRedaction)
         }
@@ -248,6 +283,7 @@ enum RecordingStartError: LocalizedError, Equatable {
     case alreadyRecording
     case insufficientDiskSpace(availableBytes: Int64?)
     case invalidSelection
+    case microphonePermissionDenied
 
     var errorDescription: String? {
         switch self {
@@ -258,6 +294,8 @@ enum RecordingStartError: LocalizedError, Equatable {
             return "临时目录可用空间不足：至少需要 256 MB，当前可用 \(available)。请释放磁盘空间后重试。"
         case .invalidSelection:
             return "录制选区至少需要 16×16 点，请重新框选。"
+        case .microphonePermissionDenied:
+            return MicrophoneCapture.permissionMessage
         }
     }
 }

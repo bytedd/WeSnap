@@ -54,7 +54,7 @@ final class RecordingOverlayPresenter {
 
         // 2. Enlarged floating control bar outside the recording area
         let isGIF = (options.format == .gif)
-        let hudW: CGFloat = isGIF ? 446 : 448
+        let hudW: CGFloat = isGIF ? 446 : 474
         let hudH: CGFloat = 58
         self.hudCardWidth = hudW
         let margin: CGFloat = 12
@@ -119,18 +119,22 @@ final class RecordingOverlayPresenter {
             stack.alignment = .centerY
             stack.translatesAutoresizingMaskIntoConstraints = false
 
-            let tintColor = NSColor(srgbRed: 0.36, green: 0.39, blue: 0.45, alpha: 1.0)
-            let symbolName = options.captureSystemAudio ? "speaker.wave.2.fill" : "speaker.slash.fill"
-            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
-                let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-                let iv = NSImageView(image: sym.withSymbolConfiguration(cfg) ?? sym)
-                iv.contentTintColor = tintColor
-                stack.addArrangedSubview(iv)
+            let sources: [(enabled: Bool, onSymbol: String, offSymbol: String, title: String)] = [
+                (options.captureSystemAudio, "speaker.wave.2.fill", "speaker.slash.fill", "系统声音"),
+                (options.captureMicrophone, "mic.fill", "mic.slash.fill", "麦克风")
+            ]
+            for source in sources {
+                let status = source.enabled ? "已启用（本次录制锁定）" : "已关闭"
+                if let sym = NSImage(systemSymbolName: source.enabled ? source.onSymbol : source.offSymbol,
+                                     accessibilityDescription: "\(source.title)：\(status)") {
+                    let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+                    let iv = NSImageView(image: sym.withSymbolConfiguration(cfg) ?? sym)
+                    iv.contentTintColor = source.enabled ? WeSnapTheme.green : WeSnapTheme.textSecondary
+                    iv.toolTip = "\(source.title)：\(status)"
+                    iv.setAccessibilityLabel(iv.toolTip)
+                    stack.addArrangedSubview(iv)
+                }
             }
-            let aLbl = NSTextField(labelWithString: options.captureSystemAudio ? "有声" : "静音")
-            aLbl.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-            aLbl.textColor = tintColor
-            stack.addArrangedSubview(aLbl)
             audioView = stack
         }
 
