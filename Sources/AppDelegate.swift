@@ -49,6 +49,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self, selector: #selector(statusWatermarkConfigDidChange),
             name: AppSettings.watermarkConfigDidChangeNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(statusCaptureCompletionDidChange),
+            name: AppSettings.captureCompletionDidChangeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(statusWatermarkConfigDidChange),
+            name: AppSettings.recordingAudioDidChangeNotification, object: nil
+        )
         AppSettings.shared.onMenuBarVisibilityChanged = { [weak self] visible in
             self?.setMenuBarVisible(visible)
         }
@@ -215,6 +223,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc nonisolated private func statusWatermarkConfigDidChange() {
         Task { @MainActor [weak self] in self?.menuPanelModel.refresh() }
+    }
+
+    @objc nonisolated private func statusCaptureCompletionDidChange() {
+        Task { @MainActor [weak self] in self?.menuPanelModel.refreshCaptureCompletion() }
     }
 
     @objc private func toggleStatusPanel() {

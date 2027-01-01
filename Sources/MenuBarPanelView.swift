@@ -8,6 +8,10 @@ final class MenuBarPanelModel: ObservableObject {
     @Published private(set) var shortcutLabel = "未设置"
     @Published private(set) var watermarkEnabled = false
     @Published private(set) var enabledFormatCount = 0
+    @Published private(set) var doubleClickCompletesCapture = true
+    @Published private(set) var returnCompletesCapture = true
+    @Published private(set) var recordSystemAudio = false
+    @Published private(set) var recordMicrophone = false
     private var watermarkPolicy = WatermarkTogglePolicy()
 
     init() {
@@ -25,7 +29,10 @@ final class MenuBarPanelModel: ObservableObject {
 
     func refresh() {
         shortcutLabel = HotKeyManager.shared.currentCombo?.displayString ?? "未设置"
+        refreshCaptureCompletion()
         let config = AppSettings.shared.watermarkConfig
+        recordSystemAudio = AppSettings.shared.recordSystemAudio
+        recordMicrophone = AppSettings.shared.recordMicrophone
         if let saved = AppSettings.shared.rememberedWatermarkFormatMask {
             watermarkPolicy = WatermarkTogglePolicy(
                 savedFormatMask: (saved.screenshot, saved.gif, saved.video)
@@ -35,6 +42,36 @@ final class MenuBarPanelModel: ObservableObject {
         }
         watermarkEnabled = config.isAnyEnabled
         enabledFormatCount = [config.enabledForScreenshot, config.enabledForGIF, config.enabledForVideo].filter { $0 }.count
+    }
+
+    func refreshCaptureCompletion() {
+        let settings = AppSettings.shared
+        if doubleClickCompletesCapture != settings.doubleClickCompletesCapture {
+            doubleClickCompletesCapture = settings.doubleClickCompletesCapture
+        }
+        if returnCompletesCapture != settings.returnCompletesCapture {
+            returnCompletesCapture = settings.returnCompletesCapture
+        }
+    }
+
+    func setDoubleClickCompletesCapture(_ enabled: Bool) {
+        AppSettings.shared.doubleClickCompletesCapture = enabled
+        refreshCaptureCompletion()
+    }
+
+    func setReturnCompletesCapture(_ enabled: Bool) {
+        AppSettings.shared.returnCompletesCapture = enabled
+        refreshCaptureCompletion()
+    }
+
+    func setRecordSystemAudio(_ enabled: Bool) {
+        AppSettings.shared.recordSystemAudio = enabled
+        recordSystemAudio = enabled
+    }
+
+    func setRecordMicrophone(_ enabled: Bool) {
+        AppSettings.shared.recordMicrophone = enabled
+        recordMicrophone = enabled
     }
 
     func setWatermarkEnabled(_ enabled: Bool) {
@@ -85,9 +122,10 @@ struct MenuBarPanelView: View {
             MenuPanelAction(title: "展开主界面", symbol: "gearshape",
                             action: { model.onOpenPreferences?() })
                 .accessibilityIdentifier("menu.preferences")
-            MenuPanelAction(title: "截图快捷键", symbol: "command", detail: model.shortcutLabel,
-                            action: { model.onOpenPreferences?() })
-                .accessibilityIdentifier("menu.shortcut")
+            quickToggle(title: "双击完成截图", symbol: "cursorarrow.click.2", id: "menu.captureCompletion.doubleClick",
+                                    isOn: Binding(get: { model.doubleClickCompletesCapture }, set: { model.setDoubleClickCompletesCapture($0) }))
+            quickToggle(title: "回车完成截图", symbol: "return", id: "menu.captureCompletion.return",
+                                    isOn: Binding(get: { model.returnCompletesCapture }, set: { model.setReturnCompletesCapture($0) }))
 
             Divider().padding(.horizontal, 5)
 
@@ -113,6 +151,16 @@ struct MenuBarPanelView: View {
             .padding(.vertical, 6)
 
             Divider().padding(.horizontal, 5)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("MP4 音频 · \(RecordingAudioSelection(system: model.recordSystemAudio, microphone: model.recordMicrophone).summary)")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                quickToggle(title: "系统声音", symbol: "speaker.wave.2", id: "menu.recordSystemAudio", isOn: Binding(get: { model.recordSystemAudio }, set: { model.setRecordSystemAudio($0) }))
+                quickToggle(title: "麦克风", symbol: "mic", id: "menu.recordMicrophone", isOn: Binding(get: { model.recordMicrophone }, set: { model.setRecordMicrophone($0) }))
+            }
+            Divider().padding(.horizontal, 5)
             MenuPanelAction(title: "屏幕录制权限设置", symbol: "checkmark.shield",
                             action: { model.onOpenPermissions?() })
                 .accessibilityIdentifier("menu.permissions")
@@ -126,6 +174,26 @@ struct MenuBarPanelView: View {
         .foregroundStyle(primary)
         .tint(green)
         .environment(\.colorScheme, .light)
+    }
+
+    private func quickToggle(title: String, symbol: String, id: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 19)
+                .foregroundStyle(isOn.wrappedValue ? green : secondary)
+                .accessibilityHidden(true)
+            Text(title).font(.system(size: 12, weight: .medium))
+            Spacer(minLength: 6)
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityLabel(Text(title))
+                .accessibilityIdentifier(id)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 25)
     }
 }
 

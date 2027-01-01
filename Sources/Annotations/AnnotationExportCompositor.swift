@@ -94,7 +94,7 @@ extension AnnotationRenderer {
         return ctx.makeImage()
     }
 
-    /// Pre-renders selection-local non-mask annotations (rectangle, ellipse, arrow, brush, text, emoji)
+    /// Pre-renders selection-local non-mask annotations (rectangle, ellipse, arrow, brush, text, emoji, image)
     /// into a tight premultiplied BGRA ROI overlay for zero-overhead per-frame compositing during GIF/MP4 recording.
     /// Computes the analytical union of item bounds first to avoid allocating a full 4K 33 MB staging buffer.
     static func makeOverlayBGRA(

@@ -85,6 +85,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
+    private var microphone: MicrophoneCapture?
+    // All mixer access is confined to sampleQueue, including stop-time flush.
+    private var audioMixer: RecordingAudioMixer?
     private var tempMP4URL: URL?
     private var sessionStarted = false
     private var mp4WriterFailed = false
@@ -94,6 +97,11 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     private let stateLock = NSLock()
     private var _isStopping = false
     private var _fatalRecordingErrorMessage: String?
+    private var _lastMicSampleUptime: TimeInterval?
+    private var lastMicSampleUptime: TimeInterval? {
+        get { stateLock.withLock { _lastMicSampleUptime } }
+        set { stateLock.withLock { _lastMicSampleUptime = newValue } }
+    }
     private var isStopping: Bool {
         get { stateLock.withLock { _isStopping } }
         set { stateLock.withLock { _isStopping = newValue } }
@@ -279,7 +287,28 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 if isGIF {
                     self.gifEncoder = GIFRecordingEncoder(fps: 12.0, maxDurationSeconds: Double(Self.gifMaxDurationSeconds))
                 } else {
-                    try self.setupMP4Writer(width: cfg.width, height: cfg.height, includeAudio: cfg.capturesAudio)
+                    try self.setupMP4Writer(width: cfg.width, height: cfg.height, includeAudio: cfg.capturesAudio || options.captureMicrophone)
+                }
+
+                if options.captureMicrophone {
+                    guard await MicrophoneCapture.requestPermission() else {
+                        throw MicrophoneCapture.error(MicrophoneCapture.permissionMessage)
+                    }
+                    if self.isStopping {
+                        await self.finalizeCancelledStartup(streamToStop: nil)
+                        return
+                    }
+                    let mic = MicrophoneCapture(sampleQueue: self.sampleQueue, handleSample: { [weak self] buffer, pts in
+                        self?.receiveMixedAudio(buffer, pts: pts, source: .microphone)
+                    }, handleError: { [weak self] message in
+                        Task { @MainActor [weak self] in self?.stopForMicrophoneFailure(message) }
+                    })
+                    self.microphone = mic
+                    try await mic.start(deviceID: options.microphoneDeviceID)
+                    if self.isStopping {
+                        await self.finalizeCancelledStartup(streamToStop: nil)
+                        return
+                    }
                 }
 
                 let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
@@ -307,10 +336,11 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 self.startTime = ProcessInfo.processInfo.systemUptime
                 self.startTimer()
             } catch {
-                let shouldReportFailure = !self.isStopping
+                let shouldReportFailure = !self.isStopping || self.fatalRecordingErrorMessage != nil
                 self.isStopping = true
                 self.sessionState = .stopping
                 self.stream = nil
+                await self.stopMicrophone()
                 self.sampleQueue.async { [weak self] in
                     self?.assetWriter?.cancelWriting()
                     self?.gifEncoder?.clear()
@@ -326,7 +356,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                         if shouldReportFailure {
                             RecordingSaveCoordinator.presentError(
                                 title: "\(self.options.format.displayName) 录制启动失败",
-                                message: "\(error.localizedDescription)\n\n本次未生成录制文件。"
+                                message: "\(self.fatalRecordingErrorMessage ?? error.localizedDescription)\n\n本次未生成录制文件。"
                             )
                         }
                     }
@@ -336,7 +366,26 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     @MainActor
+    private func stopMicrophone() async {
+        if let microphone { await microphone.stop() }
+        microphone = nil
+    }
+
+    @MainActor
+    private func stopForMicrophoneFailure(_ message: String) {
+        guard !isStopping else { return }
+        if sessionState == .running {
+            interruptionReason = message
+            stopAndSaveClicked()
+        } else {
+            fatalRecordingErrorMessage = message
+            cancelRecording()
+        }
+    }
+
+    @MainActor
     private func finalizeCancelledStartup(streamToStop: SCStream?) async {
+        await stopMicrophone()
         if let s = streamToStop {
             try? await Self.stopStream(s)
             try? s.removeStreamOutput(self, type: .screen)
@@ -354,6 +403,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 self.sessionState = .idle
                 if Self.activeController === self {
                     Self.activeController = nil
+                }
+                if let message = self.fatalRecordingErrorMessage {
+                    RecordingSaveCoordinator.presentError(title: "录制启动失败", message: message)
                 }
             }
         }
@@ -403,7 +455,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             aInput.expectsMediaDataInRealTime = true
             guard writer.canAdd(aInput) else {
-                throw NSError(domain: "WeSnap.Recording", code: -11, userInfo: [NSLocalizedDescriptionKey: "无法添加系统音频轨道"])
+                throw NSError(domain: "WeSnap.Recording", code: -11, userInfo: [NSLocalizedDescriptionKey: "无法添加音频轨道"])
             }
             writer.add(aInput)
             self.audioInput = aInput
@@ -434,6 +486,57 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
+    /// Normalize the ScreenCaptureKit stream clock to the same host clock used
+    /// by AVCaptureSession. The writer's video and mixed audio PTS then match.
+    private func recordingPTS(_ buffer: CMSampleBuffer, stream: SCStream) -> CMTime {
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+        guard options.captureMicrophone else { return pts }
+        guard let clock = stream.synchronizationClock else { return .invalid }
+        return CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
+    }
+
+    private func receiveMixedAudio(_ buffer: CMSampleBuffer, pts: CMTime, source: RecordingAudioSource) {
+        guard !isStopping, !mp4WriterFailed, sessionStarted, CMSampleBufferDataIsReady(buffer),
+              let writer = assetWriter, writer.status == .writing else { return }
+        guard let index = audioMixer?.frameIndex(for: pts),
+              let cursor = audioMixer?.nextFrame,
+              let samples = RecordingAudioMixer.stereoSamples(from: buffer),
+              audioMixer?.append(samples, source: source, startFrame: index) == true else {
+            // Keep the recording already produced rather than discarding valid video
+            // because a microphone format changed or an audio clock stalled.
+            Task { @MainActor [weak self] in
+                self?.stopForMicrophoneFailure("音频采集格式或时间戳异常，录制已自动停止。")
+            }
+            return
+        }
+        if source == .microphone, index + Int64(samples.count / 2) > cursor {
+            lastMicSampleUptime = ProcessInfo.processInfo.systemUptime
+        }
+        flushMixedAudio(finishing: false)
+    }
+
+    private func flushMixedAudio(finishing: Bool, finalLimit: Int64? = nil) {
+        guard let writer = assetWriter, writer.status == .writing, let input = audioInput,
+              let mixerLimit = finishing ? audioMixer?.latestFrame : audioMixer?.readyThrough else { return }
+        let limit = min(mixerLimit, finalLimit ?? mixerLimit)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.5
+        while !mp4WriterFailed, let cursor = audioMixer?.nextFrame, cursor < limit {
+            if !input.isReadyForMoreMediaData {
+                guard finishing, ProcessInfo.processInfo.systemUptime < deadline, writer.status == .writing else { return }
+                Thread.sleep(forTimeInterval: 0.005)
+                continue
+            }
+            guard let block = audioMixer?.takeBlock(through: limit, finishing: finishing) else { return }
+            guard timestampGate.shouldAcceptAudio(pts: block.pts),
+                  let buffer = RecordingAudioMixer.makeSampleBuffer(samples: block.samples, pts: block.pts),
+                  input.append(buffer) else {
+                failMP4Writer(writer, "混合音频写入失败，本次录制无法继续")
+                return
+            }
+            timestampGate.recordAppendedAudio(pts: block.pts, duration: CMTime(value: Int64(block.samples.count / 2), timescale: RecordingAudioMixer.sampleRate))
+        }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !isStopping, CMSampleBufferDataIsReady(sampleBuffer) else { return }
         if options.format == .mp4, let writer = assetWriter, writer.status == .failed {
@@ -442,6 +545,10 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         }
 
         if type == .audio {
+            if options.captureMicrophone {
+                receiveMixedAudio(sampleBuffer, pts: recordingPTS(sampleBuffer, stream: stream), source: .system)
+                return
+            }
             guard !mp4WriterFailed, sessionStarted,
                   let writer = assetWriter, writer.status == .writing,
                   let aInput = audioInput, aInput.isReadyForMoreMediaData else { return }
@@ -471,8 +578,13 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         }
 
         guard !mp4WriterFailed, let writer = assetWriter, let vInput = videoInput, let adaptor = pixelBufferAdaptor else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard pts.isValid, pts.isNumeric else { return }
+        let pts = recordingPTS(sampleBuffer, stream: stream)
+        guard pts.isValid, pts.isNumeric else {
+            if options.captureMicrophone {
+                Task { @MainActor [weak self] in self?.stopForMicrophoneFailure("无法同步屏幕与麦克风录制时间戳。") }
+            }
+            return
+        }
 
         if !sessionStarted {
             guard writer.status == .unknown else {
@@ -487,6 +599,9 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
             sessionStarted = true
             firstVideoUptime = ProcessInfo.processInfo.systemUptime
             timestampGate.beginSession(at: pts)
+            if options.captureMicrophone {
+                audioMixer = RecordingAudioMixer(origin: pts, includeSystem: options.captureSystemAudio)
+            }
         }
         guard writer.status == .writing, vInput.isReadyForMoreMediaData else {
             if writer.status != .writing, writer.status != .unknown {
@@ -622,7 +737,10 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     isGIF: isGIF,
                     gifMaxSeconds: Self.gifMaxDurationSeconds
                 )
-                if Self.shouldStopForDuration(format: self.options.format, elapsed: elapsedSeconds) {
+                if self.options.captureMicrophone,
+                   now - (self.lastMicSampleUptime ?? self.startTime) > 3 {
+                    self.stopForMicrophoneFailure("超过 3 秒未收到麦克风数据，已停止录制并保留已录内容。")
+                } else if Self.shouldStopForDuration(format: self.options.format, elapsed: elapsedSeconds) {
                     self.stopAndSaveClicked()
                 } else if now >= self.nextDiskCheck, !self.diskCheckInFlight {
                     self.nextDiskCheck = now + 1.0
@@ -661,6 +779,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         let elapsed = max(0, stopUptime - startTime)
 
         Task {
+            await stopMicrophone()
             if let s = stream {
                 try? await Self.stopStream(s)
                 try? s.removeStreamOutput(self, type: .screen)
@@ -681,13 +800,23 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                     return
                 }
 
+                let videoElapsed = self.firstVideoUptime.map { max(0, stopUptime - $0) } ?? elapsed
+                var truncatedAudioTail = false
+                if self.options.captureMicrophone {
+                    let limit = Int64((videoElapsed * Double(RecordingAudioMixer.sampleRate)).rounded())
+                    self.flushMixedAudio(finishing: true, finalLimit: limit)
+                    if let mixer = self.audioMixer {
+                        truncatedAudioTail = mixer.nextFrame < min(mixer.latestFrame, limit)
+                    }
+                }
+                let audioTailIssue = truncatedAudioTail
+                self.audioMixer = nil
                 let fatalMessage = self.fatalRecordingErrorMessage
                 let hasAppendedVideo = self.timestampGate.lastVideoPTS.isValid
                 if fatalMessage == nil, self.sessionStarted, hasAppendedVideo,
                    let writer = self.assetWriter, writer.status == .writing {
                     self.videoInput?.markAsFinished()
                     self.audioInput?.markAsFinished()
-                    let videoElapsed = self.firstVideoUptime.map { max(0, stopUptime - $0) } ?? elapsed
                     let endPTS = self.timestampGate.finalEndPTS(elapsedSeconds: videoElapsed)
                     if endPTS.isValid {
                         writer.endSession(atSourceTime: endPTS)
@@ -701,6 +830,13 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                         let writerError = writerBox.writer.error?.localizedDescription
                         Task { @MainActor in
                             if succeeded {
+                                if self.options.captureMicrophone, self.interruptionReason == nil {
+                                    if self.lastMicSampleUptime == nil {
+                                        self.interruptionReason = "本次没有收到麦克风数据，请检查所选输入设备与权限。"
+                                    } else if audioTailIssue {
+                                        self.interruptionReason = "音频编码器未能及时写完尾部音频，已保留可恢复的视频。"
+                                    }
+                                }
                                 self.sessionState = .exporting
                                 self.presentSavePanelForMP4()
                             } else {
@@ -760,6 +896,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
 
         let fatalMessage = fatalRecordingErrorMessage
         Task {
+            await stopMicrophone()
             if let s = stream {
                 try? await Self.stopStream(s)
                 try? s.removeStreamOutput(self, type: .screen)
@@ -771,6 +908,7 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
                 controller.assetWriter?.cancelWriting()
                 controller.gifEncoder?.clear()
                 controller.releaseVideoFrameBuffers()
+                controller.audioMixer = nil
                 Task { @MainActor in
                     controller.cleanupTempFiles()
                     controller.sessionState = .idle
@@ -795,6 +933,8 @@ final class ScreenRecordingController: NSObject, SCStreamOutput, SCStreamDelegat
         durationTimer?.invalidate()
         durationTimer = nil
         presenter.teardown()
+        if let microphone { Task { await microphone.stop() } }
+        microphone = nil
         gifEncoder?.clear()
         cleanupTempFiles()
         sessionState = .idle

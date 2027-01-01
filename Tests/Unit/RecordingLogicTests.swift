@@ -7,6 +7,73 @@ enum RecordingLogicTests {
     static func registerAll() {
         let r = TestRunner.shared
 
+        r.register(.unit, "Recording audio: four independent source combinations and GIF always silent") {
+            expectEqual(RecordingAudioSelection.all.count, 4)
+            for selection in RecordingAudioSelection.all {
+                let options = RecordingOptions(format: .mp4, captureSystemAudio: selection.system,
+                    captureMicrophone: selection.microphone, microphoneDeviceID: "example", maskRegions: [],
+                    watermarkConfig: .default, watermarkOverride: nil)
+                expectEqual(options.audioSelection, selection)
+                expectEqual(options.microphoneDeviceID, selection.microphone ? "example" : nil)
+                let gif = RecordingOptions(format: .gif, captureSystemAudio: selection.system,
+                    captureMicrophone: selection.microphone, microphoneDeviceID: "example", maskRegions: [],
+                    watermarkConfig: .default, watermarkOverride: nil)
+                expectEqual(gif.audioSelection, .silent)
+                expect(gif.microphoneDeviceID == nil)
+            }
+        }
+
+        r.register(.unit, "Recording audio mixer: overlap, pre-session trim, monotonic PCM and bounded lag") {
+            let origin = CMTime(value: 10, timescale: 1)
+            var mixer = RecordingAudioMixer(origin: origin, includeSystem: true)
+            let n = RecordingAudioMixer.blockFrames
+            expect(mixer.append([Float](repeating: 0.5, count: (n + 2) * 2), source: .system, startFrame: -2))
+            expectEqual(mixer.readyThrough, 0)
+            expect(mixer.append([Float](repeating: 0.25, count: n * 2), source: .microphone, startFrame: 0))
+            let ready = mixer.readyThrough
+            let mixed = try require(mixer.takeBlock(through: ready))
+            expectEqual(CMTimeCompare(mixed.pts, origin), 0)
+            expectEqual(mixed.samples.count, n * 2)
+            expect(mixed.samples.allSatisfy { abs($0 - 0.375) < 0.0001 })
+            let buffer = try require(RecordingAudioMixer.makeSampleBuffer(samples: mixed.samples, pts: mixed.pts))
+            let decoded = try require(RecordingAudioMixer.stereoSamples(from: buffer))
+            expectEqual(decoded.count, n * 2)
+            expect(decoded.allSatisfy { abs($0 - 0.375) < 0.0001 })
+            expectEqual(mixer.frameIndex(for: CMTimeAdd(origin, CMTime(value: Int64(n), timescale: 48_000))), Int64(n))
+            let oversized = RecordingAudioMixer.capacityFrames + n + 1
+            expect(!mixer.append([0.5, 0.5], source: .microphone, startFrame: Int64(oversized)),
+                   "Writer lag must fail boundedly, not grow memory")
+            // Mic-only mode preserves amplitude and supports a partial final block.
+            var micOnly = RecordingAudioMixer(origin: origin, includeSystem: false)
+            expect(micOnly.append([0.75, -0.25, 0.5, -0.5], source: .microphone, startFrame: 0))
+            let micReady = micOnly.readyThrough
+            let partial = try require(micOnly.takeBlock(through: micReady, finishing: true))
+            expectEqual(partial.samples, [0.75, -0.25, 0.5, -0.5])
+            expectEqual(micOnly.nextFrame, 2)
+            // A missing/late mic must not grow queues or overwrite previously emitted audio.
+            var delayed = RecordingAudioMixer(origin: origin, includeSystem: true)
+            let skew = RecordingAudioMixer.maximumWaitFrames
+            let leading = skew + n
+            expect(delayed.append([Float](repeating: 0.8, count: leading * 2), source: .system, startFrame: 0))
+            expectEqual(delayed.readyThrough, Int64(n))
+            let firstLimit = delayed.readyThrough
+            let first = try require(delayed.takeBlock(through: firstLimit))
+            expect(first.samples.allSatisfy { abs($0 - 0.4) < 0.0001 })
+            expect(delayed.append([Float](repeating: 1, count: n * 2), source: .microphone, startFrame: 0))
+            expectEqual(delayed.nextFrame, Int64(n), "Old microphone frames cannot regress the cursor")
+            // Sustain many ring wraps to ensure no stale audio survives.
+            var ring = RecordingAudioMixer(origin: origin, includeSystem: false)
+            for blockIndex in 0..<250 {
+                let tone: Float = blockIndex.isMultiple(of: 2) ? 0.25 : -0.5
+                expect(ring.append([Float](repeating: tone, count: n * 2), source: .microphone,
+                                   startFrame: Int64(blockIndex * n)))
+                let limit = ring.readyThrough
+                let block = try require(ring.takeBlock(through: limit))
+                expect(block.samples.allSatisfy { $0 == tone })
+            }
+            expectEqual(ring.nextFrame, Int64(n * 250))
+        }
+
         r.register(.unit, "FastFrameHash: distinguishes changed frames & handles zero dimensions") {
             let w = 160, h = 120
             let bufA = [UInt8](repeating: 120, count: w * h * 4)

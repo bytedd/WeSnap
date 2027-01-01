@@ -117,7 +117,7 @@ extension CaptureOverlayView {
             return max(20, lw * 5)
         case .mosaic(_, let bw, _), .solidMask(_, let bw, _):
             return bw + 8
-        case .text, .emoji:
+        case .text, .emoji, .image:
             return 12
         }
     }
@@ -290,7 +290,7 @@ extension CaptureOverlayView {
         let selectionBox: CGRect?
         switch item {
         case .text: selectionBox = item.boundingRect().insetBy(dx: -4, dy: -2)
-        case .emoji: selectionBox = item.boundingRect()
+        case .emoji, .image: selectionBox = item.boundingRect()
         default: selectionBox = nil
         }
         if let box = selectionBox {

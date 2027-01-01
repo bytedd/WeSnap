@@ -304,7 +304,8 @@ extension CaptureOverlayView {
             // Double-click inside non-text area of selection -> Done & copy (WeChat behavior).
             // Only an actually-running OCR request blocks this; click 1 of a double-click keeps
             // didMove == false so it never resets liveTextPending before click 2 arrives.
-            if event.clickCount == 2 && rect.contains(pt) && !liveTextPending {
+            if AppSettings.shared.doubleClickCompletesCapture,
+               event.clickCount == 2, rect.contains(pt), !liveTextPending {
                 toolbarDidTapDone()
                 return
             }
@@ -403,7 +404,7 @@ extension CaptureOverlayView {
                 rebuildCommittedAnnotationsLayer(excludingIndex: index)
                 dragMode = .movingAnnotation(index: index, startPoint: startPoint, originalItem: originalItem, didMove: true)
             }
-            let moved = originalItem.translated(by: dx, dy: dy)
+            let moved = originalItem.moved(by: dx, dy: dy, within: selectionRect)
             annotationStore.setTransient(moved, at: index)
             hoveredAnnotationIndex = index
             hoveredAnnotationHandle = nil
@@ -640,9 +641,21 @@ extension CaptureOverlayView {
             }
             return
         }
-        if !polylineDraftPoints.isEmpty, modifiers.isEmpty,
-           event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
-            commitActivePolyline()
+        let isReturn = event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
+        if isReturn, modifiers.isEmpty {
+            // Preserve editor/IME and polyline semantics before considering a screenshot shortcut.
+            if activeTextView != nil { return }
+            if !polylineDraftPoints.isEmpty {
+                commitActivePolyline()
+                return
+            }
+            guard AppSettings.shared.returnCompletesCapture, !event.isARepeat,
+                  !isDismissed, selectionRect != nil, !isCompletingCopy,
+                  ocrSidePanel == nil, liveTextSelectedText.isEmpty,
+                  draftAnnotation == nil, case .none = dragMode else { return }
+            // Only the capture view owns this shortcut; never steal an active text/control responder.
+            if let responder = window?.firstResponder, responder !== self { return }
+            toolbarDidTapDone()
             return
         }
         if event.keyCode == UInt16(kVK_Escape), modifiers.isEmpty {

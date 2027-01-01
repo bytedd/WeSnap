@@ -84,6 +84,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     lazy var emojiSwitchCursor = makeEmojiSwitchCursor()
     var isShowingEmojiPlacementPreview = false
     var isDismissed: Bool = false
+    var isRequestingMicrophonePermission = false
 
     // Lazy sampler avoids copying 33-86 MB full-screen pixels synchronously on main thread at launch
     // and releases backing memory cleanly in releaseHeavyResources().

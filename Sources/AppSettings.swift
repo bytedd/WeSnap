@@ -15,11 +15,18 @@ final class AppSettings: @unchecked Sendable {
 
     private static let showMainWindowKey = "WeSnap.ShowMainWindowOnLaunch"
     private static let showMenuBarIconKey = "WeSnap.ShowMenuBarIcon"
+    private static let doubleClickCompletesCaptureKey = "WeSnap.DoubleClickCompletesCapture"
+    private static let returnCompletesCaptureKey = "WeSnap.ReturnCompletesCapture"
     private static let annotationDragEnabledKey = "WeSnap.AnnotationDragEnabled"
     private static let recordSystemAudioKey = "WeSnap.RecordSystemAudio"
+    private static let recordMicrophoneKey = "WeSnap.RecordMicrophone"
+    private static let microphoneDeviceIDKey = "WeSnap.MicrophoneDeviceID"
     private static let solidMosaicModeKey = "WeSnap.SolidMosaicMode"
     private static let watermarkConfigKey = "WeSnap.WatermarkConfig"
     private static let rememberedWatermarkFormatsKey = "WeSnap.WatermarkFormatsBeforeDisable"
+
+    static let captureCompletionDidChangeNotification = Notification.Name("WeSnap.CaptureCompletionDidChange")
+    static let recordingAudioDidChangeNotification = Notification.Name("WeSnap.RecordingAudioDidChange")
 
     static let watermarkConfigDidChangeNotification = Notification.Name("WeSnap.WatermarkConfigDidChange")
 
@@ -33,8 +40,12 @@ final class AppSettings: @unchecked Sendable {
 
     private let lock = NSLock()
     private var defaults: UserDefaults = .standard
+    private var cachedDoubleClickCompletesCapture = true
+    private var cachedReturnCompletesCapture = true
     private var cachedAnnotationDragEnabled: Bool = true
     private var cachedRecordSystemAudio: Bool = false
+    private var cachedRecordMicrophone: Bool = false
+    private var cachedMicrophoneDeviceID: String?
     private var cachedSolidMosaicMode: Bool = false
     private var cachedShowMainWindowOnLaunch: Bool = true
     private var cachedShowMenuBarIcon: Bool = true
@@ -58,15 +69,22 @@ final class AppSettings: @unchecked Sendable {
         store.register(defaults: [
             Self.showMainWindowKey: true,
             Self.showMenuBarIconKey: true,
+            Self.doubleClickCompletesCaptureKey: true,
+            Self.returnCompletesCaptureKey: true,
             Self.annotationDragEnabledKey: true,
             Self.recordSystemAudioKey: false,
+            Self.recordMicrophoneKey: false,
             Self.solidMosaicModeKey: false
         ])
     }
 
     private func reloadCacheLocked() {
+        cachedDoubleClickCompletesCapture = defaults.bool(forKey: Self.doubleClickCompletesCaptureKey)
+        cachedReturnCompletesCapture = defaults.bool(forKey: Self.returnCompletesCaptureKey)
         cachedAnnotationDragEnabled = defaults.bool(forKey: Self.annotationDragEnabledKey)
         cachedRecordSystemAudio = defaults.bool(forKey: Self.recordSystemAudioKey)
+        cachedRecordMicrophone = defaults.bool(forKey: Self.recordMicrophoneKey)
+        cachedMicrophoneDeviceID = defaults.string(forKey: Self.microphoneDeviceIDKey)
         cachedSolidMosaicMode = defaults.bool(forKey: Self.solidMosaicModeKey)
         cachedShowMainWindowOnLaunch = defaults.bool(forKey: Self.showMainWindowKey)
         cachedShowMenuBarIcon = defaults.bool(forKey: Self.showMenuBarIconKey)
@@ -75,6 +93,36 @@ final class AppSettings: @unchecked Sendable {
             cachedWatermarkConfig = decoded
         } else {
             cachedWatermarkConfig = .default
+        }
+    }
+
+    /// Double-clicking an unoccupied part of the capture region completes & copies it.
+    /// Does not affect text, OCR, annotation handles or polyline completion.
+    var doubleClickCompletesCapture: Bool {
+        get { lock.withLock { cachedDoubleClickCompletesCapture } }
+        set {
+            let changed = lock.withLock {
+                guard cachedDoubleClickCompletesCapture != newValue else { return false }
+                cachedDoubleClickCompletesCapture = newValue
+                defaults.set(newValue, forKey: Self.doubleClickCompletesCaptureKey)
+                return true
+            }
+            if changed { NotificationCenter.default.post(name: Self.captureCompletionDidChangeNotification, object: nil) }
+        }
+    }
+
+    /// Unmodified Return or keypad Enter completes & copies an established selection.
+    /// Text editing and active polyline drafting keep their own key semantics.
+    var returnCompletesCapture: Bool {
+        get { lock.withLock { cachedReturnCompletesCapture } }
+        set {
+            let changed = lock.withLock {
+                guard cachedReturnCompletesCapture != newValue else { return false }
+                cachedReturnCompletesCapture = newValue
+                defaults.set(newValue, forKey: Self.returnCompletesCaptureKey)
+                return true
+            }
+            if changed { NotificationCenter.default.post(name: Self.captureCompletionDidChangeNotification, object: nil) }
         }
     }
 
@@ -97,7 +145,37 @@ final class AppSettings: @unchecked Sendable {
                 cachedRecordSystemAudio = newValue
                 defaults.set(newValue, forKey: Self.recordSystemAudioKey)
             }
+            NotificationCenter.default.post(name: Self.recordingAudioDidChangeNotification, object: nil)
         }
+    }
+
+    var recordMicrophone: Bool {
+        get { lock.withLock { cachedRecordMicrophone } }
+        set {
+            lock.withLock {
+                cachedRecordMicrophone = newValue
+                defaults.set(newValue, forKey: Self.recordMicrophoneKey)
+            }
+            NotificationCenter.default.post(name: Self.recordingAudioDidChangeNotification, object: nil)
+        }
+    }
+
+    /// nil follows the system's default input device. An unavailable explicit
+    /// selection is never silently replaced by another microphone.
+    var microphoneDeviceID: String? {
+        get { lock.withLock { cachedMicrophoneDeviceID } }
+        set {
+            lock.withLock {
+                cachedMicrophoneDeviceID = newValue
+                if let newValue { defaults.set(newValue, forKey: Self.microphoneDeviceIDKey) }
+                else { defaults.removeObject(forKey: Self.microphoneDeviceIDKey) }
+            }
+            NotificationCenter.default.post(name: Self.recordingAudioDidChangeNotification, object: nil)
+        }
+    }
+
+    var recordingAudioSelection: RecordingAudioSelection {
+        lock.withLock { RecordingAudioSelection(system: cachedRecordSystemAudio, microphone: cachedRecordMicrophone) }
     }
 
     /// When enabled, mosaic uses 100% opaque solid redaction (zero entropy, mathematically irreversible).

@@ -249,6 +249,12 @@ final class AnnotationRenderer {
             glyph.draw(at: .zero, withAttributes: attrs)
             NSGraphicsContext.restoreGraphicsState()
 
+        case .image(let rawRect, let asset):
+            let rect = rawRect.standardized
+            guard rect.width > 0, rect.height > 0 else { return }
+            ctx.interpolationQuality = .high
+            ctx.draw(asset.cgImage, in: rect)
+
         case .text(let origin, let text, let color, let fontSize):
             guard !text.isEmpty else { return }
             let attrs: [NSAttributedString.Key: Any] = [

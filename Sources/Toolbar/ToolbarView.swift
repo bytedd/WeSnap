@@ -4,10 +4,11 @@ import Cocoa
 protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidSelectTool(_ tool: AnnotationTool)
     func toolbarDidUpdateStyle(_ style: AnnotationStyle)
+    func toolbarDidTapInsertImage()
     func toolbarDidSelectEmoji(_ symbol: String)
     func toolbarDidToggleAnnotationDrag(_ enabled: Bool)
     func toolbarDidToggleWatermarkEdit(_ enabled: Bool)
-    func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool)
+    func toolbarDidStartRecording(format: RecordingFormat, audioSelection: RecordingAudioSelection)
     func toolbarDidTapUndo()
     func toolbarDidTapRedo()
     func toolbarDidTapOCR()
@@ -288,6 +289,11 @@ final class ToolbarView: NSView {
         refreshWatermarkButton()
     }
 
+    @objc func insertImageClicked() {
+        tooltipController.cancelAndHide()
+        delegate?.toolbarDidTapInsertImage()
+    }
+
     @objc func emojiClicked(_ sender: NSButton) {
         guard activeTool == .emoji else { return }
         selectedEmoji = sender.title
@@ -348,25 +354,29 @@ final class ToolbarView: NSView {
         let menu = NSMenu(title: "录制视频")
         menu.appearance = WeSnapTheme.lightAppearance
 
-        let defaultAudio = AppSettings.shared.recordSystemAudio
-        let mp4Silent = NSMenuItem(title: defaultAudio ? "录制 MP4 视频（静音）" : "录制 MP4 视频（静音 · 默认）", action: #selector(startMP4SilentRecording), keyEquivalent: "")
-        mp4Silent.target = self
-        menu.addItem(mp4Silent)
-
-        let mp4Audio = NSMenuItem(title: defaultAudio ? "录制 MP4 视频（含系统音频 · 默认）" : "录制 MP4 视频（含系统音频）", action: #selector(startMP4AudioRecording), keyEquivalent: "")
-        mp4Audio.target = self
-        menu.addItem(mp4Audio)
-
+        let defaultAudio = AppSettings.shared.recordingAudioSelection
+        // Each item is a temporary pair of independent source switches.
+        // Explicitly identify the saved default; selecting another does not change it.
+        for (index, selection) in RecordingAudioSelection.all.enumerated() {
+            let suffix = selection == defaultAudio ? " · 默认" : ""
+            let item = NSMenuItem(title: "录制 MP4（\(selection.summary)\(suffix)）", action: #selector(startMP4Recording(_:)), keyEquivalent: "")
+            item.tag = index
+            item.target = self
+            item.state = selection == defaultAudio ? .on : .off
+            menu.addItem(item)
+        }
         let origin = NSPoint(x: 0, y: recordVideoButton.bounds.height + 4)
         menu.popUp(positioning: nil, at: origin, in: recordVideoButton)
     }
 
     @objc func startGIFRecording() {
         tooltipController.cancelAndHide()
-        delegate?.toolbarDidStartRecording(format: .gif, captureAudio: false)
+        delegate?.toolbarDidStartRecording(format: .gif, audioSelection: .silent)
     }
-    @objc func startMP4SilentRecording() { delegate?.toolbarDidStartRecording(format: .mp4, captureAudio: false) }
-    @objc func startMP4AudioRecording() { delegate?.toolbarDidStartRecording(format: .mp4, captureAudio: true) }
+    @objc func startMP4Recording(_ item: NSMenuItem) {
+        guard RecordingAudioSelection.all.indices.contains(item.tag) else { return }
+        delegate?.toolbarDidStartRecording(format: .mp4, audioSelection: RecordingAudioSelection.all[item.tag])
+    }
 
     @objc func undoClicked() { delegate?.toolbarDidTapUndo() }
     @objc func redoClicked() { delegate?.toolbarDidTapRedo() }

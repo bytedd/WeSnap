@@ -16,6 +16,8 @@ final class PreferencesSettingsModel: ObservableObject {
     @Published private(set) var launchStatusMessage: String?
     @Published private(set) var showMainOnLaunch = true
     @Published private(set) var showMenuBar = true
+    @Published private(set) var doubleClickCompletesCapture = true
+    @Published private(set) var returnCompletesCapture = true
     @Published private(set) var hasScreenPermission = false
     @Published private(set) var shortcut: HotKeyCombo?
     // Layout frames are recorded only as geometry, not user settings.
@@ -49,6 +51,7 @@ final class PreferencesSettingsModel: ObservableObject {
                 recorder.setCombo(combo)
             }
         }
+        refreshCaptureCompletion()
         media.refresh()
     }
 
@@ -80,6 +83,26 @@ final class PreferencesSettingsModel: ObservableObject {
     func setShowMenuBar(_ value: Bool) {
         AppSettings.shared.showMenuBarIcon = value
         showMenuBar = value
+    }
+
+    func refreshCaptureCompletion() {
+        let settings = AppSettings.shared
+        if doubleClickCompletesCapture != settings.doubleClickCompletesCapture {
+            doubleClickCompletesCapture = settings.doubleClickCompletesCapture
+        }
+        if returnCompletesCapture != settings.returnCompletesCapture {
+            returnCompletesCapture = settings.returnCompletesCapture
+        }
+    }
+
+    func setDoubleClickCompletesCapture(_ enabled: Bool) {
+        AppSettings.shared.doubleClickCompletesCapture = enabled
+        refreshCaptureCompletion()
+    }
+
+    func setReturnCompletesCapture(_ enabled: Bool) {
+        AppSettings.shared.returnCompletesCapture = enabled
+        refreshCaptureCompletion()
     }
 
     func setDefaultShortcut() {
@@ -275,6 +298,18 @@ struct PreferencesRootView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(14)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 7) {
+                    sectionTitle("截图完成方式")
+                    groupCard {
+                        settingRow(title: "双击完成截图", subtitle: "双击选区空白处，完成并复制截图",
+                                   symbol: "cursorarrow.click.2", isOn: Binding(get: { model.doubleClickCompletesCapture }, set: { model.setDoubleClickCompletesCapture($0) }))
+                            .accessibilityIdentifier("prefs.captureCompletion.doubleClick")
+                        divider
+                        settingRow(title: "回车完成截图", subtitle: "按 Return 或小键盘 Enter，完成并复制截图",
+                                   symbol: "return", isOn: Binding(get: { model.returnCompletesCapture }, set: { model.setReturnCompletesCapture($0) }))
+                            .accessibilityIdentifier("prefs.captureCompletion.return")
                     }
                 }
                 VStack(alignment: .leading, spacing: 7) {

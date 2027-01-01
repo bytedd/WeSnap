@@ -87,6 +87,19 @@ enum SettingsAndClipboardTests {
 
             AppSettings.shared.configureStorageForTesting(defaults)
             expect(!AppSettings.shared.recordSystemAudio, "recordSystemAudio must default OFF")
+            expect(AppSettings.shared.doubleClickCompletesCapture && AppSettings.shared.returnCompletesCapture,
+                   "Completion shortcuts must default ON")
+            AppSettings.shared.doubleClickCompletesCapture = false
+            AppSettings.shared.returnCompletesCapture = true
+            AppSettings.shared.configureStorageForTesting(defaults)
+            expect(!AppSettings.shared.doubleClickCompletesCapture && AppSettings.shared.returnCompletesCapture,
+                   "Double-click preference persists independently")
+            AppSettings.shared.returnCompletesCapture = false
+            AppSettings.shared.configureStorageForTesting(defaults)
+            expect(!AppSettings.shared.doubleClickCompletesCapture && !AppSettings.shared.returnCompletesCapture,
+                   "Both completion preferences survive a cache reload")
+            expect(!AppSettings.shared.recordMicrophone, "recordMicrophone must default OFF")
+            expect(AppSettings.shared.microphoneDeviceID == nil, "Default input device follows system")
             expect(!AppSettings.shared.solidMosaicMode, "solidMosaicMode must default OFF")
             expect(AppSettings.shared.isAnnotationDragEnabled, "isAnnotationDragEnabled must default ON")
             expect(AppSettings.shared.showMainWindowOnLaunch, "showMainWindowOnLaunch must default ON")
@@ -116,12 +129,19 @@ enum SettingsAndClipboardTests {
             AppSettings.shared.watermarkConfig = customWM
             AppSettings.shared.solidMosaicMode = true
             AppSettings.shared.recordSystemAudio = true
+            AppSettings.shared.recordMicrophone = true
+            AppSettings.shared.microphoneDeviceID = "test-device"
             expectEqual(notifCounter.count, 1, "Updating watermarkConfig must post watermarkConfigDidChangeNotification")
 
             // Reload from same UserDefaults suite verifies persistence round-trip
             AppSettings.shared.configureStorageForTesting(defaults)
             expect(AppSettings.shared.solidMosaicMode)
             expect(AppSettings.shared.recordSystemAudio)
+            expect(AppSettings.shared.recordMicrophone)
+            expectEqual(AppSettings.shared.microphoneDeviceID, "test-device")
+            AppSettings.shared.recordMicrophone = false
+            AppSettings.shared.microphoneDeviceID = nil
+            expectEqual(AppSettings.shared.recordingAudioSelection, .systemOnly)
             expectEqual(AppSettings.shared.watermarkConfig.kind, .emoji)
             expectEqual(AppSettings.shared.watermarkConfig.emoji, "🚀")
 

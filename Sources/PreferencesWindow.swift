@@ -80,6 +80,14 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
             self, selector: #selector(watermarkConfigExternallyChanged),
             name: AppSettings.watermarkConfigDidChangeNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(captureCompletionExternallyChanged),
+            name: AppSettings.captureCompletionDidChangeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(watermarkConfigExternallyChanged),
+            name: AppSettings.recordingAudioDidChangeNotification, object: nil
+        )
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
@@ -122,6 +130,10 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
             guard let self, self.isVisible else { return }
             self.mediaSettingsModel.refresh()
         }
+    }
+
+    @objc nonisolated private func captureCompletionExternallyChanged() {
+        Task { @MainActor [weak self] in self?.settingsModel.refreshCaptureCompletion() }
     }
 
     private func captureNow() {

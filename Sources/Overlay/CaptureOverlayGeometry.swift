@@ -74,7 +74,7 @@ enum CaptureOverlayGeometry {
         return maskRegions
     }
 
-    /// Extracts non-mask annotations (rectangle, ellipse, arrow, brush, text, emoji) translated into
+    /// Extracts non-mask annotations (rectangle, ellipse, arrow, brush, text, emoji, image) translated into
     /// selection-local view coordinates so they remain visible and composited during GIF/MP4 recording.
     static func buildRecordingOverlayAnnotations(
         from annotations: [AnnotationItem],
