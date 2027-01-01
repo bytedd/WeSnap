@@ -62,6 +62,7 @@ enum ToolbarAndOCRUITests {
             }
 
             expect(toolbar.preferredSize.width > 600, "Toolbar dynamic fittingSize must accommodate all controls")
+            expect(toolbar.preferredSize.width < 920, "Toolbar main bar width should stay compact after tightening item spacing")
             toolbar.setAnnotationDragEnabled(false)
             expect(!toolbar.isAnnotationDragEnabled)
             toolbar.setAnnotationDragEnabled(true)

@@ -12,9 +12,9 @@ extension ToolbarView {
 
         let stack = mainStack
         stack.orientation = .horizontal
-        stack.spacing = 6
+        stack.spacing = 2
         stack.alignment = .centerY
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 12)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
         mainBar.addSubview(stack)
 
@@ -42,8 +42,14 @@ extension ToolbarView {
             dragGrip.widthAnchor.constraint(equalToConstant: 20),
             dragGrip.heightAnchor.constraint(equalToConstant: 32)
         ])
+        func addDivider() {
+            let divider = makeDivider()
+            stack.addArrangedSubview(divider)
+            stack.setCustomSpacing(6, after: divider)
+        }
+
         stack.addArrangedSubview(dragGrip)
-        stack.addArrangedSubview(makeDivider())
+        addDivider()
 
         let tools: [(AnnotationTool, String, String, String)] = [
             (.rectangle, "rectangle", "矩形标注", "框选重点区域"),
@@ -85,7 +91,7 @@ extension ToolbarView {
         refreshWatermarkButton()
         stack.addArrangedSubview(watermarkButton)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider()
 
         recordGIFButton = makeIconButton(
             symbol: "record.circle",
@@ -106,7 +112,7 @@ extension ToolbarView {
         recordVideoButton.setAccessibilityIdentifier("toolbar.recordVideo")
         stack.addArrangedSubview(recordVideoButton)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider()
 
         undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注（⌘Z）", action: #selector(undoClicked))
         undoButton.setAccessibilityIdentifier("toolbar.undo")
@@ -135,7 +141,7 @@ extension ToolbarView {
         settingsBtn.setAccessibilityIdentifier("toolbar.openSettings")
         stack.addArrangedSubview(settingsBtn)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider()
 
         let cancelBtn = makeIconButton(symbol: "xmark", title: "取消截图", detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked), weight: .regular)
         cancelBtn.contentTintColor = cancelRed

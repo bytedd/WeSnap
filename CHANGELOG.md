@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.3] - 2027-01-01
+
+### Changed (UI / UX)
+- **macOS 截图主工具栏间距收紧**：工具按钮间距由 6pt 缩小至 2pt（分隔线后保留 6pt 分组间距），右内边距由 12pt 收至 8pt，整体宽度由约 992pt 缩短至约 904pt，在小屏或窄选区下更易摆放。
+
 ## [1.3.2] - 2027-01-01
 
 ### Changed (UI / UX)
