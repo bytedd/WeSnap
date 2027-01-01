@@ -19,8 +19,8 @@ final class MediaSettingsModel: ObservableObject {
         recordSystemAudio = settings.recordSystemAudio
         recordMicrophone = settings.recordMicrophone
         microphoneDeviceID = settings.microphoneDeviceID
-        if recordMicrophone { microphoneDevices = MicrophoneCapture.devices }
         solidMosaicMode = settings.solidMosaicMode
+        if settings.recordMicrophone { microphoneDevices = MicrophoneCapture.devices }
     }
 
     var enabledFormatCount: Int {
