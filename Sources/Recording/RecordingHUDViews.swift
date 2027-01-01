@@ -5,6 +5,8 @@ import Cocoa
 final class RecordingOverlayPresenter {
     private var borderWindow: NSPanel?
     private var hudWindow: NSPanel?
+    /// Read-only access for native UI regression and documentation rendering.
+    var hudContentViewForTesting: NSView? { hudWindow?.contentView }
     private var timerLabel: NSTextField?
     private var gifProgressFillView: NSView?
     private var gifProgressWidthConstraint: NSLayoutConstraint?
