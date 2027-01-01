@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2027-01-01
+
+### Changed (UI / UX)
+- **macOS 表情面板与放置预览优化**：表情栏扩充为 5×12 常用表情面板，默认不预选表情并在未选择时提示「请选择表情」；放置预览由半透明表情残影改为位置/尺寸描边框，减少视觉干扰并优化工具栏悬停提示交互。
+
 ## [1.4.0] - 2027-01-01
 
 ### Added
