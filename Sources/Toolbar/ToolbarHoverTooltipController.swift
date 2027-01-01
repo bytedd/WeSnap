@@ -243,6 +243,7 @@ final class ToolbarDragGripView: NSImageView {
 /// Hoverable emoji picker button with crisp active border feedback.
 final class ToolbarEmojiButton: NSButton {
     var isEmojiSelected: Bool = false { didSet { refreshAppearance() } }
+    var onMouseMoved: ((NSEvent) -> Void)?
     private var isHovered: Bool = false { didSet { refreshAppearance() } }
     private var trackingAreaRef: NSTrackingArea?
 
@@ -251,7 +252,7 @@ final class ToolbarEmojiButton: NSButton {
         if let existing = trackingAreaRef { removeTrackingArea(existing) }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -261,10 +262,16 @@ final class ToolbarEmojiButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
+        onMouseMoved?(event)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
+        onMouseMoved?(event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        onMouseMoved?(event)
     }
 
     func refreshAppearance() {

@@ -40,7 +40,8 @@ final class ToolbarView: NSView {
     let emojiBar = NSView()
     let dragGrip = ToolbarDragGripView(frame: .zero)
     var emojiButtons: [ToolbarEmojiButton] = []
-    private(set) var selectedEmoji = "😀"
+    private(set) var selectedEmoji: String?
+    var onEmojiMouseMoved: ((NSEvent) -> Void)?
     private var dragStart: (mouse: CGPoint, origin: CGPoint)?
     private var manualMainOrigin: CGPoint?
 
@@ -69,6 +70,32 @@ final class ToolbarView: NSView {
     let mainHeight: CGFloat = 50
     let styleHeight: CGFloat = 44
     let gap: CGFloat = 8
+    let emojiButtonSize: CGFloat = 32
+    let emojiSpacing: CGFloat = 4
+    let emojiHorizontalPadding: CGFloat = 10
+    let emojiVerticalPadding: CGFloat = 6
+
+    static let emojiRows: [[String]] = [
+        ["😀", "😂", "😍", "😎", "🤔", "😭", "😡", "👍", "❤️", "🎉", "🔥", "✅"],
+        ["😃", "😆", "😊", "🥰", "😉", "😋", "😇", "🤩", "🥳", "😅", "😬", "🙃"],
+        ["😮", "😱", "😳", "🥺", "😢", "😴", "🙄", "😤", "🤯", "🤫", "🤭", "🤦"],
+        ["👎", "👌", "👏", "🙌", "🙏", "🤝", "💪", "✌️", "👀", "👋", "👉", "👇"],
+        ["❌", "❗", "❓", "⚠️", "⭐", "✨", "💡", "📌", "🎯", "🚀", "💯", "💬"],
+    ]
+
+    private var optionsHeight: CGFloat {
+        activeTool == .emoji ? emojiBarHeight : styleHeight
+    }
+
+    private var emojiBarHeight: CGFloat {
+        let rowCount = CGFloat(Self.emojiRows.count)
+        return rowCount * emojiButtonSize + (rowCount - 1) * emojiSpacing + 2 * emojiVerticalPadding
+    }
+
+    private var emojiBarWidth: CGFloat {
+        let columnCount = CGFloat(Self.emojiRows.map(\.count).max() ?? 0)
+        return columnCount * emojiButtonSize + (columnCount - 1) * emojiSpacing + 2 * emojiHorizontalPadding
+    }
 
     override var isHidden: Bool {
         didSet {
@@ -83,8 +110,8 @@ final class ToolbarView: NSView {
     var showsStyleBar: Bool { activeTool != .none }
 
     var preferredSize: NSSize {
-        let width = max(336, ceil(mainStack.fittingSize.width))
-        let height = showsStyleBar ? (mainHeight + gap + styleHeight) : mainHeight
+        let width = max(336, ceil(mainStack.fittingSize.width), activeTool == .emoji ? emojiBarWidth : 0)
+        let height = showsStyleBar ? (mainHeight + gap + optionsHeight) : mainHeight
         return NSSize(width: width, height: height)
     }
 
@@ -94,6 +121,7 @@ final class ToolbarView: NSView {
         wantsLayer = true
         setupMainBar()
         setupStyleBar()
+        emojiBar.frame = NSRect(x: 0, y: 0, width: emojiBarWidth, height: emojiBarHeight)
         setupEmojiBar()
         layoutBars(styleBarBelow: true)
     }
@@ -108,19 +136,22 @@ final class ToolbarView: NSView {
         } else if activeTool == .line {
             styleW = 502
         } else if activeTool == .emoji {
-            styleW = 448
+            styleW = emojiBarWidth
         } else {
             styleW = 336
         }
         styleBar.isHidden = !showsStyleBar || activeTool == .emoji
         emojiBar.isHidden = activeTool != .emoji
         if showsStyleBar {
-            let mainY = styleBarBelow ? styleHeight + gap : 0
+            let mainY = styleBarBelow ? optionsHeight + gap : 0
             let styleY = styleBarBelow ? 0 : mainHeight + gap
             mainBar.frame = NSRect(x: 0, y: mainY, width: totalW, height: mainHeight)
-            let styleFrame = NSRect(x: 0, y: styleY, width: styleW, height: styleHeight)
-            styleBar.frame = styleFrame
-            emojiBar.frame = styleFrame
+            let styleFrame = NSRect(x: 0, y: styleY, width: styleW, height: optionsHeight)
+            if activeTool == .emoji {
+                emojiBar.frame = styleFrame
+            } else {
+                styleBar.frame = styleFrame
+            }
         } else {
             mainBar.frame = NSRect(x: 0, y: 0, width: totalW, height: mainHeight)
         }
@@ -128,7 +159,7 @@ final class ToolbarView: NSView {
 
     /// Preserve the main bar's position when opening or closing its options after a manual drag.
     func place(at defaultFrame: CGRect, styleBarBelow defaultStyleBelow: Bool) {
-        let below = manualMainOrigin.map { $0.y - styleHeight - gap >= (superview?.bounds.minY ?? 0) }
+        let below = manualMainOrigin.map { $0.y - optionsHeight - gap >= (superview?.bounds.minY ?? 0) }
             ?? defaultStyleBelow
         frame = defaultFrame
         layoutBars(styleBarBelow: below)
@@ -151,10 +182,13 @@ final class ToolbarView: NSView {
         return convert(dragGrip.bounds, from: dragGrip).contains(localPt)
     }
 
-    func isPointInEmojiBar(_ pointInSuperview: CGPoint) -> Bool {
-        guard !isHidden, !emojiBar.isHidden else { return false }
+    func emojiSymbol(at pointInSuperview: CGPoint) -> String? {
+        guard !isHidden, !emojiBar.isHidden else { return nil }
         let localPt = convert(pointInSuperview, from: superview)
-        return emojiBar.frame.contains(localPt)
+        guard emojiBar.frame.contains(localPt) else { return nil }
+        return emojiButtons.first { button in
+            button.bounds.contains(button.convert(localPt, from: self))
+        }?.title
     }
 
     private func containsLocalChromePoint(_ localPt: CGPoint) -> Bool {
@@ -223,6 +257,8 @@ final class ToolbarView: NSView {
 
     func selectTool(_ tool: AnnotationTool) {
         activeTool = (activeTool == tool) ? .none : tool
+        selectedEmoji = nil
+        refreshEmojiSelection()
         refreshToolButtons()
         refreshStyleSelection()
         delegate?.toolbarDidSelectTool(activeTool)
@@ -253,9 +289,10 @@ final class ToolbarView: NSView {
     }
 
     @objc func emojiClicked(_ sender: NSButton) {
+        guard activeTool == .emoji else { return }
         selectedEmoji = sender.title
         refreshEmojiSelection()
-        delegate?.toolbarDidSelectEmoji(selectedEmoji)
+        delegate?.toolbarDidSelectEmoji(sender.title)
     }
 
     @objc func toolButtonClicked(_ sender: NSButton) {

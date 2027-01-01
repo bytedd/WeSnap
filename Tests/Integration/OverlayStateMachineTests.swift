@@ -88,6 +88,13 @@ enum OverlayStateMachineTests {
 
             let pAbove = CaptureOverlayGeometry.toolbarPlacement(selectionRect: CGRect(x: 200, y: 20, width: 400, height: 200), toolbarSize: tbSize, bounds: bounds)
             expect(!pAbove.styleBarBelow && pAbove.frame.minY >= 220, "Toolbar must flip above selection near screen bottom")
+            let compactBounds = CGRect(x: 0, y: 0, width: 1000, height: 480)
+            let tallToolbarSize = NSSize(width: 650, height: 246)
+            let pInside = CaptureOverlayGeometry.toolbarPlacement(
+                selectionRect: CGRect(x: 100, y: 230, width: 800, height: 200),
+                toolbarSize: tallToolbarSize, bounds: compactBounds
+            )
+            expect(compactBounds.contains(pInside.frame), "Expanded emoji palette must stay on screen")
 
             // 6. OCR side panel: right preferred, flips left near right edge, stays inside screen
             let ocrRight = CaptureOverlayGeometry.ocrSidePanelFrame(beside: CGRect(x: 50, y: 200, width: 300, height: 300), bounds: bounds)
@@ -150,28 +157,78 @@ enum OverlayStateMachineTests {
             overlay.setSelectionRectForTesting(selection)
             let toolbar = try require(overlay.subviews.compactMap { $0 as? ToolbarView }.first)
             let emojiButton = try require(findView(in: toolbar, identifier: "toolbar.tool.emoji") as? NSButton)
-            emojiButton.performClick(nil)
-            let heart = try require(findView(in: toolbar, identifier: "toolbar.emoji.❤️") as? NSButton)
-            heart.performClick(nil)
-            expectEqual(overlay.currentActiveTool, .emoji)
-            expect(overlay.currentLastCursor === overlay.emojiStampCursor(for: "❤️"),
-                   "Selecting an emoji must immediately switch cursor to the custom emoji stamp cursor")
-
             func event(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
                 NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
                     windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
             }
-            let outsidePoint = CGPoint(x: 100, y: 100)
+            let center = CGPoint(x: 350, y: 450)
+            emojiButton.performClick(nil)
+            toolbar.layoutSubtreeIfNeeded()
+            expectEqual(overlay.currentActiveTool, .emoji)
+            expectEqual(toolbar.selectedEmoji, nil)
+            expect(toolbar.emojiButtons.allSatisfy { !$0.isEmojiSelected },
+                   "Opening the emoji menu must not select a candidate")
+            expectEqual(toolbar.emojiButtons.count, 60)
+            expectEqual(Set(toolbar.emojiButtons.map(\.title)).count, 60)
+            for button in toolbar.emojiButtons {
+                expect(toolbar.emojiBar.bounds.contains(button.convert(button.bounds, to: toolbar.emojiBar)),
+                       "All emoji choices must fit in their palette")
+                let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: overlay)
+                expectEqual(toolbar.emojiSymbol(at: point), button.title)
+            }
+            overlay.mouseMoved(with: event(.mouseMoved, center))
+            expect(overlay.currentLastCursor === NSCursor.arrow)
+            expect(!overlay.isShowingEmojiPlacementPreview)
+            overlay.mouseDown(with: event(.leftMouseDown, center))
+            overlay.mouseUp(with: event(.leftMouseUp, center))
+            expect(overlay.currentAnnotations.isEmpty, "Clicking the canvas before choosing an emoji must do nothing")
+
+            let heart = try require(findView(in: toolbar, identifier: "toolbar.emoji.❤️") as? ToolbarEmojiButton)
+            let fire = try require(findView(in: toolbar, identifier: "toolbar.emoji.🔥") as? ToolbarEmojiButton)
+            @MainActor func centerOf(_ button: ToolbarEmojiButton) -> CGPoint {
+                button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: overlay)
+            }
+            heart.mouseMoved(with: event(.mouseMoved, centerOf(heart)))
+            expect(overlay.currentLastCursor === NSCursor.pointingHand)
+            heart.performClick(nil)
+            expectEqual(toolbar.selectedEmoji, "❤️")
+            expect(heart.isEmojiSelected && !fire.isEmojiSelected)
+            expect(overlay.currentLastCursor === NSCursor.pointingHand)
+            fire.mouseMoved(with: event(.mouseMoved, centerOf(fire)))
+            expect(overlay.currentLastCursor === overlay.emojiSwitchCursor,
+                   "Hovering another candidate must show the switch cursor")
+            expectEqual(toolbar.selectedEmoji, "❤️", "Hovering must not change the chosen emoji")
+            fire.performClick(nil)
+            expectEqual(toolbar.selectedEmoji, "🔥")
+            expect(fire.isEmojiSelected && !heart.isEmojiSelected)
+            heart.mouseMoved(with: event(.mouseMoved, centerOf(heart)))
+            expect(overlay.currentLastCursor === overlay.emojiSwitchCursor)
+            heart.performClick(nil)
+            let paddingPoint = toolbar.emojiBar.convert(CGPoint(x: 2, y: 2), to: overlay)
+            overlay.mouseMoved(with: event(.mouseMoved, paddingPoint))
+            expect(overlay.currentLastCursor === NSCursor.arrow,
+                   "Palette padding must use the normal arrow")
+
+            let outsidePoint = CGPoint(x: 1350, y: 850)
             overlay.mouseMoved(with: event(.mouseMoved, outsidePoint))
             expect(overlay.currentLastCursor === overlay.emojiStampCursor(for: "❤️"),
                    "Moving outside selection while emoji tool is armed must show the custom emoji stamp cursor")
-            expect(!overlay.isShowingEmojiGhost, "Ghost preview must stay hidden outside selection")
+            expect(!overlay.isShowingEmojiPlacementPreview, "Placement preview must stay hidden outside selection")
 
-            let center = CGPoint(x: 350, y: 450)
             overlay.mouseMoved(with: event(.mouseMoved, center))
-            expect(overlay.currentLastCursor === NSCursor.crosshair,
-                   "Moving inside selection while emoji tool is armed must switch cursor to crosshair with live ghost preview")
-            expect(overlay.isShowingEmojiGhost, "Ghost preview must appear inside selection")
+            expect(overlay.currentLastCursor === overlay.emojiStampCursor(for: "❤️"),
+                   "The emoji itself must remain the cursor inside the selection")
+            expectEqual(overlay.emojiStampCursor(for: "❤️").image.size, CGSize(width: 44, height: 44))
+            expectEqual(overlay.emojiStampCursor(for: "❤️").hotSpot, CGPoint(x: 22, y: 22))
+            expectEqual(overlay.emojiSwitchCursor.image.size, CGSize(width: 36, height: 36))
+            expectEqual(overlay.emojiSwitchCursor.hotSpot, CGPoint(x: 10.4, y: 4))
+            let switchCursorData = try require(overlay.emojiSwitchCursor.image.tiffRepresentation)
+            let switchCursorBitmap = try require(NSBitmapImageRep(data: switchCursorData))
+            let fingerX = Int(CGFloat(switchCursorBitmap.pixelsWide) * 10.4 / 36)
+            expect((0..<switchCursorBitmap.pixelsHigh).contains { y in
+                (switchCursorBitmap.colorAt(x: fingerX, y: y)?.alphaComponent ?? 0) > 0.9
+            }, "Switch cursor must render an opaque hand outside the arrow badge")
+            expect(overlay.isShowingEmojiPlacementPreview, "Placement outline must appear inside selection")
 
             overlay.mouseDown(with: event(.leftMouseDown, center))
             overlay.mouseUp(with: event(.leftMouseUp, center))
@@ -183,12 +240,13 @@ enum OverlayStateMachineTests {
                         "Toolbar must reflect unselected state immediately after placing an emoji")
             expect(toolbar.emojiBar.isHidden,
                    "Emoji bar must hide immediately after placing an emoji")
-            expect(!overlay.isShowingEmojiGhost,
-                   "Emoji ghost preview must clear after placing an emoji")
+            expectEqual(toolbar.selectedEmoji, nil)
+            expect(!overlay.isShowingEmojiPlacementPreview,
+                   "Placement outline must clear after placing an emoji")
 
             // Verify drag-to-size emoji placement also commits and resets back to .none.
             emojiButton.performClick(nil)
-            let fire = try require(findView(in: toolbar, identifier: "toolbar.emoji.🔥") as? NSButton)
+            expectEqual(toolbar.selectedEmoji, nil, "Reopening the menu must start unselected")
             fire.performClick(nil)
             let dragAnchor = CGPoint(x: 650, y: 600)
             let dragEdge = CGPoint(x: 690, y: 600) // radius 40 -> 80x80

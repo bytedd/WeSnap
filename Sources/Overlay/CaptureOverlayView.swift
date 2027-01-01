@@ -81,7 +81,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     var isWatermarkAvailable = false
     var lastCursor: NSCursor?
     var emojiCursorCache: [String: NSCursor] = [:]
-    var isShowingEmojiGhost: Bool = false
+    lazy var emojiSwitchCursor = makeEmojiSwitchCursor()
+    var isShowingEmojiPlacementPreview = false
     var isDismissed: Bool = false
 
     // Lazy sampler avoids copying 33-86 MB full-screen pixels synchronously on main thread at launch
@@ -165,6 +166,9 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         setupLayerStack()
 
         toolbar.delegate = self
+        toolbar.onEmojiMouseMoved = { [weak self] event in
+            self?.mouseMoved(with: event)
+        }
         toolbar.onDragFinished = { [weak self] in
             self?.lastCursor = nil
         }
@@ -291,7 +295,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         dragMode = .none
         lastCursor = nil
         emojiCursorCache.removeAll()
-        isShowingEmojiGhost = false
+        isShowingEmojiPlacementPreview = false
         watermarkRasterKey = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -302,62 +306,125 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     }
 
     func setCursorIfNeeded(_ cursor: NSCursor) {
-        guard lastCursor !== cursor else { return }
+        guard lastCursor !== cursor || NSCursor.current !== cursor else { return }
         lastCursor = cursor
         cursor.set()
     }
 
-    /// Returns a cached custom stamp cursor (`+` crosshair + mini badge with the chosen emoji)
-    /// so selecting an emoji gives immediate, unmistakable visual feedback on the pointer.
+    /// The emoji is centered on the click point, with an add badge outside its center.
     func emojiStampCursor(for symbol: String) -> NSCursor {
         if let cached = emojiCursorCache[symbol] {
             return cached
         }
-        let cursorSize = NSSize(width: 36, height: 36)
+        let cursorSize = NSSize(width: 44, height: 44)
         let image = NSImage(size: cursorSize, flipped: true) { _ in
-            let cx: CGFloat = 8
-            let cy: CGFloat = 8
-            let arm: CGFloat = 6
-
-            // Dual-stroke crosshair readable on both light and dark screenshots.
-            let cross = NSBezierPath()
-            cross.move(to: NSPoint(x: cx - arm, y: cy))
-            cross.line(to: NSPoint(x: cx + arm, y: cy))
-            cross.move(to: NSPoint(x: cx, y: cy - arm))
-            cross.line(to: NSPoint(x: cx, y: cy + arm))
-            cross.lineCapStyle = .round
-
-            NSColor.white.withAlphaComponent(0.95).setStroke()
-            cross.lineWidth = 3.2
-            cross.stroke()
-
-            NSColor(srgbRed: 0.12, green: 0.12, blue: 0.12, alpha: 0.96).setStroke()
-            cross.lineWidth = 1.4
-            cross.stroke()
-
-            // Crisp frosted badge with green ring carrying the selected emoji.
-            let badgeRect = NSRect(x: 13, y: 12, width: 21, height: 21)
-            let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 6, yRadius: 6)
-            NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 0.95).setFill()
-            badgePath.fill()
-            WeSnapTheme.green.withAlphaComponent(0.85).setStroke()
-            badgePath.lineWidth = 1.15
-            badgePath.stroke()
-
-            let font = NSFont(name: "AppleColorEmoji", size: 13) ?? NSFont.systemFont(ofSize: 13)
+            let font = NSFont(name: "AppleColorEmoji", size: 34) ?? NSFont.systemFont(ofSize: 34)
             let attrs: [NSAttributedString.Key: Any] = [.font: font]
             let glyph = symbol as NSString
             let measured = glyph.size(withAttributes: attrs)
             let drawPt = NSPoint(
-                x: badgeRect.midX - measured.width * 0.5,
-                y: badgeRect.midY - measured.height * 0.5
+                x: cursorSize.width / 2 - measured.width / 2,
+                y: cursorSize.height / 2 - measured.height / 2
             )
             glyph.draw(at: drawPt, withAttributes: attrs)
+
+            let badgeCenter = NSPoint(x: 34.5, y: 34.5)
+            Self.drawEmojiCursorBadge(center: badgeCenter, radius: 8)
+            let plus = NSBezierPath()
+            plus.move(to: NSPoint(x: badgeCenter.x - 3.6, y: badgeCenter.y))
+            plus.line(to: NSPoint(x: badgeCenter.x + 3.6, y: badgeCenter.y))
+            plus.move(to: NSPoint(x: badgeCenter.x, y: badgeCenter.y - 3.6))
+            plus.line(to: NSPoint(x: badgeCenter.x, y: badgeCenter.y + 3.6))
+            NSColor.white.setStroke()
+            plus.lineWidth = 2
+            plus.lineCapStyle = .round
+            plus.stroke()
             return true
         }
-        let cursor = NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
+        let cursor = NSCursor(image: image, hotSpot: NSPoint(x: 22, y: 22))
         emojiCursorCache[symbol] = cursor
         return cursor
+    }
+
+    private func makeEmojiSwitchCursor() -> NSCursor {
+        let image = NSImage(size: NSSize(width: 36, height: 36), flipped: true) { _ in
+            let silhouette = CGMutablePath()
+            silhouette.move(to: CGPoint(x: 8, y: 19.5))
+            silhouette.addLine(to: CGPoint(x: 8, y: 7))
+            silhouette.addQuadCurve(to: CGPoint(x: 10.4, y: 4), control: CGPoint(x: 8, y: 4))
+            silhouette.addQuadCurve(to: CGPoint(x: 12.6, y: 7), control: CGPoint(x: 12.6, y: 4))
+            silhouette.addLine(to: CGPoint(x: 12.6, y: 13))
+            silhouette.addQuadCurve(to: CGPoint(x: 14.8, y: 10.6), control: CGPoint(x: 12.6, y: 10.6))
+            silhouette.addQuadCurve(to: CGPoint(x: 17, y: 13), control: CGPoint(x: 17, y: 10.6))
+            silhouette.addLine(to: CGPoint(x: 17, y: 14.2))
+            silhouette.addQuadCurve(to: CGPoint(x: 19.2, y: 12), control: CGPoint(x: 17, y: 12))
+            silhouette.addQuadCurve(to: CGPoint(x: 21.3, y: 14.3), control: CGPoint(x: 21.3, y: 12))
+            silhouette.addLine(to: CGPoint(x: 21.3, y: 15.7))
+            silhouette.addQuadCurve(to: CGPoint(x: 23.3, y: 13.8), control: CGPoint(x: 21.4, y: 13.8))
+            silhouette.addQuadCurve(to: CGPoint(x: 25.4, y: 16.5), control: CGPoint(x: 25.4, y: 13.8))
+            silhouette.addLine(to: CGPoint(x: 25.4, y: 22.3))
+            silhouette.addQuadCurve(to: CGPoint(x: 23, y: 28.2), control: CGPoint(x: 25.4, y: 25))
+            silhouette.addLine(to: CGPoint(x: 21.9, y: 31.2))
+            silhouette.addLine(to: CGPoint(x: 11.4, y: 31.2))
+            silhouette.addLine(to: CGPoint(x: 10.2, y: 28))
+            silhouette.addLine(to: CGPoint(x: 4.3, y: 21.7))
+            silhouette.addQuadCurve(to: CGPoint(x: 4.1, y: 18.5), control: CGPoint(x: 2.8, y: 19.8))
+            silhouette.addQuadCurve(to: CGPoint(x: 7, y: 18.5), control: CGPoint(x: 5.5, y: 17.3))
+            silhouette.closeSubpath()
+
+            let hand = NSBezierPath(cgPath: silhouette)
+            hand.lineJoinStyle = .round
+            // A white outer stroke and dark inner outline keep the fingers visible on any screenshot.
+            NSColor.white.setStroke()
+            hand.lineWidth = 3.1
+            hand.stroke()
+            NSColor.white.setFill()
+            hand.fill()
+            WeSnapTheme.textPrimary.setStroke()
+            hand.lineWidth = 1.3
+            hand.stroke()
+
+            let fingers = NSBezierPath()
+            fingers.move(to: NSPoint(x: 12.6, y: 13))
+            fingers.line(to: NSPoint(x: 12.6, y: 18))
+            fingers.move(to: NSPoint(x: 17, y: 14.2))
+            fingers.line(to: NSPoint(x: 17, y: 18))
+            fingers.move(to: NSPoint(x: 21.3, y: 15.7))
+            fingers.line(to: NSPoint(x: 21.3, y: 19))
+            fingers.lineWidth = 1
+            fingers.lineCapStyle = .round
+            fingers.stroke()
+
+            Self.drawEmojiCursorBadge(center: NSPoint(x: 27.5, y: 26.8), radius: 7.7)
+            let arrows = NSBezierPath()
+            arrows.move(to: NSPoint(x: 23.5, y: 24.5))
+            arrows.line(to: NSPoint(x: 31, y: 24.5))
+            arrows.move(to: NSPoint(x: 28.7, y: 22.4))
+            arrows.line(to: NSPoint(x: 31, y: 24.5))
+            arrows.line(to: NSPoint(x: 28.7, y: 26.6))
+            arrows.move(to: NSPoint(x: 31.5, y: 29.1))
+            arrows.line(to: NSPoint(x: 24, y: 29.1))
+            arrows.move(to: NSPoint(x: 26.3, y: 27))
+            arrows.line(to: NSPoint(x: 24, y: 29.1))
+            arrows.line(to: NSPoint(x: 26.3, y: 31.2))
+            NSColor.white.setStroke()
+            arrows.lineWidth = 1.45
+            arrows.lineCapStyle = .round
+            arrows.lineJoinStyle = .round
+            arrows.stroke()
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 10.4, y: 4))
+    }
+
+    private static func drawEmojiCursorBadge(center: NSPoint, radius: CGFloat) {
+        let badge = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                               width: radius * 2, height: radius * 2))
+        WeSnapTheme.greenText.setFill()
+        badge.fill()
+        NSColor.white.setStroke()
+        badge.lineWidth = 1.8
+        badge.stroke()
     }
 
     func defaultEmojiPlacementRect(centeredAt pt: CGPoint, in rect: CGRect, size preferredSize: CGFloat = 44) -> CGRect {

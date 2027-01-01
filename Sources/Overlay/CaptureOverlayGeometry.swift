@@ -216,7 +216,7 @@ enum CaptureOverlayGeometry {
             ty = rect.maxY + margin
             styleBelow = false
         } else {
-            ty = max(10, rect.minY + margin)
+            ty = max(10, min(rect.minY + margin, bounds.height - toolbarSize.height - 10))
             styleBelow = true
         }
         return (NSRect(x: tx, y: ty, width: toolbarSize.width, height: toolbarSize.height), styleBelow)

@@ -286,10 +286,11 @@ extension ToolbarView {
         emojiBar.setAccessibilityIdentifier("toolbar.emojiBar")
         addSubview(emojiBar)
         let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = emojiSpacing
+        stack.edgeInsets = NSEdgeInsets(top: emojiVerticalPadding, left: emojiHorizontalPadding,
+                                        bottom: emojiVerticalPadding, right: emojiHorizontalPadding)
         stack.translatesAutoresizingMaskIntoConstraints = false
         emojiBar.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -298,20 +299,28 @@ extension ToolbarView {
             stack.topAnchor.constraint(equalTo: emojiBar.topAnchor),
             stack.bottomAnchor.constraint(equalTo: emojiBar.bottomAnchor)
         ])
-        for symbol in ["😀", "😂", "😍", "😎", "🤔", "😭", "😡", "👍", "❤️", "🎉", "🔥", "✅"] {
-            let button = ToolbarEmojiButton(title: symbol, target: self, action: #selector(emojiClicked(_:)))
-            button.isBordered = false
-            button.font = NSFont.systemFont(ofSize: 23)
-            button.wantsLayer = true
-            button.layer?.cornerRadius = 7
-            button.setAccessibilityIdentifier("toolbar.emoji.\(symbol)")
-            button.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(equalToConstant: 32),
-                button.heightAnchor.constraint(equalToConstant: 32)
-            ])
-            emojiButtons.append(button)
-            stack.addArrangedSubview(button)
+        for symbols in Self.emojiRows {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = emojiSpacing
+            for symbol in symbols {
+                let button = ToolbarEmojiButton(title: symbol, target: self, action: #selector(emojiClicked(_:)))
+                button.isBordered = false
+                button.font = NSFont.systemFont(ofSize: 23)
+                button.wantsLayer = true
+                button.layer?.cornerRadius = 7
+                button.setAccessibilityIdentifier("toolbar.emoji.\(symbol)")
+                button.onMouseMoved = { [weak self] event in self?.onEmojiMouseMoved?(event) }
+                button.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    button.widthAnchor.constraint(equalToConstant: emojiButtonSize),
+                    button.heightAnchor.constraint(equalToConstant: emojiButtonSize)
+                ])
+                emojiButtons.append(button)
+                row.addArrangedSubview(button)
+            }
+            stack.addArrangedSubview(row)
         }
         refreshEmojiSelection()
     }

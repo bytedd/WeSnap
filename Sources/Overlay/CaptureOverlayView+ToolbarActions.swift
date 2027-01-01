@@ -79,7 +79,7 @@ extension CaptureOverlayView {
         }
         activeTool = tool
         if tool != .emoji {
-            isShowingEmojiGhost = false
+            isShowingEmojiPlacementPreview = false
         }
         if tool == .mosaic {
             ensureMosaicCache(for: style.mosaicBlockSize)
@@ -87,17 +87,21 @@ extension CaptureOverlayView {
         positionAndShowToolbar()
         if let rect = selectionRect, !isPointInChrome(currentMousePoint) {
             updateCursorForSelection(at: currentMousePoint, in: rect)
-        } else if tool == .none && toolbar.isPointInDragGrip(currentMousePoint) {
-            setCursorIfNeeded(.openHand)
         } else if isPointInChrome(currentMousePoint) {
-            setCursorIfNeeded(.arrow)
+            updateCursorForChrome(at: currentMousePoint)
         }
         invalidateInteractiveOverlay()
     }
 
     func toolbarDidSelectEmoji(_ symbol: String) {
         guard activeTool == .emoji else { return }
-        setCursorIfNeeded(emojiStampCursor(for: symbol))
+        if isPointInChrome(currentMousePoint) {
+            updateCursorForChrome(at: currentMousePoint)
+        } else if let rect = selectionRect {
+            updateCursorForSelection(at: currentMousePoint, in: rect)
+        } else {
+            setCursorIfNeeded(emojiStampCursor(for: symbol))
+        }
         invalidateInteractiveOverlay()
     }
 

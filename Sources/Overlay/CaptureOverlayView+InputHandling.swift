@@ -5,6 +5,7 @@ extension CaptureOverlayView {
     // MARK: - Mouse & Keyboard Events
 
     override func mouseMoved(with event: NSEvent) {
+        guard !isDismissed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         currentMousePoint = pt
 
@@ -15,20 +16,14 @@ extension CaptureOverlayView {
                 hoveredAnnotationHandle = nil
                 needsRedraw = true
             }
-            if isShowingEmojiGhost {
-                isShowingEmojiGhost = false
+            if isShowingEmojiPlacementPreview {
+                isShowingEmojiPlacementPreview = false
                 needsRedraw = true
             }
             if needsRedraw {
                 invalidateInteractiveOverlay()
             }
-            if toolbar.isPointInDragGrip(pt) {
-                setCursorIfNeeded(.openHand)
-            } else if activeTool == .emoji && toolbar.isPointInEmojiBar(pt) {
-                setCursorIfNeeded(emojiStampCursor(for: toolbar.selectedEmoji))
-            } else {
-                setCursorIfNeeded(.arrow)
-            }
+            updateCursorForChrome(at: pt)
             return
         }
 
@@ -48,6 +43,20 @@ extension CaptureOverlayView {
                 return
             }
             updateCursorForSelection(at: pt, in: rect)
+        }
+    }
+
+    func updateCursorForChrome(at pt: CGPoint) {
+        if toolbar.isPointInDragGrip(pt) {
+            setCursorIfNeeded(.openHand)
+        } else if activeTool == .emoji, let hoveredEmoji = toolbar.emojiSymbol(at: pt) {
+            if let selectedEmoji = toolbar.selectedEmoji, hoveredEmoji != selectedEmoji {
+                setCursorIfNeeded(emojiSwitchCursor)
+            } else {
+                setCursorIfNeeded(.pointingHand)
+            }
+        } else {
+            setCursorIfNeeded(.arrow)
         }
     }
 
@@ -83,16 +92,17 @@ extension CaptureOverlayView {
 
         let isIdleDrag: Bool
         if case .none = dragMode { isIdleDrag = true } else { isIdleDrag = false }
-        let shouldShowEmojiGhost = (
+        let shouldShowEmojiPlacementPreview = (
             activeTool == .emoji &&
+            toolbar.selectedEmoji != nil &&
             isIdleDrag &&
             rect.contains(pt) &&
             !isOverResizeHandle &&
             newHoveredHandle == nil &&
             newHoveredIdx == nil
         )
-        if shouldShowEmojiGhost != isShowingEmojiGhost || shouldShowEmojiGhost {
-            isShowingEmojiGhost = shouldShowEmojiGhost
+        if shouldShowEmojiPlacementPreview != isShowingEmojiPlacementPreview || shouldShowEmojiPlacementPreview {
+            isShowingEmojiPlacementPreview = shouldShowEmojiPlacementPreview
             invalidateInteractiveOverlay()
         }
 
@@ -102,10 +112,12 @@ extension CaptureOverlayView {
             setCursorIfNeeded(.crosshair)
         } else if newHoveredIdx != nil {
             setCursorIfNeeded(.openHand)
-        } else if activeTool == .emoji && rect.contains(pt) {
-            setCursorIfNeeded(.crosshair)
         } else if activeTool == .emoji {
-            setCursorIfNeeded(emojiStampCursor(for: toolbar.selectedEmoji))
+            if let symbol = toolbar.selectedEmoji {
+                setCursorIfNeeded(emojiStampCursor(for: symbol))
+            } else {
+                setCursorIfNeeded(.arrow)
+            }
         } else if activeTool != .none && rect.contains(pt) {
             setCursorIfNeeded(activeTool == .text ? .iBeam : .crosshair)
         } else if isHoveringLiveText(at: pt, in: rect) {
@@ -243,8 +255,8 @@ extension CaptureOverlayView {
                 if activeTool == .text {
                     beginTextEditor(at: pt)
                 } else if activeTool == .emoji {
-                    isShowingEmojiGhost = false
-                    let symbol = toolbar.selectedEmoji
+                    guard let symbol = toolbar.selectedEmoji else { return }
+                    isShowingEmojiPlacementPreview = false
                     let initialRect = defaultEmojiPlacementRect(centeredAt: pt, in: rect)
                     let item = AnnotationItem.emoji(rect: initialRect, symbol: symbol)
                     guard item.isMeaningful else { return }

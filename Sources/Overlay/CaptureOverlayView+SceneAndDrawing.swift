@@ -224,8 +224,8 @@ extension CaptureOverlayView {
                     }
                 }
             }
-            if isShowingEmojiGhost, activeTool == .emoji, draftAnnotation == nil {
-                drawEmojiGhostPreview(in: ctx, selectionRect: rect)
+            if isShowingEmojiPlacementPreview, activeTool == .emoji, draftAnnotation == nil {
+                drawEmojiPlacementPreview(in: ctx, selectionRect: rect)
             }
             if !polylineDraftPoints.isEmpty {
                 drawActivePolylineDraft(in: ctx)
@@ -343,25 +343,17 @@ extension CaptureOverlayView {
         ctx.restoreGState()
     }
 
-    private func drawEmojiGhostPreview(in ctx: CGContext, selectionRect rect: CGRect) {
-        let symbol = toolbar.selectedEmoji
-        guard !symbol.isEmpty else { return }
-        let ghostRect = defaultEmojiPlacementRect(centeredAt: currentMousePoint, in: rect)
-        guard ghostRect.width >= 2, ghostRect.height >= 2 else { return }
-        drawEmojiPlacementOutline(for: ghostRect, in: ctx)
-        ctx.saveGState()
-        ctx.setAlpha(0.76)
-        AnnotationRenderer.draw(
-            item: .emoji(rect: ghostRect, symbol: symbol),
-            in: ctx,
-            viewBounds: bounds,
-            pixelatedCache: [:]
-        )
-        ctx.restoreGState()
+    private func drawEmojiPlacementPreview(in ctx: CGContext, selectionRect rect: CGRect) {
+        guard toolbar.selectedEmoji != nil else { return }
+        let placementRect = defaultEmojiPlacementRect(centeredAt: currentMousePoint, in: rect)
+        guard placementRect.width >= 2, placementRect.height >= 2 else { return }
+        drawEmojiPlacementOutline(for: placementRect, in: ctx)
     }
 
     private func drawEmojiPlacementHint(in rect: CGRect, avoiding badgeRect: CGRect) {
-        let text = "已选 \(toolbar.selectedEmoji) · 单击选区放置，按住拖拽可定大小" as NSString
+        let hint = toolbar.selectedEmoji.map { "已选 \($0) · 单击选区放置，按住拖拽可定大小" }
+            ?? "请选择表情"
+        let text = hint as NSString
         let textSize = text.size(withAttributes: Self.emojiHintAttrs)
         let padX: CGFloat = 12
         let padY: CGFloat = 5
