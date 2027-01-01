@@ -8,12 +8,18 @@ import UniformTypeIdentifiers
 final class MediaSettingsModel: ObservableObject {
     @Published private(set) var watermark: WatermarkConfig
     @Published private(set) var recordSystemAudio: Bool
+    @Published private(set) var recordMicrophone: Bool
+    @Published private(set) var microphoneDeviceID: String?
+    @Published private(set) var microphoneDevices: [RecordingMicrophoneDevice] = []
     @Published private(set) var solidMosaicMode: Bool
 
     init() {
         let settings = AppSettings.shared
         watermark = settings.watermarkConfig
         recordSystemAudio = settings.recordSystemAudio
+        recordMicrophone = settings.recordMicrophone
+        microphoneDeviceID = settings.microphoneDeviceID
+        if recordMicrophone { microphoneDevices = MicrophoneCapture.devices }
         solidMosaicMode = settings.solidMosaicMode
     }
 
@@ -26,6 +32,12 @@ final class MediaSettingsModel: ObservableObject {
         let current = settings.watermarkConfig
         if watermark != current { watermark = current }
         if recordSystemAudio != settings.recordSystemAudio { recordSystemAudio = settings.recordSystemAudio }
+        if recordMicrophone != settings.recordMicrophone { recordMicrophone = settings.recordMicrophone }
+        if microphoneDeviceID != settings.microphoneDeviceID { microphoneDeviceID = settings.microphoneDeviceID }
+        if recordMicrophone {
+            let devices = MicrophoneCapture.devices
+            if microphoneDevices != devices { microphoneDevices = devices }
+        }
         if solidMosaicMode != settings.solidMosaicMode { solidMosaicMode = settings.solidMosaicMode }
     }
 
@@ -67,6 +79,21 @@ final class MediaSettingsModel: ObservableObject {
         guard recordSystemAudio != value else { return }
         AppSettings.shared.recordSystemAudio = value
         recordSystemAudio = value
+    }
+
+    func setRecordMicrophone(_ value: Bool) {
+        guard recordMicrophone != value else { return }
+        AppSettings.shared.recordMicrophone = value
+        recordMicrophone = value
+        if value {
+            microphoneDevices = MicrophoneCapture.devices
+        }
+    }
+
+    func setMicrophoneDeviceID(_ value: String?) {
+        guard microphoneDeviceID != value else { return }
+        AppSettings.shared.microphoneDeviceID = value
+        microphoneDeviceID = value
     }
 
     func setSolidMosaicMode(_ value: Bool) {
@@ -494,11 +521,52 @@ struct MediaSettingsView: View {
     private var recordingCard: some View {
         VStack(spacing: 0) {
             settingRow(
-                title: "录制系统音频",
-                subtitle: "仅 MP4 · 可在开始录制时临时切换",
+                title: "系统声音",
+                subtitle: "仅 MP4 · 录制电脑播放的声音",
                 symbol: "speaker.wave.2",
                 isOn: Binding(get: { model.recordSystemAudio }, set: { model.setRecordSystemAudio($0) })
             )
+            Divider().padding(.horizontal, 14)
+            settingRow(
+                title: "麦克风",
+                subtitle: "仅 MP4 · 首次录制时请求麦克风权限",
+                symbol: "mic",
+                isOn: Binding(get: { model.recordMicrophone }, set: { model.setRecordMicrophone($0) })
+            )
+            if model.recordMicrophone {
+                Divider().padding(.horizontal, 14)
+                HStack(spacing: 8) {
+                    Text("音频输入").font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                    Picker("音频输入", selection: Binding(get: { model.microphoneDeviceID }, set: { model.setMicrophoneDeviceID($0) })) {
+                        Text("系统默认麦克风").tag(nil as String?)
+                        ForEach(model.microphoneDevices) { device in
+                            Text(device.name).tag(Optional(device.id))
+                        }
+                        if let id = model.microphoneDeviceID, !model.microphoneDevices.contains(where: { $0.id == id }) {
+                            Text("原设备不可用").tag(Optional(id))
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .accessibilityLabel("麦克风输入设备")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            HStack {
+                Text("默认：\(RecordingAudioSelection(system: model.recordSystemAudio, microphone: model.recordMicrophone).summary)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(nsColor: WeSnapTheme.greenText))
+                Spacer(minLength: 3)
+                Text("GIF 始终静音").font(.system(size: 11)).foregroundStyle(secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color(nsColor: WeSnapTheme.controlFill))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
             Divider().padding(.horizontal, 14)
             settingRow(
                 title: "高安全实心遮罩",
