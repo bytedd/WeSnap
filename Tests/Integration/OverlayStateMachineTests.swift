@@ -105,6 +105,89 @@ enum OverlayStateMachineTests {
                    "OCR side panel must not cover toolbar controls when avoidable")
         }
 
+        r.register(.integration, "Capture completion: double-click and Return switches are independent; editors retain Return") {
+            let settings = AppSettings.shared
+            expect(settings.doubleClickCompletesCapture && settings.returnCompletesCapture, "Both shortcuts default ON")
+            let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+            let selection = CGRect(x: 100, y: 200, width: 400, height: 250)
+            let blank = CGPoint(x: 300, y: 350)
+            func makeOverlay() -> CaptureOverlayView {
+                let overlay = CaptureOverlayView(captured: CapturedScreen(
+                    screenFrame: bounds, displayID: 0, cgImage: makeCanvas(width: 800, height: 600),
+                    scaleFactor: 1, windowRects: []), initialMouseLocation: .zero)
+                overlay.setSelectionRectForTesting(selection)
+                overlay.setLiveTextPendingForTesting(false)
+                return overlay
+            }
+            let click = try require(NSEvent.mouseEvent(with: .leftMouseDown, location: blank,
+                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 0, clickCount: 2, pressure: 1))
+            let clickUp = try require(NSEvent.mouseEvent(with: .leftMouseUp, location: blank,
+                modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 0, clickCount: 2, pressure: 0))
+            func returnEvent(_ code: UInt16 = UInt16(kVK_Return), modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+                try require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                    timestamp: 0, windowNumber: 0, context: nil, characters: "\r",
+                    charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: code))
+            }
+            let plainReturn = try returnEvent()
+            settings.doubleClickCompletesCapture = false
+            do {
+                let overlay = makeOverlay()
+                defer { overlay.releaseHeavyResources() }
+                overlay.mouseDown(with: click)
+                expect(!overlay.isCompletingCopy, "Turning off double-click keeps the selection open")
+                overlay.mouseUp(with: clickUp)
+                overlay.keyDown(with: plainReturn)
+                expect(overlay.isCompletingCopy, "Return remains enabled independently")
+            }
+            settings.doubleClickCompletesCapture = true
+            settings.returnCompletesCapture = false
+            do {
+                let overlay = makeOverlay()
+                defer { overlay.releaseHeavyResources() }
+                overlay.keyDown(with: plainReturn)
+                expect(!overlay.isCompletingCopy, "Turning off Return keeps the selection open")
+                overlay.mouseDown(with: click)
+                expect(overlay.isCompletingCopy, "Double-click remains enabled independently")
+            }
+            settings.doubleClickCompletesCapture = false
+            do {
+                let overlay = makeOverlay()
+                defer { overlay.releaseHeavyResources() }
+                overlay.keyDown(with: plainReturn)
+                expect(!overlay.isCompletingCopy)
+                // Explicit toolbar completion never depends on the two preferences.
+                overlay.toolbarDidTapDone()
+                expect(overlay.isCompletingCopy, "Done button always completes")
+            }
+            do {
+                let overlay = makeOverlay()
+                defer { overlay.releaseHeavyResources() }
+                overlay.polylineDraftPoints = [CGPoint(x: 140, y: 240), CGPoint(x: 170, y: 280)]
+                overlay.keyDown(with: plainReturn)
+                expect(!overlay.isDrawingPolyline, "Return still commits a polyline with the screenshot shortcut disabled")
+                expect(!overlay.isCompletingCopy)
+            }
+            settings.returnCompletesCapture = true
+            do {
+                let overlay = makeOverlay()
+                defer { overlay.releaseHeavyResources() }
+                overlay.beginTextEditorForTesting(at: blank)
+                expect(overlay.currentActiveTextView != nil)
+                overlay.keyDown(with: plainReturn)
+                expect(!overlay.isCompletingCopy, "Typing in an annotation must not complete the screenshot")
+            }
+            do {
+                let overlay = makeOverlay()
+                defer { overlay.releaseHeavyResources() }
+                overlay.keyDown(with: try returnEvent(modifiers: [.command]))
+                expect(!overlay.isCompletingCopy, "Modified Return is not the screenshot shortcut")
+                overlay.keyDown(with: try returnEvent(UInt16(kVK_ANSI_KeypadEnter)))
+                expect(overlay.isCompletingCopy, "Keypad Enter follows the same enabled setting")
+            }
+        }
+
         r.register(.integration, "CaptureOverlayView: screenshot mosaics stay pixelated at 1x and 2x with recording solid mode enabled") {
             AppSettings.shared.solidMosaicMode = true
             let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
@@ -136,6 +219,58 @@ enum OverlayStateMachineTests {
                 expect(dark.r < 30 && bright.r > 220 && dark.a == 255 && bright.a == 255,
                        "Screenshot mosaic must sample the image at \(scale)x irrespective of the recording preference")
             }
+        }
+
+        r.register(.integration, "CaptureOverlayView: insert local image, move, resize, delete and undo/redo") {
+            let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let overlay = CaptureOverlayView(captured: CapturedScreen(
+                screenFrame: bounds, displayID: 0,
+                cgImage: makeCanvas(width: 1440, height: 900),
+                scaleFactor: 1, windowRects: []), initialMouseLocation: .zero)
+            defer { overlay.releaseHeavyResources() }
+            let selection = CGRect(x: 200, y: 300, width: 700, height: 500)
+            overlay.setSelectionRectForTesting(selection)
+            overlay.toolbarDidToggleAnnotationDrag(true)
+            overlay.toolbar.selectTool(.rectangle)
+            let asset = ImageAnnotationAsset(cgImage: makeCanvas(width: 200, height: 100, fill: .red))
+            expect(overlay.insertImageAnnotation(asset))
+            expectEqual(overlay.currentActiveTool, .none)
+            let original = AnnotationItem.image(rect: CGRect(x: 450, y: 500, width: 200, height: 100), asset: asset)
+            expectEqual(overlay.currentAnnotations, [original])
+            expect(overlay.committedAnnotationsLayer.contents != nil)
+
+            func event(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            let center = CGPoint(x: 550, y: 550)
+            let destination = CGPoint(x: 620, y: 580)
+            overlay.mouseDown(with: event(.leftMouseDown, center))
+            overlay.mouseDragged(with: event(.leftMouseDragged, destination))
+            overlay.mouseUp(with: event(.leftMouseUp, destination))
+            let moved = original.translated(by: 70, dy: 30)
+            expectEqual(overlay.currentAnnotations, [moved])
+
+            let handle = CGPoint(x: 720, y: 630)
+            let larger = CGPoint(x: 820, y: 680)
+            overlay.mouseDown(with: event(.leftMouseDown, handle))
+            overlay.mouseDragged(with: event(.leftMouseDragged, larger))
+            overlay.mouseUp(with: event(.leftMouseUp, larger))
+            let resized = AnnotationItem.image(rect: CGRect(x: 520, y: 530, width: 300, height: 150), asset: asset)
+            expectEqual(overlay.currentAnnotations, [resized])
+            let exported = try require(overlay.renderedFinalImage())
+            expectPixelClose(exported, x: 400, yTop: 200, r: 255, g: 0, b: 0)
+
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations, [moved])
+            overlay.toolbarDidTapRedo()
+            expectEqual(overlay.currentAnnotations, [resized])
+            overlay.deleteAnnotation(at: 0)
+            expect(overlay.currentAnnotations.isEmpty)
+            overlay.toolbarDidTapUndo()
+            expectEqual(overlay.currentAnnotations, [resized])
+            overlay.toolbarDidTapRedo()
+            expect(overlay.currentAnnotations.isEmpty)
         }
 
         r.register(.integration, "CaptureOverlayView: emoji placement, move, resize, undo and toolbar drag") {
@@ -561,6 +696,7 @@ enum OverlayStateMachineTests {
         }
 
         r.register(.integration, "CaptureOverlayView: handle hover cursor, arrow/text handle drag, text double-click re-edit & context menu") {
+            AppSettings.shared.doubleClickCompletesCapture = false // Text editing is independent of capture completion.
             let img = makeCanvas(width: 800, height: 600, fill: .white)
             let captured = CapturedScreen(
                 screenFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
