@@ -83,6 +83,7 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     var emojiCursorCache: [String: NSCursor] = [:]
     var isShowingEmojiGhost: Bool = false
     var isDismissed: Bool = false
+    var isRequestingMicrophonePermission = false
 
     // Lazy sampler avoids copying 33-86 MB full-screen pixels synchronously on main thread at launch
     // and releases backing memory cleanly in releaseHeavyResources().

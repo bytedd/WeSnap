@@ -100,7 +100,7 @@ extension CaptureOverlayView {
         guard annotationStore.indices.contains(index) else { return }
         let clampToSelection: Bool
         switch originalItem {
-        case .arrow, .line, .polyline, .rectangle, .ellipse, .emoji:
+        case .arrow, .line, .polyline, .rectangle, .ellipse, .emoji, .image:
             clampToSelection = true
         default:
             clampToSelection = false
