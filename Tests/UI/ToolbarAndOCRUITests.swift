@@ -2,10 +2,10 @@ import Cocoa
 import SwiftUI
 
 private final class SpyToolbarDelegate: ToolbarViewDelegate {
-    var openedSettingsCount = 0
     var startedGIFCount = 0
     var mp4AudioChoices: [RecordingAudioSelection] = []
     var tappedDoneCount = 0
+    var pinnedCount = 0
     var insertImageCount = 0
     var selectedTools: [AnnotationTool] = []
     var updatedStyles: [AnnotationStyle] = []
@@ -24,11 +24,10 @@ private final class SpyToolbarDelegate: ToolbarViewDelegate {
     func toolbarDidTapUndo() {}
     func toolbarDidTapRedo() {}
     func toolbarDidTapOCR() {}
-    func toolbarDidTapPin() {}
+    func toolbarDidTapPin() { pinnedCount += 1 }
     func toolbarDidTapSave() {}
     func toolbarDidTapCancel() {}
     func toolbarDidTapDone() { tappedDoneCount += 1 }
-    func toolbarDidTapOpenSettings() { openedSettingsCount += 1 }
 }
 
 enum ToolbarAndOCRUITests {
@@ -84,13 +83,23 @@ enum ToolbarAndOCRUITests {
             let mainBar = try require(findView(in: toolbar, identifier: "toolbar.mainBar"), "toolbar.mainBar must exist")
             let doneBtn = try require(findView(in: mainBar, identifier: "toolbar.done") as? NSButton, "toolbar.done must exist")
             let cancelBtn = try require(findView(in: mainBar, identifier: "toolbar.cancel") as? NSButton, "toolbar.cancel must exist")
-            let settingsBtn = try require(findView(in: mainBar, identifier: "toolbar.openSettings") as? NSButton, "toolbar.openSettings must exist")
-            let gifBtn = try require(findView(in: mainBar, identifier: "toolbar.recordGIF") as? NSButton, "toolbar.recordGIF must exist")
+            let optionsBtn = try require(findView(in: mainBar, identifier: "toolbar.options") as? NSButton)
+            let recordBtn = try require(findView(in: mainBar, identifier: "toolbar.recordVideo") as? NSButton)
+            let insertBtn = try require(findView(in: mainBar, identifier: "toolbar.tool.emoji") as? NSButton)
+            let ocrBtn = try require(findView(in: mainBar, identifier: "toolbar.ocr") as? NSButton)
+            let pinBtn = try require(findView(in: mainBar, identifier: "toolbar.pin") as? NSButton)
+            let saveBtn = try require(findView(in: mainBar, identifier: "toolbar.save") as? NSButton)
+            expect(findView(in: mainBar, identifier: "toolbar.openSettings") == nil)
+            expect(findView(in: mainBar, identifier: "toolbar.recordGIF") == nil)
 
             let mainButtons = findDescendants(in: mainBar, ofType: NSButton.self)
             let maxMinX = mainButtons.map(\.frame.minX).max() ?? -1
             expectEqual(doneBtn.frame.minX, maxMinX, "Done checkmark must be strictly the rightmost button in mainBar")
-            expect(settingsBtn.frame.maxX < cancelBtn.frame.minX && cancelBtn.frame.maxX < doneBtn.frame.minX, "Order must be Open Settings -> Cancel -> Done")
+            expectEqual(mainButtons.count, 18, "Main bar must have exactly 18 commands")
+            expect(optionsBtn.frame.maxX < ocrBtn.frame.minX && ocrBtn.frame.maxX < recordBtn.frame.minX)
+            expect(recordBtn.frame.maxX < pinBtn.frame.minX && pinBtn.frame.maxX < saveBtn.frame.minX &&
+                   saveBtn.frame.maxX < cancelBtn.frame.minX && cancelBtn.frame.maxX < doneBtn.frame.minX,
+                   "Output order must be Pin -> Save -> Cancel -> Copy")
 
             let lineBtn = try require(findView(in: mainBar, identifier: "toolbar.tool.line") as? NSButton, "toolbar.tool.line must exist")
             let arrowBtn = try require(findView(in: mainBar, identifier: "toolbar.tool.arrow") as? NSButton, "toolbar.tool.arrow must exist")
@@ -114,15 +123,61 @@ enum ToolbarAndOCRUITests {
             expectEqual(toolbar.style.lineOrientation, .polyline)
             expectEqual(spy.updatedStyles.last?.lineOrientation, .polyline)
 
-            let imageBtn = try require(findView(in: mainBar, identifier: "toolbar.insertImage") as? NSButton)
+            insertBtn.performClick(nil)
+            toolbar.layoutBars(styleBarBelow: true)
+            toolbar.layoutSubtreeIfNeeded()
+            let imageBtn = try require(findView(in: toolbar.emojiBar, identifier: "toolbar.insertImage") as? NSButton)
+            expect(!toolbar.emojiBar.isHidden)
             imageBtn.performClick(nil)
-            expectEqual(spy.insertImageCount, 1, "Image button routes to native picker")
-            doneBtn.performClick(nil)
-            settingsBtn.performClick(nil)
-            gifBtn.performClick(nil)
-            expectEqual(spy.tappedDoneCount, 1)
-            expectEqual(spy.openedSettingsCount, 1)
+            expectEqual(spy.insertImageCount, 1, "Image button in insertion panel routes to native picker")
+            expectEqual(toolbar.emojiButtons.count, 60)
+
+            let recordingMenu = toolbar.makeRecordingMenu()
+            expectEqual(recordingMenu.items.filter { !$0.isSeparatorItem }.count, 5)
+            let gifItem = try require(recordingMenu.items.first)
+            if let action = gifItem.action { NSApp.sendAction(action, to: gifItem.target, from: gifItem) }
             expectEqual(spy.startedGIFCount, 1)
+            let defaultEntry = recordingMenu.items.filter { $0.state == .on }
+            expectEqual(defaultEntry.count, 1)
+            expectEqual(defaultEntry.first?.tag, RecordingAudioSelection.all.firstIndex(of: savedAudio))
+            doneBtn.performClick(nil)
+            expectEqual(spy.tappedDoneCount, 1)
+            toolbar.setDoneEnabled(false)
+            expect(!doneBtn.isEnabled)
+            expectEqual(doneBtn.attributedTitle.string, "复制中…")
+            toolbar.setDoneEnabled(true)
+
+            toolbar.fitMainBar(to: 600)
+            expect(toolbar.mainPreferredSize.width <= 600)
+            let optionsMenu = toolbar.makeOptionsMenu()
+            let overflow = optionsMenu.items.compactMap { $0.representedObject as? ToolbarIconButton }
+            expect(!overflow.isEmpty && overflow.allSatisfy(\.isHidden))
+            expect(overflow.contains { $0 === pinBtn })
+            let pinItem = try require(optionsMenu.items.first { ($0.representedObject as? NSButton) === pinBtn })
+            if let action = pinItem.action { NSApp.sendAction(action, to: pinItem.target, from: pinItem) }
+            expectEqual(spy.pinnedCount, 1, "Overflow must invoke the original pin action")
+            let dragItem = try require(optionsMenu.items.first)
+            expectEqual(dragItem.state, .on)
+            if let action = dragItem.action { NSApp.sendAction(action, to: dragItem.target, from: dragItem) }
+            expect(!toolbar.isAnnotationDragEnabled)
+            expectEqual(toolbar.makeOptionsMenu().items.first?.state, .off)
+            expect(!cancelBtn.isHidden && !doneBtn.isHidden && !recordBtn.isHidden && !insertBtn.isHidden)
+            toolbar.fitMainBar(to: 1100)
+            expect(!pinBtn.isHidden, "Expanded display must restore hidden commands")
+
+            // At either display edge, secondary cards flip without relocating the main bar.
+            let display = NSView(frame: CGRect(x: 0, y: 0, width: 1100, height: 600))
+            display.addSubview(toolbar)
+            for bottom in [true, false] {
+                let main = CGRect(x: 20, y: bottom ? 15 : 535,
+                                  width: toolbar.mainPreferredSize.width, height: toolbar.mainHeight)
+                toolbar.place(mainFrame: main, styleBarBelow: bottom)
+                expectEqual(toolbar.convert(toolbar.mainBar.frame, to: display), main)
+                expect(toolbar.visibleChromeFrames.allSatisfy { display.bounds.contains($0) })
+                let picker = toolbar.convert(toolbar.emojiBar.frame, to: display)
+                expect(bottom ? picker.minY > main.maxY : picker.maxY < main.minY,
+                       "Insertion palette must flip to the side with enough screen space")
+            }
         }
 
         r.register(.ui, "ShortcutRecorderView & SwiftUI menu panel: layout and global watermark state transitions") {

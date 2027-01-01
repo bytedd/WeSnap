@@ -117,11 +117,11 @@ enum HardeningRegressionTests {
         r.register(.ui, "ToolbarView: transparent dead-zone passes hitTest & disabled button clears hover") {
             let toolbar = ToolbarView()
             toolbar.selectTool(.brush)
-            let size = toolbar.preferredSize
-            toolbar.place(at: NSRect(x: 40, y: 40, width: size.width, height: size.height), styleBarBelow: true)
+            let size = toolbar.mainPreferredSize
+            toolbar.place(mainFrame: NSRect(x: 40, y: 100, width: size.width, height: size.height), styleBarBelow: true)
             toolbar.layoutSubtreeIfNeeded()
 
-            let insideMainSuper = NSPoint(x: 40 + size.width / 2, y: 40 + size.height - 20)
+            let insideMainSuper = NSPoint(x: 40 + size.width / 2, y: 100 + size.height - 20)
             expect(toolbar.containsChromePoint(insideMainSuper), "Point inside mainBar must be recognized as toolbar chrome")
             expect(toolbar.hitTest(insideMainSuper) != nil, "Point inside mainBar must hit-test to a subview")
 

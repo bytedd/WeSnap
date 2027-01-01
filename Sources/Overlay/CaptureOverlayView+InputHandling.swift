@@ -711,6 +711,10 @@ extension CaptureOverlayView {
             discardActivePolyline()
             return
         }
+        if toolbar.showsStyleBar {
+            toolbar.selectTool(.none)
+            return
+        }
         toolbarDidTapCancel()
     }
 

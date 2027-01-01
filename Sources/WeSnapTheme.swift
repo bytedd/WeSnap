@@ -9,6 +9,7 @@ enum WeSnapTheme {
     // Brand & Accent Colors (sRGB)
     static let green = NSColor(srgbRed: 0.03, green: 0.76, blue: 0.38, alpha: 1.0)
     static let greenText = NSColor(srgbRed: 0.02, green: 0.43, blue: 0.24, alpha: 1.0)
+    static let primaryActionGreen = NSColor(srgbRed: 0.0, green: 0.51, blue: 0.26, alpha: 1.0)
     static let cancelRed = NSColor(srgbRed: 0.96, green: 0.33, blue: 0.33, alpha: 1.0)
 
     // Surfaces & Borders (sRGB)

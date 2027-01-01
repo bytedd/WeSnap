@@ -134,11 +134,16 @@ final class ToolbarHoverTooltipController {
 /// Hoverable icon button matching macOS WeChat's clean light toolbar feel.
 final class ToolbarIconButton: NSButton {
     var isToolActive: Bool = false { didSet { refreshBackground() } }
+    var isMenuOpen: Bool = false { didSet { refreshBackground() } }
+    var isPrimaryAction: Bool = false { didSet { refreshBackground() } }
+    var isCancelAction: Bool = false { didSet { refreshBackground() } }
+    var showsStatusIndicator: Bool = false { didSet { refreshBackground() } }
     var hoverTitle: String = ""
     var hoverDetail: String = ""
     var onHoverChange: ((NSButton, Bool, String, String) -> Void)?
     private var isHovered: Bool = false { didSet { refreshBackground() } }
     private var trackingAreaRef: NSTrackingArea?
+    private let statusDot = CALayer()
 
     override var isEnabled: Bool {
         didSet {
@@ -177,13 +182,32 @@ final class ToolbarIconButton: NSButton {
         super.mouseDown(with: event)
     }
 
+    override func layout() {
+        super.layout()
+        statusDot.frame = CGRect(x: bounds.maxX - 8, y: bounds.maxY - 9, width: 5, height: 5)
+    }
+
     private func refreshBackground() {
-        if isToolActive {
+        if isPrimaryAction {
+            layer?.backgroundColor = (isHovered && isEnabled ? WeSnapTheme.greenText : WeSnapTheme.primaryActionGreen).cgColor
+        } else if isToolActive || isMenuOpen {
             layer?.backgroundColor = WeSnapTheme.green.withAlphaComponent(0.14).cgColor
         } else if isHovered && isEnabled {
             layer?.backgroundColor = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.065).cgColor
         } else {
             layer?.backgroundColor = NSColor.clear.cgColor
+        }
+        if isCancelAction {
+            contentTintColor = isHovered && isEnabled ? WeSnapTheme.cancelRed : WeSnapTheme.iconNormal
+        }
+        if showsStatusIndicator {
+            if statusDot.superlayer == nil { layer?.addSublayer(statusDot) }
+            statusDot.cornerRadius = 2.5
+            statusDot.backgroundColor = WeSnapTheme.textPrimary.cgColor
+            statusDot.isHidden = false
+            needsLayout = true
+        } else {
+            statusDot.isHidden = true
         }
     }
 }

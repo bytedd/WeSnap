@@ -33,12 +33,13 @@ extension CaptureOverlayView {
             return
         }
         refreshWatermarkAvailability(forceRevalidate: true)
+        toolbar.fitMainBar(to: max(0, bounds.width - 20))
         let placement = CaptureOverlayGeometry.toolbarPlacement(
             selectionRect: rect,
-            toolbarSize: toolbar.preferredSize,
+            toolbarSize: toolbar.mainPreferredSize,
             bounds: bounds
         )
-        toolbar.place(at: placement.frame, styleBarBelow: placement.styleBarBelow)
+        toolbar.place(mainFrame: placement.frame, styleBarBelow: placement.styleBarBelow)
         toolbar.isHidden = false
         syncWatermarkLayer(allowRasterize: true)
     }
@@ -481,14 +482,4 @@ extension CaptureOverlayView {
         }
     }
 
-    func toolbarDidTapOpenSettings() {
-        cancelActiveDragIfNeeded()
-        commitActiveTextEditor()
-        commitActivePolyline()
-        let openSettings = onOpenPreferences
-        onFinish?()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            openSettings?()
-        }
-    }
 }

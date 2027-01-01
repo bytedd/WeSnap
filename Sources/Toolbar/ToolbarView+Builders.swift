@@ -37,6 +37,7 @@ extension ToolbarView {
             }
         }
         dragGrip.setAccessibilityIdentifier("toolbar.dragGrip")
+        dragGrip.setAccessibilityLabel("拖动工具栏")
         dragGrip.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             dragGrip.widthAnchor.constraint(equalToConstant: 20),
@@ -51,116 +52,88 @@ extension ToolbarView {
         stack.addArrangedSubview(dragGrip)
         addDivider()
 
-        let tools: [(AnnotationTool, String, String, String)] = [
-            (.rectangle, "rectangle", "矩形标注", "框选重点区域"),
-            (.ellipse, "circle", "椭圆标注", "圈出重点内容"),
-            (.arrow, "arrow.up.right", "箭头标注", "绘制指向箭头"),
-            (.line, "line.diagonal", "直线 / 折线", "绘制水平直线、垂直直线、自由斜线或连续折线"),
-            (.brush, "scribble", "画笔涂鸦", "自由手绘线条"),
-            (.mosaic, "checkerboard.rectangle", "像素马赛克", "涂抹真实像素格马赛克（防 Depix 还原）"),
-            (.solidMask, "square.fill", "色块遮罩", "纯色涂抹遮挡敏感信息，支持在下方选色"),
-            (.text, "t.square", "添加文字", "在截图上输入文字说明"),
-            (.emoji, "face.smiling", "添加表情", "选择表情后点击选区放置，按住拖拽可定大小")
-        ]
-
-        for (tool, symbol, title, detail) in tools {
-            let btn = makeIconButton(symbol: symbol, title: title, detail: detail, action: #selector(toolButtonClicked(_:)))
-            btn.tag = tagForTool(tool)
-            btn.setAccessibilityIdentifier("toolbar.tool.\(tool)")
-            toolButtons[tool] = btn
-            stack.addArrangedSubview(btn)
+        func addTool(_ tool: AnnotationTool, symbol: String, title: String, detail: String,
+                     menu: Bool = false) -> ToolbarIconButton {
+            let button = makeIconButton(symbol: symbol, title: title, detail: detail,
+                                        action: #selector(toolButtonClicked(_:)), width: menu ? 44 : 36)
+            if menu { button.image = makeMenuSymbol(symbol, accessibilityDescription: title) }
+            button.tag = tagForTool(tool)
+            button.setAccessibilityIdentifier("toolbar.tool.\(tool)")
+            toolButtons[tool] = button
+            stack.addArrangedSubview(button)
+            return button
         }
 
-        let insertImageButton = makeIconButton(
-            symbol: "photo.badge.plus",
-            title: "插入图片",
-            detail: "从本地选择图片，插入后可拖拽移动、拖动四角等比缩放",
-            action: #selector(insertImageClicked)
-        )
-        insertImageButton.setAccessibilityIdentifier("toolbar.insertImage")
-        stack.addArrangedSubview(insertImageButton)
-
-        dragToggleButton = makeIconButton(
-            symbol: "arrow.up.and.down.and.arrow.left.and.right",
-            title: "拖动标注：已开启",
-            detail: "点击关闭，避免画图时误拖动已有线条或框",
-            action: #selector(dragToggleClicked)
-        )
-        dragToggleButton.setAccessibilityIdentifier("toolbar.dragToggle")
-        refreshDragToggleButton()
-        stack.addArrangedSubview(dragToggleButton)
-
-        watermarkButton = makeIconButton(
-            symbol: "seal",
-            title: "调整水印位置",
-            detail: "本次截图/录屏临时拖拽水印位置或缩放，不影响默认设置",
-            action: #selector(watermarkEditClicked)
-        )
-        watermarkButton.setAccessibilityIdentifier("toolbar.watermarkEdit")
-        refreshWatermarkButton()
-        stack.addArrangedSubview(watermarkButton)
+        _ = addTool(.rectangle, symbol: "rectangle", title: "矩形标注", detail: "框选重点区域")
+        let ellipse = addTool(.ellipse, symbol: "circle", title: "椭圆标注", detail: "圈出重点内容")
+        let arrow = addTool(.arrow, symbol: "arrow.up.right", title: "箭头标注", detail: "绘制指向箭头")
+        let line = addTool(.line, symbol: "line.diagonal", title: "直线 / 折线",
+                           detail: "绘制水平直线、垂直直线、自由斜线或连续折线")
+        let brush = addTool(.brush, symbol: "scribble", title: "画笔涂鸦", detail: "自由手绘线条")
+        let text = addTool(.text, symbol: "t.square", title: "添加文字", detail: "在截图上输入文字说明")
+        text.image = makeTextAnnotationImage()
+        _ = addTool(.emoji, symbol: "plus.square", title: "插入内容",
+                    detail: "选择表情或插入本地图片", menu: true)
 
         addDivider()
-
-        recordGIFButton = makeIconButton(
-            symbol: "record.circle",
-            title: "录制 GIF",
-            detail: "点击录制选区 GIF（12fps 静音，最长60秒，保存可选质量）",
-            action: #selector(startGIFRecording)
-        )
-        recordGIFButton.setAccessibilityIdentifier("toolbar.recordGIF")
-        recordGIFButton.image = makeGIFBadgeImage()
-        stack.addArrangedSubview(recordGIFButton)
-
-        recordVideoButton = makeIconButton(
-            symbol: "video",
-            title: "录制视频",
-            detail: "点击选择录制选区 MP4 视频的系统声音与麦克风音源",
-            action: #selector(recordVideoMenuClicked)
-        )
-        recordVideoButton.setAccessibilityIdentifier("toolbar.recordVideo")
-        stack.addArrangedSubview(recordVideoButton)
-
+        _ = addTool(.mosaic, symbol: "checkerboard.rectangle", title: "像素马赛克",
+                    detail: "涂抹真实像素格马赛克（防 Depix 还原）")
+        _ = addTool(.solidMask, symbol: "square.fill", title: "色块遮罩",
+                    detail: "纯色涂抹遮挡敏感信息，支持在下方选色")
         addDivider()
 
         undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注（⌘Z）", action: #selector(undoClicked))
         undoButton.setAccessibilityIdentifier("toolbar.undo")
         redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注（⇧⌘Z）", action: #selector(redoClicked))
         redoButton.setAccessibilityIdentifier("toolbar.redo")
-        undoButton.isEnabled = false
-        redoButton.isEnabled = false
-        undoButton.alphaValue = 0.32
-        redoButton.alphaValue = 0.32
+        setUndoRedoEnabled(canUndo: false, canRedo: false)
         stack.addArrangedSubview(undoButton)
         stack.addArrangedSubview(redoButton)
 
-        let ocrBtn = makeIconButton(symbol: "text.viewfinder", title: "提取文字", detail: "离线识别选区内的中英文文字", action: #selector(ocrClicked))
-        ocrBtn.setAccessibilityIdentifier("toolbar.ocr")
-        stack.addArrangedSubview(ocrBtn)
-
-        let saveBtn = makeIconButton(symbol: "square.and.arrow.down", title: "保存图片", detail: "将截图导出为 PNG 文件", action: #selector(saveClicked))
-        saveBtn.setAccessibilityIdentifier("toolbar.save")
-        stack.addArrangedSubview(saveBtn)
-
-        let pinBtn = makeIconButton(symbol: "pin", title: "贴图置顶", detail: "将截图悬浮钉在桌面最上层", action: #selector(pinClicked))
-        pinBtn.setAccessibilityIdentifier("toolbar.pin")
-        stack.addArrangedSubview(pinBtn)
-
-        let settingsBtn = makeIconButton(symbol: "gearshape", title: "打开主界面", detail: "退出当前截图并打开 WeSnap 设置主界面", action: #selector(openSettingsClicked))
-        settingsBtn.setAccessibilityIdentifier("toolbar.openSettings")
-        stack.addArrangedSubview(settingsBtn)
-
+        optionsButton = makeIconButton(symbol: "slider.horizontal.3", title: "编辑选项",
+                                      detail: "标注拖动、水印调整及其他操作", action: #selector(optionsMenuClicked), width: 44)
+        optionsButton.image = makeMenuSymbol("slider.horizontal.3", accessibilityDescription: "编辑选项")
+        optionsButton.setAccessibilityIdentifier("toolbar.options")
+        stack.addArrangedSubview(optionsButton)
         addDivider()
 
-        let cancelBtn = makeIconButton(symbol: "xmark", title: "取消截图", detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked), weight: .regular)
-        cancelBtn.contentTintColor = cancelRed
-        cancelBtn.setAccessibilityIdentifier("toolbar.cancel")
-        stack.addArrangedSubview(cancelBtn)
+        let ocr = makeIconButton(symbol: "text.viewfinder", title: "提取文字", detail: "离线识别选区内的中英文文字", action: #selector(ocrClicked))
+        ocr.setAccessibilityIdentifier("toolbar.ocr")
+        stack.addArrangedSubview(ocr)
 
-        doneButton = makeIconButton(symbol: "checkmark", title: "完成并复制", detail: "确认截图并复制到剪贴板", action: #selector(doneClicked), weight: .semibold)
-        doneButton.contentTintColor = weChatGreen
+        recordVideoButton = makeIconButton(symbol: "video", title: "录制选区",
+            detail: "选择 GIF 动图或 MP4 视频（可选择音源）", action: #selector(recordVideoMenuClicked), width: 44)
+        recordVideoButton.image = makeMenuSymbol("video", accessibilityDescription: "录制选区")
+        recordVideoButton.setAccessibilityIdentifier("toolbar.recordVideo")
+        stack.addArrangedSubview(recordVideoButton)
+        addDivider()
+
+        let pin = makeIconButton(symbol: "pin", title: "贴图置顶", detail: "将截图悬浮钉在桌面最上层", action: #selector(pinClicked))
+        pin.setAccessibilityIdentifier("toolbar.pin")
+        stack.addArrangedSubview(pin)
+
+        let save = makeIconButton(symbol: "square.and.arrow.down", title: "保存图片", detail: "将截图导出为 PNG 文件", action: #selector(saveClicked))
+        save.setAccessibilityIdentifier("toolbar.save")
+        stack.addArrangedSubview(save)
+
+        let cancel = makeIconButton(symbol: "xmark", title: "取消截图",
+            detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked), weight: .regular)
+        cancel.isCancelAction = true
+        cancel.setAccessibilityIdentifier("toolbar.cancel")
+        stack.addArrangedSubview(cancel)
+
+        doneButton = makeIconButton(symbol: "checkmark", title: "完成并复制", detail: "确认截图并复制到剪贴板",
+                                    action: #selector(doneClicked), weight: .semibold, width: 76)
+        doneButton.isPrimaryAction = true
+        doneButton.imagePosition = .imageLeading
+        doneButton.contentTintColor = .white
+        doneButton.image = makeCopyCheckmarkImage()
+        updateDoneTitle(enabled: true)
         doneButton.setAccessibilityIdentifier("toolbar.done")
         stack.addArrangedSubview(doneButton)
+
+        overflowCandidates = [pin, redoButton, ellipse, line, save, ocr, brush, arrow, text]
+        refreshOptionsButton()
     }
 
     func setupStyleBar() {
@@ -184,7 +157,7 @@ extension ToolbarView {
             stack.bottomAnchor.constraint(equalTo: styleBar.bottomAnchor)
         ])
 
-        let normalLineColor = NSColor(srgbRed: 0.35, green: 0.35, blue: 0.35, alpha: 1.0)
+        let normalLineColor = iconNormalColor
         let lineModes: [(LineOrientation, Int, String, String, String)] = [
             (.horizontal, 0, "水平直线", "拖拽绘制严格水平的直线", "horizontal"),
             (.vertical, 1, "垂直直线", "拖拽绘制严格垂直的直线", "vertical"),
@@ -194,7 +167,7 @@ extension ToolbarView {
         for (mode, tag, title, detail, idSuffix) in lineModes {
             cachedLineModeImages[mode] = (
                 normal: makeLineOrientationImage(mode, color: normalLineColor),
-                selected: makeLineOrientationImage(mode, color: weChatGreen)
+                selected: makeLineOrientationImage(mode, color: WeSnapTheme.greenText)
             )
             let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
             btn.isBordered = false
@@ -202,6 +175,7 @@ extension ToolbarView {
             btn.tag = tag
             btn.hoverTitle = title
             btn.hoverDetail = detail
+            btn.setAccessibilityLabel(title)
             btn.onHoverChange = { [weak self] button, entered, t, d in
                 if entered {
                     self?.tooltipController.buttonDidEnter(button, title: t, detail: d)
@@ -231,7 +205,15 @@ extension ToolbarView {
         let normalDotColor = NSColor(srgbRed: 0.38, green: 0.38, blue: 0.38, alpha: 1.0)
         cachedSizeDotImages = dotDiameters.map { d in
             (normal: makeCircleImage(diameter: d, color: normalDotColor),
-             selected: makeCircleImage(diameter: d, color: weChatGreen))
+             selected: makeCircleImage(diameter: d, color: WeSnapTheme.greenText))
+        }
+        cachedTextSizeImages = [12.0, 15.0, 19.0].map { size in
+            (normal: makeLetterImage("A", fontSize: size, color: normalDotColor),
+             selected: makeLetterImage("A", fontSize: size, color: WeSnapTheme.greenText))
+        }
+        cachedMosaicSizeImages = [6, 4, 3].map { count in
+            (normal: makeMosaicSizeImage(gridCount: count, color: normalDotColor),
+             selected: makeMosaicSizeImage(gridCount: count, color: WeSnapTheme.greenText))
         }
         for (idx, _) in dotDiameters.enumerated() {
             let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
@@ -278,6 +260,9 @@ extension ToolbarView {
             btn.layer?.borderWidth = 1.0
             btn.layer?.borderColor = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.18).cgColor
             btn.setAccessibilityIdentifier("toolbar.color.\(idx)")
+            let colorNames = ["红色", "黄色", "蓝色", "绿色", "黑色", "白色"]
+            btn.setAccessibilityLabel(colorNames[idx])
+            btn.toolTip = colorNames[idx]
             btn.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 btn.widthAnchor.constraint(equalToConstant: 22),
@@ -296,7 +281,7 @@ extension ToolbarView {
         addSubview(emojiBar)
         let stack = NSStackView()
         stack.orientation = .vertical
-        stack.alignment = .centerX
+        stack.alignment = .leading
         stack.spacing = emojiSpacing
         stack.edgeInsets = NSEdgeInsets(top: emojiVerticalPadding, left: emojiHorizontalPadding,
                                         bottom: emojiVerticalPadding, right: emojiHorizontalPadding)
@@ -308,6 +293,36 @@ extension ToolbarView {
             stack.topAnchor.constraint(equalTo: emojiBar.topAnchor),
             stack.bottomAnchor.constraint(equalTo: emojiBar.bottomAnchor)
         ])
+
+        let imageButton = makeIconButton(symbol: "photo", title: "插入本地图片…",
+                                         detail: "选择本地图片作为标注", action: #selector(insertImageClicked),
+                                         width: CGFloat(Self.emojiRows[0].count) * emojiButtonSize +
+                                             CGFloat(Self.emojiRows[0].count - 1) * emojiSpacing,
+                                         height: imageInsertHeight)
+        imageButton.title = "插入本地图片…"
+        imageButton.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        imageButton.imagePosition = .imageLeading
+        imageButton.alignment = .left
+        imageButton.setAccessibilityIdentifier("toolbar.insertImage")
+        stack.addArrangedSubview(imageButton)
+
+        let divider = NSView()
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = WeSnapTheme.floatingCardBorder.cgColor
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(divider)
+        NSLayoutConstraint.activate([
+            divider.widthAnchor.constraint(equalTo: imageButton.widthAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1)
+        ])
+
+        let label = NSTextField(labelWithString: "选择表情")
+        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.textColor = WeSnapTheme.textPrimary
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.heightAnchor.constraint(equalToConstant: emojiLabelHeight).isActive = true
+        stack.addArrangedSubview(label)
+
         for symbols in Self.emojiRows {
             let row = NSStackView()
             row.orientation = .horizontal
@@ -316,10 +331,11 @@ extension ToolbarView {
             for symbol in symbols {
                 let button = ToolbarEmojiButton(title: symbol, target: self, action: #selector(emojiClicked(_:)))
                 button.isBordered = false
-                button.font = NSFont.systemFont(ofSize: 23)
+                button.font = NSFont.systemFont(ofSize: 22)
                 button.wantsLayer = true
                 button.layer?.cornerRadius = 7
                 button.setAccessibilityIdentifier("toolbar.emoji.\(symbol)")
+                button.setAccessibilityLabel(symbol)
                 button.onMouseMoved = { [weak self] event in self?.onEmojiMouseMoved?(event) }
                 button.translatesAutoresizingMaskIntoConstraints = false
                 NSLayoutConstraint.activate([
@@ -337,45 +353,39 @@ extension ToolbarView {
     func refreshEmojiSelection() {
         for button in emojiButtons {
             button.isEmojiSelected = (button.title == selectedEmoji)
+            button.setAccessibilityValue(button.isEmojiSelected ? "已选中" : "未选中")
         }
     }
 
-    func refreshDragToggleButton() {
-        guard let btn = dragToggleButton else { return }
-        btn.isToolActive = isAnnotationDragEnabled
-        btn.contentTintColor = isAnnotationDragEnabled ? weChatGreen : iconNormalColor
-        if isAnnotationDragEnabled {
-            btn.hoverTitle = "拖动标注：已开启"
-            btn.hoverDetail = "点击关闭，避免画图时误拖动已有线条或框"
-        } else {
-            btn.hoverTitle = "拖动标注：已关闭"
-            btn.hoverDetail = "点击开启，悬停已有标注可拖动调整位置"
+    func refreshOptionsButton() {
+        guard let button = optionsButton else { return }
+        let hiddenToolSelected = toolButtons[activeTool]?.isHidden == true
+        button.isToolActive = isWatermarkEditEnabled || hiddenToolSelected
+        button.contentTintColor = button.isToolActive ? WeSnapTheme.greenText : iconNormalColor
+        button.showsStatusIndicator = !isAnnotationDragEnabled
+        button.hoverTitle = isWatermarkEditEnabled ? "编辑选项 · 正在调整水印" : "编辑选项"
+        button.hoverDetail = isAnnotationDragEnabled ? "允许拖动标注；本次水印调整" : "已关闭标注拖动；点击可恢复"
+        if overflowCandidates.contains(where: \.isHidden) {
+            button.hoverDetail += "；其他工具"
         }
+        button.setAccessibilityLabel(button.hoverTitle)
+        button.setAccessibilityValue(button.hoverDetail)
     }
 
-    func refreshWatermarkButton() {
-        guard let btn = watermarkButton else { return }
-        btn.isEnabled = isWatermarkEditAvailable
-        btn.alphaValue = isWatermarkEditAvailable ? 1.0 : 0.32
-        btn.isToolActive = isWatermarkEditEnabled
-        btn.contentTintColor = isWatermarkEditEnabled ? weChatGreen : iconNormalColor
-        if !isWatermarkEditAvailable {
-            btn.hoverTitle = "未设置有效水印"
-            btn.hoverDetail = "请先在设置中启用水印并填写内容或选择有效图片"
-        } else if isWatermarkEditEnabled {
-            btn.hoverTitle = "调整水印：进行中"
-            btn.hoverDetail = "拖拽水印移动位置，拖拽四角缩放（仅对本次生效）"
-        } else {
-            btn.hoverTitle = "调整水印位置"
-            btn.hoverDetail = "本次截图/录屏临时拖拽水印位置或缩放，不影响默认设置"
-        }
+    func updateDoneTitle(enabled: Bool) {
+        doneButton.attributedTitle = NSAttributedString(string: enabled ? "复制" : "复制中…", attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ])
+        doneButton.setAccessibilityLabel(enabled ? "完成并复制" : "正在复制截图")
     }
 
     func refreshToolButtons() {
         for (tool, btn) in toolButtons {
             let isSelected = (tool == activeTool)
             btn.isToolActive = isSelected
-            btn.contentTintColor = isSelected ? weChatGreen : iconNormalColor
+            btn.contentTintColor = isSelected ? WeSnapTheme.greenText : iconNormalColor
+            btn.setAccessibilityValue(isSelected ? "已选中" : "未选中")
         }
     }
 
@@ -387,6 +397,7 @@ extension ToolbarView {
             if showLineModes {
                 let selected = (mode == style.lineOrientation)
                 btn.isToolActive = selected
+                btn.setAccessibilityValue(selected ? "已选中" : "未选中")
                 if let pair = cachedLineModeImages[mode] {
                     btn.image = selected ? pair.selected : pair.normal
                 }
@@ -402,11 +413,27 @@ extension ToolbarView {
             selectedSizeIdx = AnnotationStyle.lineWidths.firstIndex(of: style.lineWidth) ?? 0
         }
 
+        let sizeImages: [(normal: NSImage, selected: NSImage)]
+        switch activeTool {
+        case .text: sizeImages = cachedTextSizeImages
+        case .mosaic: sizeImages = cachedMosaicSizeImages
+        default: sizeImages = cachedSizeDotImages
+        }
         for (idx, btn) in sizeButtons.enumerated() {
             let selected = (idx == selectedSizeIdx)
             btn.isToolActive = selected
-            if idx < cachedSizeDotImages.count {
-                btn.image = selected ? cachedSizeDotImages[idx].selected : cachedSizeDotImages[idx].normal
+            let title: String
+            switch activeTool {
+            case .text: title = "字号 \(Int(AnnotationStyle.fontSizes[idx]))"
+            case .mosaic: title = "像素格大小 \(Int(AnnotationStyle.mosaicSizes[idx]))"
+            case .solidMask: title = ["遮罩笔刷 · 细", "遮罩笔刷 · 中", "遮罩笔刷 · 粗"][idx]
+            default: title = "线宽 \(AnnotationStyle.lineWidths[idx])"
+            }
+            btn.hoverTitle = title
+            btn.setAccessibilityLabel(title)
+            btn.setAccessibilityValue(selected ? "已选中" : "未选中")
+            if idx < sizeImages.count {
+                btn.image = selected ? sizeImages[idx].selected : sizeImages[idx].normal
             }
         }
 
@@ -415,6 +442,7 @@ extension ToolbarView {
         for (idx, btn) in colorButtons.enumerated() {
             btn.isHidden = hideColors
             let isSelected = (AnnotationStyle.palette[idx] == style.color)
+            btn.setAccessibilityValue(isSelected ? "已选中" : "未选中")
             btn.layer?.borderWidth = isSelected ? 2.5 : 1.0
             btn.layer?.borderColor = isSelected ? weChatGreen.cgColor : NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.18).cgColor
         }
@@ -426,14 +454,16 @@ extension ToolbarView {
         detail: String,
         action: Selector,
         customSymbol: String? = nil,
-        weight: NSFont.Weight = .light
+        weight: NSFont.Weight = .light,
+        width: CGFloat = 36,
+        height: CGFloat = 38
     ) -> ToolbarIconButton {
-        // The extra image tool should not undo the compact v1.3.3 toolbar layout.
-        let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 36, height: 38))
+        let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
         btn.isBordered = false
         btn.title = ""
         btn.hoverTitle = title
         btn.hoverDetail = detail
+        btn.setAccessibilityLabel(title)
         btn.onHoverChange = { [weak self] button, entered, t, d in
             if entered {
                 self?.tooltipController.buttonDidEnter(button, title: t, detail: d)
@@ -455,8 +485,8 @@ extension ToolbarView {
         btn.contentTintColor = iconNormalColor
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 36),
-            btn.heightAnchor.constraint(equalToConstant: 38)
+            btn.widthAnchor.constraint(equalToConstant: width),
+            btn.heightAnchor.constraint(equalToConstant: height)
         ])
         return btn
     }
@@ -529,27 +559,71 @@ extension ToolbarView {
         }
     }
 
-    func makeGIFBadgeImage() -> NSImage {
-        let size = NSSize(width: 24, height: 17)
-        let img = NSImage(size: size, flipped: false) { rect in
-            let box = rect.insetBy(dx: 1.0, dy: 1.0)
-            let path = NSBezierPath(roundedRect: box, xRadius: 3.5, yRadius: 3.5)
-            path.lineWidth = 1.35
-            NSColor.black.setStroke()
-            path.stroke()
-
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
-                .foregroundColor: NSColor.black
-            ]
-            let str = "GIF" as NSString
-            let sz = str.size(withAttributes: attrs)
-            let pt = NSPoint(x: (rect.width - sz.width) * 0.5, y: (rect.height - sz.height) * 0.5 + 0.2)
-            str.draw(at: pt, withAttributes: attrs)
+    func makeMenuSymbol(_ name: String, accessibilityDescription: String) -> NSImage? {
+        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
+                .withSymbolConfiguration(.init(pointSize: 18, weight: .light)),
+              let chevron = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold)) else { return nil }
+        let width = symbol.size.width + 5 + chevron.size.width
+        let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { rect in
+            let iconY = rect.midY - symbol.size.height * 0.5
+            symbol.draw(in: CGRect(x: 0, y: iconY, width: symbol.size.width, height: symbol.size.height))
+            chevron.draw(in: CGRect(x: rect.maxX - chevron.size.width, y: rect.midY - chevron.size.height * 0.5,
+                                    width: chevron.size.width, height: chevron.size.height))
             return true
         }
-        img.isTemplate = true
-        return img
+        image.isTemplate = true
+        image.accessibilityDescription = accessibilityDescription
+        return image
+    }
+
+    func makeTextAnnotationImage() -> NSImage {
+        let image = makeLetterImage("T", fontSize: 19, color: .black)
+        image.isTemplate = true
+        image.accessibilityDescription = "添加文字"
+        return image
+    }
+
+    private func makeLetterImage(_ letter: String, fontSize: CGFloat, color: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 18, height: 24), flipped: false) { rect in
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+                .foregroundColor: color
+            ]
+            let text = letter as NSString
+            let size = text.size(withAttributes: attributes)
+            text.draw(at: NSPoint(x: rect.midX - size.width * 0.5, y: rect.midY - size.height * 0.5),
+                      withAttributes: attributes)
+            return true
+        }
+    }
+
+    private func makeMosaicSizeImage(gridCount: Int, color: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            let step = rect.width / CGFloat(gridCount)
+            color.withAlphaComponent(0.14).setFill()
+            NSBezierPath(rect: rect).fill()
+            color.setFill()
+            for y in 0..<gridCount {
+                for x in 0..<gridCount where (x + y).isMultiple(of: 2) {
+                    NSBezierPath(rect: CGRect(x: CGFloat(x) * step, y: CGFloat(y) * step,
+                                              width: step, height: step)).fill()
+                }
+            }
+            return true
+        }
+    }
+
+    private func makeCopyCheckmarkImage() -> NSImage? {
+        guard let symbol = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold)) else { return nil }
+        let image = NSImage(size: NSSize(width: 26, height: 20), flipped: false) { rect in
+            symbol.draw(in: CGRect(x: rect.midX - symbol.size.width * 0.5, y: rect.midY - symbol.size.height * 0.5,
+                                   width: symbol.size.width, height: symbol.size.height))
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     func tagForTool(_ tool: AnnotationTool) -> Int {

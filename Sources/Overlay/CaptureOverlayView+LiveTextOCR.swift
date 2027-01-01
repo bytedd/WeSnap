@@ -189,7 +189,7 @@ extension CaptureOverlayView {
         var px = lastRect.maxX - pillW
         px = max(10, min(px, bounds.width - pillW - 10))
         var py = lastRect.minY - pillH - 6
-        if py < 10 || (!toolbar.isHidden && toolbar.frame.intersects(CGRect(x: px, y: py, width: pillW, height: pillH))) {
+        if py < 10 || toolbar.visibleChromeFrames.contains(where: { $0.intersects(CGRect(x: px, y: py, width: pillW, height: pillH)) }) {
             py = min(bounds.height - pillH - 10, (rects.first?.maxY ?? lastRect.maxY) + 6)
         }
         btn.frame = NSRect(x: px, y: py, width: pillW, height: pillH)
@@ -213,7 +213,7 @@ extension CaptureOverlayView {
         let frame = CaptureOverlayGeometry.ocrSidePanelFrame(
             beside: rect,
             bounds: bounds,
-            avoiding: toolbar.isHidden ? [] : [toolbar.frame]
+            avoiding: toolbar.visibleChromeFrames
         )
         let panel = OCRSidePanelView(frame: frame)
         panel.onClose = { [weak self] in

@@ -4,10 +4,6 @@ import Carbon.HIToolbox
 final class CaptureOverlayWindow: NSPanel {
     private let captureView: CaptureOverlayView
     var onDismiss: (() -> Void)?
-    var onOpenPreferences: (() -> Void)? {
-        get { captureView.onOpenPreferences }
-        set { captureView.onOpenPreferences = newValue }
-    }
 
     init(captured: CapturedScreen) {
         self.captureView = CaptureOverlayView(captured: captured)
@@ -78,7 +74,6 @@ final class CaptureOverlayWindow: NSPanel {
         let finishCallback = onDismiss
         onDismiss = nil
         captureView.onFinish = nil
-        captureView.onOpenPreferences = nil
         captureView.releaseHeavyResources()
         NSCursor.arrow.set()
         orderOut(nil)

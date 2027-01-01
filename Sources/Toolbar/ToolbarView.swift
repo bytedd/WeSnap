@@ -16,7 +16,6 @@ protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidTapSave()
     func toolbarDidTapCancel()
     func toolbarDidTapDone()
-    func toolbarDidTapOpenSettings()
 }
 
 final class ToolbarView: NSView {
@@ -45,11 +44,11 @@ final class ToolbarView: NSView {
     var onEmojiMouseMoved: ((NSEvent) -> Void)?
     private var dragStart: (mouse: CGPoint, origin: CGPoint)?
     private var manualMainOrigin: CGPoint?
+    private var fittedWidth: CGFloat?
 
     var toolButtons: [AnnotationTool: ToolbarIconButton] = [:]
-    var dragToggleButton: ToolbarIconButton!
-    var watermarkButton: ToolbarIconButton!
-    var recordGIFButton: ToolbarIconButton!
+    var optionsButton: ToolbarIconButton!
+    var overflowCandidates: [ToolbarIconButton] = []
     var recordVideoButton: ToolbarIconButton!
     var lineOrientationButtons: [LineOrientation: ToolbarIconButton] = [:]
     var lineOrientationDivider: NSView!
@@ -63,18 +62,21 @@ final class ToolbarView: NSView {
 
     var cachedLineModeImages: [LineOrientation: (normal: NSImage, selected: NSImage)] = [:]
     var cachedSizeDotImages: [(normal: NSImage, selected: NSImage)] = []
+    var cachedTextSizeImages: [(normal: NSImage, selected: NSImage)] = []
+    var cachedMosaicSizeImages: [(normal: NSImage, selected: NSImage)] = []
 
     let weChatGreen = WeSnapTheme.green
-    let cancelRed = WeSnapTheme.cancelRed
     let iconNormalColor = WeSnapTheme.iconNormal
 
     let mainHeight: CGFloat = 50
     let styleHeight: CGFloat = 44
     let gap: CGFloat = 8
-    let emojiButtonSize: CGFloat = 32
-    let emojiSpacing: CGFloat = 4
+    let emojiButtonSize: CGFloat = 30
+    let emojiSpacing: CGFloat = 2
     let emojiHorizontalPadding: CGFloat = 10
     let emojiVerticalPadding: CGFloat = 6
+    let imageInsertHeight: CGFloat = 28
+    let emojiLabelHeight: CGFloat = 18
 
     static let emojiRows: [[String]] = [
         ["😀", "😂", "😍", "😎", "🤔", "😭", "😡", "👍", "❤️", "🎉", "🔥", "✅"],
@@ -90,7 +92,9 @@ final class ToolbarView: NSView {
 
     private var emojiBarHeight: CGFloat {
         let rowCount = CGFloat(Self.emojiRows.count)
-        return rowCount * emojiButtonSize + (rowCount - 1) * emojiSpacing + 2 * emojiVerticalPadding
+        // The photo action, divider and emoji label sit above the existing grid.
+        return rowCount * emojiButtonSize + (rowCount + 2) * emojiSpacing +
+            2 * emojiVerticalPadding + imageInsertHeight + emojiLabelHeight + 1
     }
 
     private var emojiBarWidth: CGFloat {
@@ -110,8 +114,21 @@ final class ToolbarView: NSView {
 
     var showsStyleBar: Bool { activeTool != .none }
 
+    var mainPreferredSize: NSSize {
+        NSSize(width: ceil(mainStack.fittingSize.width), height: mainHeight)
+    }
+
+    private var optionWidth: CGFloat {
+        switch activeTool {
+        case .mosaic: return 132
+        case .line: return 502
+        case .emoji: return emojiBarWidth
+        default: return 336
+        }
+    }
+
     var preferredSize: NSSize {
-        let width = max(336, ceil(mainStack.fittingSize.width), activeTool == .emoji ? emojiBarWidth : 0)
+        let width = max(mainPreferredSize.width, showsStyleBar ? optionWidth : 0)
         let height = showsStyleBar ? (mainHeight + gap + optionsHeight) : mainHeight
         return NSSize(width: width, height: height)
     }
@@ -129,44 +146,92 @@ final class ToolbarView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func layoutBars(styleBarBelow: Bool) {
-        let totalW = preferredSize.width
-        let styleW: CGFloat
-        if activeTool == .mosaic {
-            styleW = 132
-        } else if activeTool == .line {
-            styleW = 502
-        } else if activeTool == .emoji {
-            styleW = emojiBarWidth
-        } else {
-            styleW = 336
+    /// On small displays, put secondary commands in the options menu in a
+    /// predictable order. Keep the remaining controls at their normal hit size.
+    func fitMainBar(to availableWidth: CGFloat) {
+        guard fittedWidth != availableWidth else { return }
+        fittedWidth = availableWidth
+        for button in overflowCandidates { button.isHidden = false }
+        for button in overflowCandidates where mainPreferredSize.width > availableWidth {
+            button.isHidden = true
         }
+        refreshOptionsButton()
+    }
+
+    func layoutBars(styleBarBelow: Bool) {
+        let mainY = showsStyleBar && styleBarBelow ? optionsHeight + gap : 0
+        layoutCards(mainFrame: CGRect(x: 0, y: mainY, width: mainPreferredSize.width, height: mainHeight),
+                    preferBelow: styleBarBelow,
+                    limitingBounds: CGRect(origin: .zero, size: preferredSize))
+    }
+
+    private var prefersOptionsBelow = true
+
+    private func layoutCards(mainFrame: CGRect, preferBelow: Bool, limitingBounds: CGRect?) {
         styleBar.isHidden = !showsStyleBar || activeTool == .emoji
         emojiBar.isHidden = activeTool != .emoji
-        if showsStyleBar {
-            let mainY = styleBarBelow ? optionsHeight + gap : 0
-            let styleY = styleBarBelow ? 0 : mainHeight + gap
-            mainBar.frame = NSRect(x: 0, y: mainY, width: totalW, height: mainHeight)
-            let styleFrame = NSRect(x: 0, y: styleY, width: styleW, height: optionsHeight)
-            if activeTool == .emoji {
-                emojiBar.frame = styleFrame
-            } else {
-                styleBar.frame = styleFrame
+        var main = mainFrame
+        if let bounds = limitingBounds {
+            main.origin.x = max(bounds.minX, min(main.minX, bounds.maxX - main.width))
+            main.origin.y = max(bounds.minY, min(main.minY, bounds.maxY - main.height))
+        }
+        guard showsStyleBar else {
+            frame = main
+            mainBar.frame = CGRect(origin: .zero, size: main.size)
+            return
+        }
+
+        mainBar.frame = CGRect(origin: .zero, size: main.size)
+        mainBar.layoutSubtreeIfNeeded()
+        let anchor = toolButtons[activeTool].flatMap { $0.isHidden ? nil : $0 } ?? optionsButton!
+        let anchorX = main.minX + anchor.convert(anchor.bounds, to: mainBar).midX
+        var below = preferBelow
+        if let bounds = limitingBounds {
+            let required = optionsHeight + gap
+            let roomBelow = main.minY - bounds.minY
+            let roomAbove = bounds.maxY - main.maxY
+            if below && roomBelow < required && roomAbove > roomBelow {
+                below = false
+            } else if !below && roomAbove < required && roomBelow > roomAbove {
+                below = true
             }
+            // Move the main bar only if neither side can fit the panel at its
+            // existing origin. Closing the panel restores the original position.
+            if below {
+                main.origin.y = min(bounds.maxY - main.height, max(main.minY, bounds.minY + required))
+            } else {
+                main.origin.y = max(bounds.minY, min(main.minY, bounds.maxY - main.height - required))
+            }
+        }
+        var optionX = anchorX - optionWidth * 0.5
+        if let bounds = limitingBounds {
+            optionX = max(bounds.minX, min(optionX, bounds.maxX - optionWidth))
+        }
+        let options = CGRect(x: optionX,
+                             y: below ? main.minY - gap - optionsHeight : main.maxY + gap,
+                             width: optionWidth, height: optionsHeight)
+        let combined = main.union(options)
+        frame = combined
+        mainBar.frame = main.offsetBy(dx: -combined.minX, dy: -combined.minY)
+        let optionsFrame = options.offsetBy(dx: -combined.minX, dy: -combined.minY)
+        if activeTool == .emoji {
+            emojiBar.frame = optionsFrame
         } else {
-            mainBar.frame = NSRect(x: 0, y: 0, width: totalW, height: mainHeight)
+            styleBar.frame = optionsFrame
         }
     }
 
-    /// Preserve the main bar's position when opening or closing its options after a manual drag.
-    func place(at defaultFrame: CGRect, styleBarBelow defaultStyleBelow: Bool) {
-        let below = manualMainOrigin.map { $0.y - optionsHeight - gap >= (superview?.bounds.minY ?? 0) }
-            ?? defaultStyleBelow
-        frame = defaultFrame
-        layoutBars(styleBarBelow: below)
-        if let origin = manualMainOrigin {
-            setFrameOrigin(clampedOrigin(CGPoint(x: origin.x, y: origin.y - mainBar.frame.minY)))
-        }
+    /// The selection determines the main bar's origin independently of its
+    /// options. Secondary cards can flip or extend sideways without moving it.
+    func place(mainFrame defaultFrame: CGRect, styleBarBelow: Bool) {
+        prefersOptionsBelow = styleBarBelow
+        let main = CGRect(origin: manualMainOrigin ?? defaultFrame.origin, size: mainPreferredSize)
+        layoutCards(mainFrame: main, preferBelow: styleBarBelow, limitingBounds: superview?.bounds.insetBy(dx: 8, dy: 8))
+    }
+
+    var visibleChromeFrames: [CGRect] {
+        guard !isHidden else { return [] }
+        return [mainBar, styleBar, emojiBar].filter { !$0.isHidden }.map { convert($0.frame, to: superview) }
     }
 
     /// Returns `true` only if `pointInSuperview` hits one of the visible toolbar cards (`mainBar`,
@@ -199,12 +264,6 @@ final class ToolbarView: NSView {
         return false
     }
 
-    private func clampedOrigin(_ origin: CGPoint) -> CGPoint {
-        guard let bounds = superview?.bounds else { return origin }
-        return CGPoint(x: max(bounds.minX, min(origin.x, bounds.maxX - frame.width)),
-                       y: max(bounds.minY, min(origin.y, bounds.maxY - frame.height)))
-    }
-
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden else { return nil }
         let localPt = convert(point, from: superview)
@@ -223,17 +282,18 @@ final class ToolbarView: NSView {
     override func mouseDown(with event: NSEvent) {
         tooltipController.cancelAndHide()
         dragGrip.resetHoverState()
-        dragStart = (event.locationInWindow, frame.origin)
+        dragStart = (event.locationInWindow, convert(mainBar.frame, to: superview).origin)
         NSCursor.closedHand.set()
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = dragStart else { return }
         let mouse = event.locationInWindow
-        let origin = clampedOrigin(CGPoint(x: start.origin.x + mouse.x - start.mouse.x,
-                                           y: start.origin.y + mouse.y - start.mouse.y))
-        setFrameOrigin(origin)
-        manualMainOrigin = CGPoint(x: origin.x, y: origin.y + mainBar.frame.minY)
+        let origin = CGPoint(x: start.origin.x + mouse.x - start.mouse.x,
+                             y: start.origin.y + mouse.y - start.mouse.y)
+        layoutCards(mainFrame: CGRect(origin: origin, size: mainPreferredSize),
+                    preferBelow: prefersOptionsBelow, limitingBounds: superview?.bounds.insetBy(dx: 8, dy: 8))
+        manualMainOrigin = convert(mainBar.frame, to: superview).origin
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -254,6 +314,7 @@ final class ToolbarView: NSView {
     func setDoneEnabled(_ enabled: Bool) {
         doneButton.isEnabled = enabled
         doneButton.alphaValue = enabled ? 1.0 : 0.45
+        updateDoneTitle(enabled: enabled)
     }
 
     func selectTool(_ tool: AnnotationTool) {
@@ -261,6 +322,7 @@ final class ToolbarView: NSView {
         selectedEmoji = nil
         refreshEmojiSelection()
         refreshToolButtons()
+        refreshOptionsButton()
         refreshStyleSelection()
         delegate?.toolbarDidSelectTool(activeTool)
     }
@@ -273,7 +335,7 @@ final class ToolbarView: NSView {
 
     func setAnnotationDragEnabled(_ enabled: Bool) {
         isAnnotationDragEnabled = enabled
-        refreshDragToggleButton()
+        refreshOptionsButton()
     }
 
     func setWatermarkEditAvailable(_ available: Bool) {
@@ -281,12 +343,12 @@ final class ToolbarView: NSView {
         if !available {
             isWatermarkEditEnabled = false
         }
-        refreshWatermarkButton()
+        refreshOptionsButton()
     }
 
     func setWatermarkEditEnabled(_ enabled: Bool) {
         isWatermarkEditEnabled = enabled && isWatermarkEditAvailable
-        refreshWatermarkButton()
+        refreshOptionsButton()
     }
 
     @objc func insertImageClicked() {
@@ -349,24 +411,78 @@ final class ToolbarView: NSView {
         delegate?.toolbarDidToggleWatermarkEdit(next)
     }
 
-    @objc func recordVideoMenuClicked() {
-        tooltipController.cancelAndHide()
-        let menu = NSMenu(title: "录制视频")
+    func makeRecordingMenu() -> NSMenu {
+        let menu = NSMenu(title: "录制选区")
         menu.appearance = WeSnapTheme.lightAppearance
+        let gif = NSMenuItem(title: "GIF 动图 · 静音，最长 60 秒", action: #selector(startGIFRecording), keyEquivalent: "")
+        gif.target = self
+        menu.addItem(gif)
+        menu.addItem(.separator())
 
         let defaultAudio = AppSettings.shared.recordingAudioSelection
         // Each item is a temporary pair of independent source switches.
         // Explicitly identify the saved default; selecting another does not change it.
         for (index, selection) in RecordingAudioSelection.all.enumerated() {
             let suffix = selection == defaultAudio ? " · 默认" : ""
-            let item = NSMenuItem(title: "录制 MP4（\(selection.summary)\(suffix)）", action: #selector(startMP4Recording(_:)), keyEquivalent: "")
+            let audioTitle = selection == .both ? "系统声音和麦克风" : selection.summary
+            let item = NSMenuItem(title: "MP4 · \(audioTitle)\(suffix)", action: #selector(startMP4Recording(_:)), keyEquivalent: "")
             item.tag = index
             item.target = self
             item.state = selection == defaultAudio ? .on : .off
             menu.addItem(item)
         }
-        let origin = NSPoint(x: 0, y: recordVideoButton.bounds.height + 4)
-        menu.popUp(positioning: nil, at: origin, in: recordVideoButton)
+        return menu
+    }
+
+    @objc func recordVideoMenuClicked() {
+        showMenu(makeRecordingMenu(), from: recordVideoButton)
+    }
+
+    func makeOptionsMenu() -> NSMenu {
+        let menu = NSMenu(title: "编辑选项")
+        menu.appearance = WeSnapTheme.lightAppearance
+        menu.autoenablesItems = false
+        let drag = NSMenuItem(title: "允许拖动标注", action: #selector(dragToggleClicked), keyEquivalent: "")
+        drag.target = self
+        drag.state = isAnnotationDragEnabled ? .on : .off
+        menu.addItem(drag)
+        let watermark = NSMenuItem(
+            title: isWatermarkEditAvailable ? "调整水印（本次）" : "调整水印（未设置有效水印）",
+            action: #selector(watermarkEditClicked), keyEquivalent: "")
+        watermark.target = self
+        watermark.isEnabled = isWatermarkEditAvailable
+        watermark.state = isWatermarkEditEnabled ? .on : .off
+        menu.addItem(watermark)
+        let hidden = overflowCandidates.filter(\.isHidden)
+        if !hidden.isEmpty {
+            menu.addItem(.separator())
+            for button in hidden {
+                let item = NSMenuItem(title: button.hoverTitle, action: #selector(overflowItemClicked(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = button
+                item.isEnabled = button.isEnabled
+                item.state = button.isToolActive ? .on : .off
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    @objc func optionsMenuClicked() {
+        showMenu(makeOptionsMenu(), from: optionsButton)
+    }
+
+    @objc private func overflowItemClicked(_ item: NSMenuItem) {
+        guard let button = item.representedObject as? ToolbarIconButton,
+              button.isEnabled, let action = button.action else { return }
+        NSApp.sendAction(action, to: button.target, from: button)
+    }
+
+    private func showMenu(_ menu: NSMenu, from button: ToolbarIconButton) {
+        tooltipController.cancelAndHide()
+        button.isMenuOpen = true
+        defer { button.isMenuOpen = false }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: button)
     }
 
     @objc func startGIFRecording() {
@@ -385,8 +501,4 @@ final class ToolbarView: NSView {
     @objc func saveClicked() { delegate?.toolbarDidTapSave() }
     @objc func cancelClicked() { delegate?.toolbarDidTapCancel() }
     @objc func doneClicked() { delegate?.toolbarDidTapDone() }
-    @objc func openSettingsClicked() {
-        tooltipController.cancelAndHide()
-        delegate?.toolbarDidTapOpenSettings()
-    }
 }

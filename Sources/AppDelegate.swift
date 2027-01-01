@@ -347,9 +347,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 win.onDismiss = { [weak self] in
                     self?.overlayWindow = nil
                 }
-                win.onOpenPreferences = { [weak self] in
-                    self?.openPreferences()
-                }
                 self.overlayWindow = win
                 win.present()
             } catch {

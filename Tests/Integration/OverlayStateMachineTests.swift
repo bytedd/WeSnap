@@ -299,8 +299,13 @@ enum OverlayStateMachineTests {
                     windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
             }
             let center = CGPoint(x: 350, y: 450)
+            let initialMainFrame = toolbar.convert(toolbar.mainBar.frame, to: overlay)
             emojiButton.performClick(nil)
             toolbar.layoutSubtreeIfNeeded()
+            expectEqual(toolbar.convert(toolbar.mainBar.frame, to: overlay), initialMainFrame,
+                        "Opening insertion should preserve automatic main toolbar placement when it fits")
+            expect(toolbar.visibleChromeFrames.allSatisfy { bounds.contains($0) },
+                   "Every visible toolbar card must fit the display")
             expectEqual(overlay.currentActiveTool, .emoji)
             expectEqual(toolbar.selectedEmoji, nil)
             expect(toolbar.emojiButtons.allSatisfy { !$0.isEmojiSelected },
@@ -437,6 +442,13 @@ enum OverlayStateMachineTests {
             emojiButton.performClick(nil)
             expectEqual(mainBar.convert(CGPoint.zero, to: overlay), mainOrigin,
                         "Hiding emoji choices must preserve manually positioned main toolbar")
+            emojiButton.performClick(nil)
+            var finished = false
+            overlay.onFinish = { finished = true }
+            overlay.cancelOperation(nil)
+            expect(!finished && toolbar.emojiBar.isHidden,
+                   "Escape must close insertion before dismissing the capture")
+            expectEqual(overlay.currentActiveTool, .none)
         }
 
         r.register(.integration, "CaptureOverlayText: editor stays inside selection, soft wraps become durable newlines & empty gestures are rejected") {
@@ -559,9 +571,11 @@ enum OverlayStateMachineTests {
             // 3. No valid configured watermark must disable the button and block the delegate.
             AppSettings.shared.watermarkConfig = .default
             overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
-            let watermarkButton = try require(findView(in: overlay, identifier: "toolbar.watermarkEdit") as? NSButton)
-            expect(!watermarkButton.isEnabled, "All formats disabled: watermark button must be disabled")
-            watermarkButton.performClick(nil)
+            @MainActor func watermarkItem() throws -> NSMenuItem {
+                try require(overlay.toolbar.makeOptionsMenu().items.first { $0.action == #selector(ToolbarView.watermarkEditClicked) })
+            }
+            let disabledItem = try watermarkItem()
+            expect(!disabledItem.isEnabled, "All formats disabled: watermark menu item must be disabled")
             overlay.toolbarDidToggleWatermarkEdit(true)
             expect(!overlay.isWatermarkEditActive)
             expect(!overlay.hasWatermarkContent, "Disabled watermark must never render a placeholder")
@@ -572,7 +586,8 @@ enum OverlayStateMachineTests {
             invalidWatermark.imagePath = ""
             AppSettings.shared.watermarkConfig = invalidWatermark
             overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
-            expect(!watermarkButton.isEnabled, "An image watermark without an image is not editable")
+            let invalidItem = try watermarkItem()
+            expect(!invalidItem.isEnabled, "An image watermark without an image is not editable")
             overlay.toolbarDidToggleWatermarkEdit(true)
             expect(!overlay.isWatermarkEditActive)
             expect(!overlay.hasWatermarkContent)
@@ -583,11 +598,12 @@ enum OverlayStateMachineTests {
             validWatermark.text = "WeSnap test"
             AppSettings.shared.watermarkConfig = validWatermark
             overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
-            expect(watermarkButton.isEnabled, "A valid enabled watermark must enable editing")
+            let editItem = try watermarkItem()
+            expect(editItem.isEnabled, "A valid enabled watermark must enable editing")
             expect(overlay.hasWatermarkContent, "A valid enabled screenshot watermark must render")
             overlay.toolbarDidSelectTool(.rectangle)
             expectEqual(overlay.currentActiveTool, .rectangle)
-            watermarkButton.performClick(nil)
+            if let action = editItem.action { NSApp.sendAction(action, to: editItem.target, from: editItem) }
             expect(overlay.isWatermarkEditActive)
             expectEqual(overlay.currentActiveTool, .none, "Enabling watermark edit must deactivate active annotation tool")
 
@@ -597,7 +613,8 @@ enum OverlayStateMachineTests {
 
             AppSettings.shared.watermarkConfig = .default
             overlay.setSelectionRectForTesting(CGRect(x: 20, y: 20, width: 320, height: 240))
-            expect(!watermarkButton.isEnabled, "Disabling all watermark formats must reset the edit control")
+            let resetItem = try watermarkItem()
+            expect(!resetItem.isEnabled, "Disabling all watermark formats must reset the edit control")
             expect(!overlay.hasWatermarkContent, "Disabling the watermark must clear the previous raster")
 
             // Hit-testing follows visual layering: a normal mark above a later
