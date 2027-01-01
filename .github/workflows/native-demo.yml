@@ -99,7 +99,6 @@ jobs:
                   format: format, captureSystemAudio: audio.system, captureMicrophone: audio.microphone,
                   maskRegions: [], watermarkConfig: .default, watermarkOverride: nil
               )
-              let before = Set(NSApp.windows.map { ObjectIdentifier($0) })
               let presenter = RecordingOverlayPresenter()
               let target = DemoRecordingTarget()
               presenter.show(screenFrame: screen, selectionRectLocal: selection, options: options,
@@ -108,9 +107,7 @@ jobs:
               defer { presenter.teardown() }
               presenter.updateTimer(elapsedSeconds: elapsed, isGIF: format == .gif,
                                     gifMaxSeconds: ScreenRecordingController.gifMaxDurationSeconds)
-              guard let hud = NSApp.windows.first(where: {
-                  !before.contains(ObjectIdentifier($0)) && $0.isVisible && abs($0.frame.height - 58) < 0.5
-              }), let view = hud.contentView else {
+              guard let view = presenter.hudContentViewForTesting else {
                   throw CocoaError(.fileWriteUnknown)
               }
               _ = try render(view, name: name, preferNativeWindow: true)
@@ -266,11 +263,7 @@ jobs:
               }
               pin.close()
 
-              try renderHUD(format: .gif, audio: .silent, name: "macos-hud-gif", elapsed: 26)
-              try renderHUD(format: .mp4, audio: .silent, name: "macos-hud-mp4-silent", elapsed: 83)
-              try renderHUD(format: .mp4, audio: .systemOnly, name: "macos-hud-mp4-system", elapsed: 83)
-              try renderHUD(format: .mp4, audio: .microphoneOnly, name: "macos-hud-mp4-microphone", elapsed: 83)
-              try renderHUD(format: .mp4, audio: .both, name: "macos-hud-mp4-mixed", elapsed: 83)
+
 
               let ocr = OCRSidePanelView(frame: NSRect(x: 0, y: 0, width: 340, height: 360))
               let ocrWindow = host(ocr, size: ocr.frame.size)
@@ -282,6 +275,12 @@ jobs:
               })
               _ = try render(ocr, name: "macos-ocr")
               ocrWindow.close()
+
+              try renderHUD(format: .gif, audio: .silent, name: "macos-hud-gif", elapsed: 26)
+              try renderHUD(format: .mp4, audio: .silent, name: "macos-hud-mp4-silent", elapsed: 83)
+              try renderHUD(format: .mp4, audio: .systemOnly, name: "macos-hud-mp4-system", elapsed: 83)
+              try renderHUD(format: .mp4, audio: .microphoneOnly, name: "macos-hud-mp4-microphone", elapsed: 83)
+              try renderHUD(format: .mp4, audio: .both, name: "macos-hud-mp4-mixed", elapsed: 83)
           }
 
           let status: Int32 = MainActor.assumeIsolated {
