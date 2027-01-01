@@ -19,53 +19,70 @@ WeSnap 是一款免费开源、致敬微信截图交互的桌面工具。macOS �
 
 ## 功能演示
 
-以下原生演示使用虚构样例数据、不含个人信息。历史截图用作界面参考，实际安装包以正式版本为准；设计原稿单独标注，不冒充运行截图。
+这些是由 [原生截图工作流](https://github.com/bytedd/WeSnap/actions/runs/53124434978) 在 Mac / Windows 上运行当前源码的真实控件、使用虚构样例生成的界面，不读取个人文件，也不真正录制麦克风。测试壳标题栏可能显示资源模板中的版本号，正式安装包以 Release 为准。设计原稿另外列出。
 
-### macOS 原生界面参考
+### macOS 截图与编辑
 
-**区域截图 · 标注 · 隐私遮罩 · 水印**
+**区域截图、箭头与矩形标注、隐私遮罩、水印**
 
-<div align="center">
-  <img src="assets/demo-macos-annotation-privacy.png" alt="macOS 区域截图、矩形和箭头标注、隐私遮罩、水印及 GIF/MP4 入口" width="900" />
-</div>
+<div align="center"><img src="assets/demo-macos-annotation-privacy.png" alt="原生 macOS 截图选区、箭头、矩形、马赛克与实心遮罩，含实际工具栏" width="850" /></div>
 
-选区可移动和缩放，工具栏集成形状与文字标注、实心遮罩、马赛克、GIF / MP4 录制、离线 OCR 与贴图；新版增加直线/折线、Emoji 和图片标注。
+**图片标注与控制点编辑**：选择本地图片后可移动、四角等比缩放、右键复制/删除、撤销重做，保存时一起合成。
 
-| 通用设置（SwiftUI） | 水印与录制（SwiftUI） |
+<div align="center"><img src="assets/demo-macos-annotation-image.png" alt="原生图片标注，图像右上角有缩放控制点，显示真实选区和工具栏" width="850" /></div>
+
+| 直线 / 连续折线、自由画笔 | Emoji 选择与放置 |
 | :---: | :---: |
-| <img src="assets/demo-macos-general.png" alt="macOS 通用设置、快捷键与屏幕录制权限" width="340" /> | <img src="assets/demo-macos-watermark-recording.png" alt="macOS 水印实时预览、格式独立开关与录制设置" width="340" /> |
+| <img src="assets/demo-macos-annotation-line.png" alt="水平、垂直、斜线、连续折线工具及样式栏" width="480" /> | <img src="assets/demo-macos-annotation-emoji.png" alt="原生 Emoji 工具栏，例图中含表情与标注" width="480" /> |
 
-每种输出格式独立控制水印；GIF 最长 60 秒，MP4 无固定时长上限。
-
-| 菜单栏面板 | 离线 OCR 提取文字（示例文本） |
+| 选择截图完成方式、快捷键及权限 | 水印实时预览与 MP4 双音源设置 |
 | :---: | :---: |
-| <img src="assets/demo-macos-menu.png" alt="macOS 原生菜单栏操作面板" width="254" /> | <img src="assets/demo-macos-ocr.png" alt="macOS OCR 文字提取面板与复制功能" width="340" /> |
+| <img src="assets/demo-macos-general.png" alt="SwiftUI 通用设置，独立双击和回车完成开关" width="350" /> | <img src="assets/demo-macos-watermark-recording.png" alt="SwiftUI 水印预览、三种格式开关、独立系统声音和麦克风设置、音频输入" width="350" /> |
 
-### Windows 原生界面参考
+| 菜单栏：水印、完成方式、音源快捷开关 | 离线 OCR：全文提取与复制 |
+| :---: | :---: |
+| <img src="assets/demo-macos-menu.png" alt="原生菜单栏面板，显示双击和回车完成截图，水印及系统声音和麦克风" width="254" /> | <img src="assets/demo-macos-ocr.png" alt="Vision OCR 原生提取文字面板" width="340" /> |
+
+**悬浮贴图置顶**：标注和水印一起保留，可拖动、缩放、调整透明度并复制保存。
+
+<div align="center"><img src="assets/demo-macos-pinned.png" alt="原生置顶贴图窗口及合成后的标注" width="490" /></div>
+
+### macOS 录屏控制条
+
+| GIF 60 秒进度条 | MP4 静音 |
+| :---: | :---: |
+| <img src="assets/demo-macos-hud-gif.png" alt="原生 GIF 录制浮动控制条与 60 秒进度" width="446" /> | <img src="assets/demo-macos-hud-mp4-silent.png" alt="原生 MP4 录制系统和麦克风均关闭" width="474" /> |
+| **MP4 仅系统声音** | **MP4 仅麦克风** |
+| <img src="assets/demo-macos-hud-mp4-system.png" alt="扬声器开启，麦克风关闭" width="474" /> | <img src="assets/demo-macos-hud-mp4-microphone.png" alt="扬声器关闭，麦克风开启" width="474" /> |
+| **MP4 双音源混录** | |
+| <img src="assets/demo-macos-hud-mp4-mixed.png" alt="系统声音和麦克风均开启" width="474" /> | |
+
+### Windows 原生界面与录屏
 
 | 通用设置（WPF） | 水印与录制（WPF） |
 | :---: | :---: |
-| <img src="assets/demo-windows-general.png" alt="Windows 通用设置和快捷键" width="340" /> | <img src="assets/demo-windows-media.png" alt="Windows 水印配置、实时预览与录制隐私设置" width="340" /> |
+| <img src="assets/demo-windows-general.png" alt="Windows 通用设置和全局截图快捷键" width="340" /> | <img src="assets/demo-windows-media.png" alt="Windows 水印实时预览、格式开关和录制隐私设置" width="340" /> |
+| **GIF 录屏控制条** | **MP4 静音控制条** |
+| <img src="assets/demo-windows-hud-gif.png" alt="Windows 原生 GIF HUD" width="474" /> | <img src="assets/demo-windows-hud-mp4-silent.png" alt="Windows 原生 MP4 静音 HUD" width="474" /> |
 
-### 设计原稿（非运行截图）
+<details>
+<summary>查看设计原稿（非运行截图）</summary>
 
-**MP4 双音源与录制控制交互**
+**MP4 双音源与录制交互原稿**
 
-<div align="center">
-  <img src="assets/design-macos-audio-interaction.png" alt="MP4 双音源：设置面板、菜单栏快捷切换与本次录制音源状态的设计稿" width="900" />
-</div>
+<div align="center"><img src="assets/design-macos-audio-interaction.png" alt="双音源：设置面板、菜单栏快捷切换与本次录制音源状态的交互设计稿" width="850" /></div>
 
-原始交互稿用于说明默认设置、单次录制和录制状态的关系。正式实现通过 MP4 工具栏菜单选择四种音源，录制浮动条显示锁定的两个音源状态。
+设计稿表达默认设置、单次录制和录制状态的关系；正式实现通过 MP4 工具栏菜单选择四种音源，录制浮动条显示锁定的两个音源状态。
 
-| 水印设置原始设计 |
-| :---: |
-| <img src="assets/design-macos-watermark-settings.png" alt="水印设置设计稿：三个格式、实时预览、文本、Emoji、图片、位置和透明度" width="550" /> |
+**水印设置原始设计**
 
-**录屏浮动控制条（双平台早期统一设计规范）**
+<div align="center"><img src="assets/design-macos-watermark-settings.png" alt="水印设置原始设计稿：三个格式、实时预览、内容、位置与透明度" width="550" /></div>
 
-<div align="center">
-  <img src="assets/recording-hud-redesign.jpg" alt="WeSnap macOS 与 Windows 统一录屏浮动控制条设计规范（GIF 60秒进度条与 MP4 有声/静音模式）" width="900" />
-</div>
+**双平台录屏浮动控制条早期设计规范**
+
+<div align="center"><img src="assets/recording-hud-redesign.jpg" alt="WeSnap 双平台录屏浮动控制条早期设计规范" width="850" /></div>
+
+</details>
 
 ## 下载与安装
 
