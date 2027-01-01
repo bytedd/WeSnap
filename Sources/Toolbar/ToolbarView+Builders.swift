@@ -419,7 +419,8 @@ extension ToolbarView {
         customSymbol: String? = nil,
         weight: NSFont.Weight = .light
     ) -> ToolbarIconButton {
-        let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 38, height: 38))
+        // The extra image tool should not undo the compact v1.3.3 toolbar layout.
+        let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 36, height: 38))
         btn.isBordered = false
         btn.title = ""
         btn.hoverTitle = title
@@ -445,7 +446,7 @@ extension ToolbarView {
         btn.contentTintColor = iconNormalColor
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 38),
+            btn.widthAnchor.constraint(equalToConstant: 36),
             btn.heightAnchor.constraint(equalToConstant: 38)
         ])
         return btn
