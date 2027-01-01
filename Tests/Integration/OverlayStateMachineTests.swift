@@ -111,6 +111,7 @@ enum OverlayStateMachineTests {
             let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
             let selection = CGRect(x: 100, y: 200, width: 400, height: 250)
             let blank = CGPoint(x: 300, y: 350)
+            @MainActor
             func makeOverlay() -> CaptureOverlayView {
                 let overlay = CaptureOverlayView(captured: CapturedScreen(
                     screenFrame: bounds, displayID: 0, cgImage: makeCanvas(width: 800, height: 600),
@@ -125,6 +126,7 @@ enum OverlayStateMachineTests {
             let clickUp = try require(NSEvent.mouseEvent(with: .leftMouseUp, location: blank,
                 modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
                 eventNumber: 0, clickCount: 2, pressure: 0))
+            @MainActor
             func returnEvent(_ code: UInt16 = UInt16(kVK_Return), modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
                 try require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                     timestamp: 0, windowNumber: 0, context: nil, characters: "\r",
