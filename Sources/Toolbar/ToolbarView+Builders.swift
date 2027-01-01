@@ -14,7 +14,7 @@ extension ToolbarView {
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.alignment = .centerY
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
         mainBar.addSubview(stack)
 
@@ -25,16 +25,25 @@ extension ToolbarView {
             stack.bottomAnchor.constraint(equalTo: mainBar.bottomAnchor)
         ])
 
-        dragGrip.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "拖动工具栏")
-        dragGrip.contentTintColor = iconNormalColor
-        dragGrip.toolTip = "按住拖动工具栏"
+        dragGrip.image = makeDragGripImage()
+        dragGrip.imageScaling = .scaleNone
+        dragGrip.hoverTitle = "拖动工具栏"
+        dragGrip.hoverDetail = "按住拖拽可自由移动位置"
+        dragGrip.onHoverChange = { [weak self] view, entered, t, d in
+            if entered {
+                self?.tooltipController.buttonDidEnter(view, title: t, detail: d)
+            } else {
+                self?.tooltipController.buttonDidExit(view)
+            }
+        }
         dragGrip.setAccessibilityIdentifier("toolbar.dragGrip")
         dragGrip.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            dragGrip.widthAnchor.constraint(equalToConstant: 18),
-            dragGrip.heightAnchor.constraint(equalToConstant: 30)
+            dragGrip.widthAnchor.constraint(equalToConstant: 20),
+            dragGrip.heightAnchor.constraint(equalToConstant: 32)
         ])
         stack.addArrangedSubview(dragGrip)
+        stack.addArrangedSubview(makeDivider())
 
         let tools: [(AnnotationTool, String, String, String)] = [
             (.rectangle, "rectangle", "矩形标注", "框选重点区域"),
@@ -45,7 +54,7 @@ extension ToolbarView {
             (.mosaic, "checkerboard.rectangle", "像素马赛克", "涂抹真实像素格马赛克（防 Depix 还原）"),
             (.solidMask, "square.fill", "色块遮罩", "纯色涂抹遮挡敏感信息，支持在下方选色"),
             (.text, "t.square", "添加文字", "在截图上输入文字说明"),
-            (.emoji, "face.smiling", "添加表情", "选择表情后点击截图放置，拖动表情或四角调整位置和大小")
+            (.emoji, "face.smiling", "添加表情", "选择表情后点击选区放置，按住拖拽可定大小")
         ]
 
         for (tool, symbol, title, detail) in tools {
@@ -284,7 +293,7 @@ extension ToolbarView {
             stack.bottomAnchor.constraint(equalTo: emojiBar.bottomAnchor)
         ])
         for symbol in ["😀", "😂", "😍", "😎", "🤔", "😭", "😡", "👍", "❤️", "🎉", "🔥", "✅"] {
-            let button = NSButton(title: symbol, target: self, action: #selector(emojiClicked(_:)))
+            let button = ToolbarEmojiButton(title: symbol, target: self, action: #selector(emojiClicked(_:)))
             button.isBordered = false
             button.font = NSFont.systemFont(ofSize: 23)
             button.wantsLayer = true
@@ -303,8 +312,7 @@ extension ToolbarView {
 
     func refreshEmojiSelection() {
         for button in emojiButtons {
-            button.layer?.backgroundColor = (button.title == selectedEmoji
-                ? weChatGreen.withAlphaComponent(0.15) : NSColor.clear).cgColor
+            button.isEmojiSelected = (button.title == selectedEmoji)
         }
     }
 
@@ -426,6 +434,24 @@ extension ToolbarView {
             btn.heightAnchor.constraint(equalToConstant: 38)
         ])
         return btn
+    }
+
+    func makeDragGripImage() -> NSImage {
+        let size = NSSize(width: 14, height: 20)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setFill()
+            let r: CGFloat = 1.35
+            let cols: [CGFloat] = [4.5, 9.5]
+            let rows: [CGFloat] = [5.5, 10.0, 14.5]
+            for x in cols {
+                for y in rows {
+                    NSBezierPath(ovalIn: NSRect(x: x - r, y: y - r, width: r * 2, height: r * 2)).fill()
+                }
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
     }
 
     func makeDivider() -> NSView {

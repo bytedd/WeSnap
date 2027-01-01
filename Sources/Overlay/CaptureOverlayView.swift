@@ -7,6 +7,7 @@ enum CaptureDragMode {
     case movingSelection(startPoint: CGPoint, originalRect: CGRect, didMove: Bool)
     case resizingSelection(handle: ResizeHandle, originalRect: CGRect)
     case drawingAnnotation(startPoint: CGPoint)
+    case placingEmoji(anchor: CGPoint, symbol: String, didDrag: Bool)
     case movingAnnotation(index: Int, startPoint: CGPoint, originalItem: AnnotationItem, didMove: Bool)
     case adjustingAnnotationHandle(index: Int, handle: AnnotationHandle, originalItem: AnnotationItem, didMove: Bool)
     case movingWatermark(startPoint: CGPoint, initialCenterNorm: CGPoint)
@@ -79,6 +80,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
     var lastWatermarkAvailabilityConfig: WatermarkConfig?
     var isWatermarkAvailable = false
     var lastCursor: NSCursor?
+    var emojiCursorCache: [String: NSCursor] = [:]
+    var isShowingEmojiGhost: Bool = false
     var isDismissed: Bool = false
 
     // Lazy sampler avoids copying 33-86 MB full-screen pixels synchronously on main thread at launch
@@ -139,6 +142,10 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
     static let dimensionBadgeAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+        .foregroundColor: WeSnapTheme.textPrimary
+    ]
+    static let emojiHintAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
         .foregroundColor: WeSnapTheme.textPrimary
     ]
     static let magnifierHexAttrs: [NSAttributedString.Key: Any] = {
@@ -283,6 +290,8 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         selectionRect = nil
         dragMode = .none
         lastCursor = nil
+        emojiCursorCache.removeAll()
+        isShowingEmojiGhost = false
         watermarkRasterKey = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -296,6 +305,68 @@ final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate 
         guard lastCursor !== cursor else { return }
         lastCursor = cursor
         cursor.set()
+    }
+
+    /// Returns a cached custom stamp cursor (`+` crosshair + mini badge with the chosen emoji)
+    /// so selecting an emoji gives immediate, unmistakable visual feedback on the pointer.
+    func emojiStampCursor(for symbol: String) -> NSCursor {
+        if let cached = emojiCursorCache[symbol] {
+            return cached
+        }
+        let cursorSize = NSSize(width: 36, height: 36)
+        let image = NSImage(size: cursorSize, flipped: true) { _ in
+            let cx: CGFloat = 8
+            let cy: CGFloat = 8
+            let arm: CGFloat = 6
+
+            // Dual-stroke crosshair readable on both light and dark screenshots.
+            let cross = NSBezierPath()
+            cross.move(to: NSPoint(x: cx - arm, y: cy))
+            cross.line(to: NSPoint(x: cx + arm, y: cy))
+            cross.move(to: NSPoint(x: cx, y: cy - arm))
+            cross.line(to: NSPoint(x: cx, y: cy + arm))
+            cross.lineCapStyle = .round
+
+            NSColor.white.withAlphaComponent(0.95).setStroke()
+            cross.lineWidth = 3.2
+            cross.stroke()
+
+            NSColor(srgbRed: 0.12, green: 0.12, blue: 0.12, alpha: 0.96).setStroke()
+            cross.lineWidth = 1.4
+            cross.stroke()
+
+            // Crisp frosted badge with green ring carrying the selected emoji.
+            let badgeRect = NSRect(x: 13, y: 12, width: 21, height: 21)
+            let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 6, yRadius: 6)
+            NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 0.95).setFill()
+            badgePath.fill()
+            WeSnapTheme.green.withAlphaComponent(0.85).setStroke()
+            badgePath.lineWidth = 1.15
+            badgePath.stroke()
+
+            let font = NSFont(name: "AppleColorEmoji", size: 13) ?? NSFont.systemFont(ofSize: 13)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font]
+            let glyph = symbol as NSString
+            let measured = glyph.size(withAttributes: attrs)
+            let drawPt = NSPoint(
+                x: badgeRect.midX - measured.width * 0.5,
+                y: badgeRect.midY - measured.height * 0.5
+            )
+            glyph.draw(at: drawPt, withAttributes: attrs)
+            return true
+        }
+        let cursor = NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
+        emojiCursorCache[symbol] = cursor
+        return cursor
+    }
+
+    func defaultEmojiPlacementRect(centeredAt pt: CGPoint, in rect: CGRect, size preferredSize: CGFloat = 44) -> CGRect {
+        let size = min(preferredSize, rect.width, rect.height)
+        let origin = CGPoint(
+            x: max(rect.minX, min(pt.x - size / 2, rect.maxX - size)),
+            y: max(rect.minY, min(pt.y - size / 2, rect.maxY - size))
+        )
+        return CGRect(origin: origin, size: CGSize(width: size, height: size))
     }
 
     func sampledHexColor(atPixelX px: Int, pixelYTop py: Int) -> String {

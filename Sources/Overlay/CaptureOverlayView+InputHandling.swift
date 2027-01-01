@@ -9,12 +9,26 @@ extension CaptureOverlayView {
         currentMousePoint = pt
 
         if isPointInChrome(pt) {
+            var needsRedraw = false
             if hoveredAnnotationIndex != nil || hoveredAnnotationHandle != nil {
                 hoveredAnnotationIndex = nil
                 hoveredAnnotationHandle = nil
+                needsRedraw = true
+            }
+            if isShowingEmojiGhost {
+                isShowingEmojiGhost = false
+                needsRedraw = true
+            }
+            if needsRedraw {
                 invalidateInteractiveOverlay()
             }
-            setCursorIfNeeded(.arrow)
+            if toolbar.isPointInDragGrip(pt) {
+                setCursorIfNeeded(.openHand)
+            } else if activeTool == .emoji && toolbar.isPointInEmojiBar(pt) {
+                setCursorIfNeeded(emojiStampCursor(for: toolbar.selectedEmoji))
+            } else {
+                setCursorIfNeeded(.arrow)
+            }
             return
         }
 
@@ -67,12 +81,31 @@ extension CaptureOverlayView {
             invalidateInteractiveOverlay()
         }
 
+        let isIdleDrag: Bool
+        if case .none = dragMode { isIdleDrag = true } else { isIdleDrag = false }
+        let shouldShowEmojiGhost = (
+            activeTool == .emoji &&
+            isIdleDrag &&
+            rect.contains(pt) &&
+            !isOverResizeHandle &&
+            newHoveredHandle == nil &&
+            newHoveredIdx == nil
+        )
+        if shouldShowEmojiGhost != isShowingEmojiGhost || shouldShowEmojiGhost {
+            isShowingEmojiGhost = shouldShowEmojiGhost
+            invalidateInteractiveOverlay()
+        }
+
         if isOverResizeHandle {
             setCursorIfNeeded(.crosshair)
         } else if newHoveredHandle != nil {
             setCursorIfNeeded(.crosshair)
         } else if newHoveredIdx != nil {
             setCursorIfNeeded(.openHand)
+        } else if activeTool == .emoji && rect.contains(pt) {
+            setCursorIfNeeded(.crosshair)
+        } else if activeTool == .emoji {
+            setCursorIfNeeded(emojiStampCursor(for: toolbar.selectedEmoji))
         } else if activeTool != .none && rect.contains(pt) {
             setCursorIfNeeded(activeTool == .text ? .iBeam : .crosshair)
         } else if isHoveringLiveText(at: pt, in: rect) {
@@ -210,20 +243,14 @@ extension CaptureOverlayView {
                 if activeTool == .text {
                     beginTextEditor(at: pt)
                 } else if activeTool == .emoji {
-                    let size = min(44, rect.width, rect.height)
-                    let origin = CGPoint(
-                        x: max(rect.minX, min(pt.x - size / 2, rect.maxX - size)),
-                        y: max(rect.minY, min(pt.y - size / 2, rect.maxY - size))
-                    )
-                    let item = AnnotationItem.emoji(
-                        rect: CGRect(origin: origin, size: CGSize(width: size, height: size)),
-                        symbol: toolbar.selectedEmoji
-                    )
+                    isShowingEmojiGhost = false
+                    let symbol = toolbar.selectedEmoji
+                    let initialRect = defaultEmojiPlacementRect(centeredAt: pt, in: rect)
+                    let item = AnnotationItem.emoji(rect: initialRect, symbol: symbol)
                     guard item.isMeaningful else { return }
-                    annotationStore.commitNew(item)
-                    toolbar.setUndoRedoEnabled(canUndo: annotationStore.canUndo, canRedo: annotationStore.canRedo)
-                    hoveredAnnotationIndex = annotationStore.count - 1
-                    rebuildCommittedAnnotationsLayer()
+                    draftAnnotation = item
+                    dragMode = .placingEmoji(anchor: pt, symbol: symbol, didDrag: false)
+                    setCursorIfNeeded(.crosshair)
                     invalidateInteractiveOverlay()
                 } else if activeTool == .line && style.lineOrientation == .polyline {
                     let start = clampedToSelection(pt)
@@ -333,6 +360,23 @@ extension CaptureOverlayView {
 
         case .drawingAnnotation(let startPoint):
             updateDraftAnnotation(start: startPoint, current: pt, shiftPressed: event.modifierFlags.contains(.shift))
+            invalidateInteractiveOverlay()
+
+        case .placingEmoji(let anchor, let symbol, let didDrag):
+            guard let rect = selectionRect?.standardized else { break }
+            let dist = hypot(pt.x - anchor.x, pt.y - anchor.y)
+            if !didDrag && dist < 4.0 {
+                return
+            }
+            if !didDrag {
+                dragMode = .placingEmoji(anchor: anchor, symbol: symbol, didDrag: true)
+            }
+            let maxSize = max(1, min(rect.width, rect.height))
+            let minSize = min(20, maxSize)
+            let size = min(maxSize, max(minSize, dist * 2))
+            let placedRect = defaultEmojiPlacementRect(centeredAt: anchor, in: rect, size: size)
+            draftAnnotation = .emoji(rect: placedRect, symbol: symbol)
+            setCursorIfNeeded(.crosshair)
             invalidateInteractiveOverlay()
 
         case .movingAnnotation(let index, let startPoint, let originalItem, let didMove):
@@ -452,6 +496,27 @@ extension CaptureOverlayView {
                 draftAnnotation = nil
             }
             dragMode = .none
+            invalidateInteractiveOverlay()
+
+        case .placingEmoji:
+            currentMousePoint = convert(event.locationInWindow, from: nil)
+            dragMode = .none
+            if let draft = draftAnnotation, draft.isMeaningful {
+                annotationStore.commitNew(draft)
+                draftAnnotation = nil
+                toolbar.setUndoRedoEnabled(canUndo: annotationStore.canUndo, canRedo: annotationStore.canRedo)
+                rebuildCommittedAnnotationsLayer()
+                if activeTool == .emoji {
+                    toolbar.selectTool(.none)
+                }
+                if let rect = selectionRect {
+                    updateCursorForSelection(at: currentMousePoint, in: rect)
+                } else {
+                    setCursorIfNeeded(.arrow)
+                }
+            } else {
+                draftAnnotation = nil
+            }
             invalidateInteractiveOverlay()
 
         case .movingAnnotation(let index, _, let originalItem, let didMove):
@@ -631,9 +696,12 @@ extension CaptureOverlayView {
             return
         }
         switch dragMode {
-        case .drawingAnnotation:
+        case .drawingAnnotation, .placingEmoji:
             draftAnnotation = nil
             dragMode = .none
+            if let rect = selectionRect {
+                updateCursorForSelection(at: currentMousePoint, in: rect)
+            }
             invalidateInteractiveOverlay()
             return
         case .movingAnnotation(let index, _, let originalItem, let didMove),
@@ -697,7 +765,7 @@ extension CaptureOverlayView {
     /// so stale indices can never corrupt `annotationStore`.
     func cancelActiveDragIfNeeded() {
         switch dragMode {
-        case .drawingAnnotation:
+        case .drawingAnnotation, .placingEmoji:
             draftAnnotation = nil
             dragMode = .none
             invalidateInteractiveOverlay()

@@ -7,9 +7,11 @@ private final class SpyToolbarDelegate: ToolbarViewDelegate {
     var tappedDoneCount = 0
     var selectedTools: [AnnotationTool] = []
     var updatedStyles: [AnnotationStyle] = []
+    var selectedEmojis: [String] = []
 
     func toolbarDidSelectTool(_ tool: AnnotationTool) { selectedTools.append(tool) }
     func toolbarDidUpdateStyle(_ style: AnnotationStyle) { updatedStyles.append(style) }
+    func toolbarDidSelectEmoji(_ symbol: String) { selectedEmojis.append(symbol) }
     func toolbarDidToggleAnnotationDrag(_ enabled: Bool) {}
     func toolbarDidToggleWatermarkEdit(_ enabled: Bool) {}
     func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {

@@ -215,11 +215,17 @@ extension CaptureOverlayView {
             }
             if let draft = draftAnnotation {
                 AnnotationRenderer.draw(item: draft, in: ctx, viewBounds: bounds, pixelatedCache: previewCache)
+                if case .emoji(let emojiRect, _) = draft {
+                    drawEmojiPlacementOutline(for: emojiRect.standardized, in: ctx)
+                }
                 if case .mosaic = draft {
                     for solid in annotationStore.solidMasks {
                         AnnotationRenderer.draw(item: solid, in: ctx, viewBounds: bounds, pixelatedCache: previewCache)
                     }
                 }
+            }
+            if isShowingEmojiGhost, activeTool == .emoji, draftAnnotation == nil {
+                drawEmojiGhostPreview(in: ctx, selectionRect: rect)
             }
             if !polylineDraftPoints.isEmpty {
                 drawActivePolylineDraft(in: ctx)
@@ -239,7 +245,10 @@ extension CaptureOverlayView {
             ctx.restoreGState()
 
             drawSelectionChrome(in: ctx, rect: rect, isFinalized: true)
-            drawDimensionBadge(for: rect)
+            let badgeRect = drawDimensionBadge(for: rect)
+            if activeTool == .emoji && draftAnnotation == nil {
+                drawEmojiPlacementHint(in: rect, avoiding: badgeRect)
+            }
         } else if let hover = hoveredWindowRect?.standardized {
             drawSelectionChrome(in: ctx, rect: hover, isFinalized: false)
             drawDimensionBadge(for: hover)
@@ -320,7 +329,71 @@ extension CaptureOverlayView {
         ctx.restoreGState()
     }
 
-    private func drawDimensionBadge(for rect: CGRect) {
+    private func drawEmojiPlacementOutline(for emojiRect: CGRect, in ctx: CGContext) {
+        ctx.saveGState()
+        let path = CGPath(roundedRect: emojiRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(weChatGreen.withAlphaComponent(0.06).cgColor)
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(weChatGreen.withAlphaComponent(0.88).cgColor)
+        ctx.setLineWidth(1.4)
+        ctx.setLineDash(phase: 0, lengths: [4, 3])
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func drawEmojiGhostPreview(in ctx: CGContext, selectionRect rect: CGRect) {
+        let symbol = toolbar.selectedEmoji
+        guard !symbol.isEmpty else { return }
+        let ghostRect = defaultEmojiPlacementRect(centeredAt: currentMousePoint, in: rect)
+        guard ghostRect.width >= 2, ghostRect.height >= 2 else { return }
+        drawEmojiPlacementOutline(for: ghostRect, in: ctx)
+        ctx.saveGState()
+        ctx.setAlpha(0.76)
+        AnnotationRenderer.draw(
+            item: .emoji(rect: ghostRect, symbol: symbol),
+            in: ctx,
+            viewBounds: bounds,
+            pixelatedCache: [:]
+        )
+        ctx.restoreGState()
+    }
+
+    private func drawEmojiPlacementHint(in rect: CGRect, avoiding badgeRect: CGRect) {
+        let text = "已选 \(toolbar.selectedEmoji) · 单击选区放置，按住拖拽可定大小" as NSString
+        let textSize = text.size(withAttributes: Self.emojiHintAttrs)
+        let padX: CGFloat = 12
+        let padY: CGFloat = 5
+        let pillW = ceil(textSize.width + padX * 2)
+        let pillH = ceil(textSize.height + padY * 2)
+        guard rect.width >= pillW + 16, rect.height >= pillH + 24 else { return }
+
+        var px = rect.midX - pillW * 0.5
+        var py = rect.maxY - pillH - 10
+        var pillRect = CGRect(x: px.rounded(), y: py.rounded(), width: pillW, height: pillH)
+        if pillRect.intersects(badgeRect.insetBy(dx: -6, dy: -4)) {
+            py = badgeRect.minY - pillH - 8
+            guard py >= rect.minY + 8 else { return }
+            pillRect = CGRect(x: px.rounded(), y: py.rounded(), width: pillW, height: pillH)
+        }
+        px = max(rect.minX + 8, min(pillRect.minX, rect.maxX - pillW - 8))
+        pillRect.origin.x = px.rounded()
+
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: pillH * 0.5, yRadius: pillH * 0.5)
+        Self.badgeFillColor.setFill()
+        path.fill()
+        weChatGreen.withAlphaComponent(0.35).setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+        text.draw(
+            at: NSPoint(x: pillRect.minX + padX, y: pillRect.minY + padY),
+            withAttributes: Self.emojiHintAttrs
+        )
+    }
+
+    @discardableResult
+    private func drawDimensionBadge(for rect: CGRect) -> CGRect {
         let w = Int((rect.width * captured.scaleFactor).rounded())
         let h = Int((rect.height * captured.scaleFactor).rounded())
         let text = "\(w) × \(h)" as NSString
@@ -342,6 +415,7 @@ extension CaptureOverlayView {
         path.lineWidth = 0.75
         path.stroke()
         text.draw(at: NSPoint(x: bx + 8, y: by + 4), withAttributes: Self.dimensionBadgeAttrs)
+        return bgRect
     }
 
     private func drawMagnifier(in ctx: CGContext, at pt: CGPoint) {

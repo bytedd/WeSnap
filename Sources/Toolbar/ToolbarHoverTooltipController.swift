@@ -187,3 +187,99 @@ final class ToolbarIconButton: NSButton {
         }
     }
 }
+
+/// Hoverable 6-dot drag handle on the leading edge of the floating screenshot toolbar.
+final class ToolbarDragGripView: NSImageView {
+    var hoverTitle: String = ""
+    var hoverDetail: String = ""
+    var onHoverChange: ((NSView, Bool, String, String) -> Void)?
+    private var isHovered: Bool = false { didSet { refreshAppearance() } }
+    private var trackingAreaRef: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        onHoverChange?(self, true, hoverTitle, hoverDetail)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        onHoverChange?(self, false, hoverTitle, hoverDetail)
+    }
+
+    func resetHoverState() {
+        isHovered = false
+    }
+
+    private func refreshAppearance() {
+        contentTintColor = isHovered ? WeSnapTheme.textPrimary : WeSnapTheme.textSecondary
+        layer?.backgroundColor = isHovered
+            ? NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.065).cgColor
+            : NSColor.clear.cgColor
+    }
+}
+
+/// Hoverable emoji picker button with crisp active border feedback.
+final class ToolbarEmojiButton: NSButton {
+    var isEmojiSelected: Bool = false { didSet { refreshAppearance() } }
+    private var isHovered: Bool = false { didSet { refreshAppearance() } }
+    private var trackingAreaRef: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    func refreshAppearance() {
+        if isEmojiSelected {
+            layer?.backgroundColor = WeSnapTheme.green.withAlphaComponent(0.16).cgColor
+            layer?.borderWidth = 1.5
+            layer?.borderColor = WeSnapTheme.green.cgColor
+        } else if isHovered {
+            layer?.backgroundColor = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.065).cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        }
+    }
+}

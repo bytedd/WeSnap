@@ -78,10 +78,26 @@ extension CaptureOverlayView {
             }
         }
         activeTool = tool
+        if tool != .emoji {
+            isShowingEmojiGhost = false
+        }
         if tool == .mosaic {
             ensureMosaicCache(for: style.mosaicBlockSize)
         }
         positionAndShowToolbar()
+        if let rect = selectionRect, !isPointInChrome(currentMousePoint) {
+            updateCursorForSelection(at: currentMousePoint, in: rect)
+        } else if tool == .none && toolbar.isPointInDragGrip(currentMousePoint) {
+            setCursorIfNeeded(.openHand)
+        } else if isPointInChrome(currentMousePoint) {
+            setCursorIfNeeded(.arrow)
+        }
+        invalidateInteractiveOverlay()
+    }
+
+    func toolbarDidSelectEmoji(_ symbol: String) {
+        guard activeTool == .emoji else { return }
+        setCursorIfNeeded(emojiStampCursor(for: symbol))
         invalidateInteractiveOverlay()
     }
 

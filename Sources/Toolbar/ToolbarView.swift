@@ -4,6 +4,7 @@ import Cocoa
 protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidSelectTool(_ tool: AnnotationTool)
     func toolbarDidUpdateStyle(_ style: AnnotationStyle)
+    func toolbarDidSelectEmoji(_ symbol: String)
     func toolbarDidToggleAnnotationDrag(_ enabled: Bool)
     func toolbarDidToggleWatermarkEdit(_ enabled: Bool)
     func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool)
@@ -37,8 +38,8 @@ final class ToolbarView: NSView {
     let mainStack = NSStackView()
     let styleBar = NSView()
     let emojiBar = NSView()
-    let dragGrip = NSImageView()
-    var emojiButtons: [NSButton] = []
+    let dragGrip = ToolbarDragGripView(frame: .zero)
+    var emojiButtons: [ToolbarEmojiButton] = []
     private(set) var selectedEmoji = "😀"
     private var dragStart: (mouse: CGPoint, origin: CGPoint)?
     private var manualMainOrigin: CGPoint?
@@ -144,6 +145,18 @@ final class ToolbarView: NSView {
         return containsLocalChromePoint(localPt)
     }
 
+    func isPointInDragGrip(_ pointInSuperview: CGPoint) -> Bool {
+        guard !isHidden else { return false }
+        let localPt = convert(pointInSuperview, from: superview)
+        return convert(dragGrip.bounds, from: dragGrip).contains(localPt)
+    }
+
+    func isPointInEmojiBar(_ pointInSuperview: CGPoint) -> Bool {
+        guard !isHidden, !emojiBar.isHidden else { return false }
+        let localPt = convert(pointInSuperview, from: superview)
+        return emojiBar.frame.contains(localPt)
+    }
+
     private func containsLocalChromePoint(_ localPt: CGPoint) -> Bool {
         if mainBar.frame.contains(localPt) { return true }
         if !styleBar.isHidden && styleBar.frame.contains(localPt) { return true }
@@ -174,6 +187,7 @@ final class ToolbarView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         tooltipController.cancelAndHide()
+        dragGrip.resetHoverState()
         dragStart = (event.locationInWindow, frame.origin)
         NSCursor.closedHand.set()
     }
@@ -241,6 +255,7 @@ final class ToolbarView: NSView {
     @objc func emojiClicked(_ sender: NSButton) {
         selectedEmoji = sender.title
         refreshEmojiSelection()
+        delegate?.toolbarDidSelectEmoji(selectedEmoji)
     }
 
     @objc func toolButtonClicked(_ sender: NSButton) {
