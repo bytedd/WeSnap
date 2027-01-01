@@ -225,6 +225,63 @@ enum AnnotationTests {
                         CGSize(width: 16, height: 16))
         }
 
+        r.register(.unit, "Image annotation: local PNG decode, transparency, geometry and recording composition") {
+            let source = makeCanvas(width: 40, height: 20, fill: .clear) { ctx in
+                ctx.setFillColor(NSColor.red.cgColor)
+                ctx.fill(CGRect(x: 0, y: 10, width: 20, height: 10))
+                ctx.setFillColor(NSColor.blue.cgColor)
+                ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
+            }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wesnap-image-annotation-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: url) }
+            try ImageExportHelper.writePNG(source, to: url)
+            let asset = try require(ImageAnnotationAsset.load(from: url))
+            expectEqual(asset.size, CGSize(width: 40, height: 20))
+            try FileManager.default.removeItem(at: url)
+            expect(ImageAnnotationAsset.load(from: url) == nil, "Unreadable image must be rejected without placeholder")
+            // Asset owns decoded pixels independently of the selected file.
+            expectPixelClose(asset.cgImage, x: 10, yTop: 3, r: 255, g: 0, b: 0)
+            expectPixelClose(asset.cgImage, x: 10, yTop: 16, r: 0, g: 0, b: 255)
+            expectEqual(readPixelRGBA(from: asset.cgImage, x: 30, yTop: 5).a, 0)
+
+            let selection = CGRect(x: 20, y: 20, width: 200, height: 120)
+            let initialRect = try require(ImageAnnotationGeometry.initialRect(imageSize: asset.size, selection: selection))
+            expectEqual(initialRect, CGRect(x: 100, y: 70, width: 40, height: 20))
+            let item = AnnotationItem.image(rect: initialRect, asset: asset)
+            expect(item.isMeaningful)
+            expectEqual(item.editableHandles().count, 4)
+            expect(item.hitTest(point: CGPoint(x: initialRect.midX, y: initialRect.midY)))
+            let moved = item.moved(by: 300, dy: -300, within: selection)
+            expectEqual(moved.boundingRect(), CGRect(x: 180, y: 20, width: 40, height: 20))
+            let resized = item.adjustingHandle(.rectTopRight, to: CGPoint(x: 180, y: 110), clampedTo: selection)
+            expectEqual(resized.boundingRect(), CGRect(x: 100, y: 70, width: 80, height: 40))
+            let clamped = item.adjustingHandle(.rectTopRight, to: CGPoint(x: 1000, y: 1000), clampedTo: selection)
+            expect(selection.contains(clamped.boundingRect()))
+            expectClose(clamped.boundingRect().width / clamped.boundingRect().height, 2, accuracy: 0.001)
+            let shrunk = item.adjustingHandle(.rectTopRight, to: CGPoint(x: 50, y: 50), clampedTo: selection)
+            expectEqual(shrunk.boundingRect().size, CGSize(width: 16, height: 8))
+
+            let base = makeCanvas(width: 240, height: 160, fill: .white)
+            let output = try require(AnnotationRenderer.renderCroppedImage(
+                baseImage: base, viewSize: CGSize(width: 240, height: 160), scaleFactor: 1,
+                selectionRect: selection, annotations: [item], pixelatedCache: [:]
+            ))
+            // Image orientation and alpha must be identical in the screenshot compositor.
+            expectPixelClose(output, x: 90, yTop: 55, r: 255, g: 0, b: 0)
+            expectPixelClose(output, x: 90, yTop: 65, r: 0, g: 0, b: 255)
+            expectPixelClose(output, x: 110, yTop: 55, r: 255, g: 255, b: 255)
+
+            let overlays = CaptureOverlayGeometry.buildRecordingOverlayAnnotations(from: [item], selectionRect: selection)
+            expectEqual(overlays, [item.translated(by: -selection.minX, dy: -selection.minY)])
+            let cached = try require(AnnotationRenderer.makeOverlayBGRA(
+                items: overlays, selectionSize: selection.size, pixelSize: selection.size
+            ))
+            expect(!cached.bytes.isEmpty, "Imported image must be present in recording overlay")
+            expect(cached.bytes.enumerated().contains { $0.offset % 4 == 3 && $0.element > 0 },
+                   "Recording overlay must contain opaque bitmap pixels")
+        }
+
         r.register(.unit, "AnnotationItem: hit-test, exact hover handles & drag translation across all shapes") {
             let rectItem = AnnotationItem.rectangle(rect: CGRect(x: 100, y: 100, width: 120, height: 80), color: .red, lineWidth: 3)
             expect(rectItem.hitTest(point: CGPoint(x: 100, y: 140)), "Rectangle edge must hit-test true")
