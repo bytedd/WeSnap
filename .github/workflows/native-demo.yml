@@ -294,6 +294,7 @@ jobs:
           APP="$RUNNER_TEMP/wesnap-demo/WeSnap.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp Resources/Info.plist "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(tr -d '[:space:]' < VERSION)" "$APP/Contents/Info.plist"
           cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -target arm64-apple-macosx14.0 \
             -framework Cocoa -framework SwiftUI -framework Carbon -framework ScreenCaptureKit \
