@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2027-01-01
+
 ### Added
 - **macOS MP4 麦克风录制**：系统声音和麦克风独立设置，可选择输入设备、静音或双音源混录；录制前临时选择音源，录制中锁定并显示状态，首次使用明确请求麦克风授权。
 - **macOS 本地图片标注**：插入图片、拖动、等比缩放、右键复制/删除、撤销重做，随截图和录屏合成，保留透明度。
