@@ -39,7 +39,7 @@ extension AnnotationItem {
     /// Bounding rectangle of the annotation in view points (used for text frames and fast hit-test rejection).
     func boundingRect() -> CGRect {
         switch self {
-        case .rectangle(let rect, _, _), .ellipse(let rect, _, _), .emoji(let rect, _):
+        case .rectangle(let rect, _, _), .ellipse(let rect, _, _), .emoji(let rect, _), .image(let rect, _):
             return rect.standardized
         case .arrow(let start, let end, _, _), .line(let start, let end, _, _, _):
             return CGRect(
@@ -77,7 +77,7 @@ extension AnnotationItem {
             return bw * 0.5 + 4.0
         case .text(_, _, _, let fs):
             return max(6.0, fs * 0.35)
-        case .emoji:
+        case .emoji, .image:
             return 6.0
         }
     }
@@ -171,6 +171,8 @@ extension AnnotationItem {
 
         case .emoji(let rawRect, let symbol):
             return !symbol.isEmpty && rawRect.standardized.insetBy(dx: -4, dy: -4).contains(point)
+        case .image(let rect, _):
+            return rect.standardized.insetBy(dx: -4, dy: -4).contains(point)
         case .text(_, let text, _, _):
             guard !text.isEmpty else { return false }
             let bounds = precomputedBounds ?? boundingRect()
@@ -198,7 +200,7 @@ extension AnnotationItem {
     /// Interactive handles that support direct-manipulation dragging (rectangle corners, ellipse cardinals, arrow endpoints, text corners).
     func editableHandles() -> [(handle: AnnotationHandle, point: CGPoint)] {
         switch self {
-        case .rectangle(let rawRect, _, _), .emoji(let rawRect, _):
+        case .rectangle(let rawRect, _, _), .emoji(let rawRect, _), .image(let rawRect, _):
             let r = rawRect.standardized
             return [
                 (.rectTopLeft, CGPoint(x: r.minX, y: r.maxY)),
@@ -303,6 +305,10 @@ extension AnnotationItem {
                 y: direction.y < 0 ? anchor.y - size : anchor.y
             )
             return .emoji(rect: CGRect(origin: origin, size: CGSize(width: size, height: size)), symbol: symbol)
+
+        case .image(let rect, let asset):
+            return .image(rect: ImageAnnotationGeometry.resizedRect(rect, handle: handle,
+                                                                  dragPoint: dragPoint, within: bounds), asset: asset)
 
         case .ellipse(let rawRect, let color, let lineWidth):
             let r = rawRect.standardized

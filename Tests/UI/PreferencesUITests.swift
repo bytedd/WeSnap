@@ -142,6 +142,27 @@ enum PreferencesUITests {
             expectEqual(model.watermark.emoji, "🚀")
         }
 
+        r.register(.ui, "Capture completion: menu and general settings synchronize both preferences") {
+            let win = PreferencesWindow(onStartCapture: {}, visibleFrame: fixedScreen)
+            defer { win.close() }
+            win.orderFront(nil)
+            let menu = MenuBarPanelModel()
+            menu.refresh()
+            expect(menu.doubleClickCompletesCapture && menu.returnCompletesCapture)
+            expect(win.settingsModel.doubleClickCompletesCapture && win.settingsModel.returnCompletesCapture)
+            menu.setDoubleClickCompletesCapture(false)
+            expectEventually(timeout: 2, "General settings receives the menu update") {
+                !win.settingsModel.doubleClickCompletesCapture && win.settingsModel.returnCompletesCapture
+            }
+            win.settingsModel.setReturnCompletesCapture(false)
+            menu.refresh()
+            expect(!menu.doubleClickCompletesCapture && !menu.returnCompletesCapture)
+            menu.setDoubleClickCompletesCapture(true)
+            expectEventually(timeout: 2, "Independent switches must not modify one another") {
+                win.settingsModel.doubleClickCompletesCapture && !win.settingsModel.returnCompletesCapture
+            }
+        }
+
         r.register(.ui, "PreferencesWindow: resign and switch tab restore active shortcut registration") {
             _ = NSApplication.shared
             let win = PreferencesWindow(onStartCapture: {}, visibleFrame: fixedScreen)

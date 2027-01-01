@@ -1,7 +1,5 @@
 name: Render native README demos
 on:
-  push:
-    branches: [docs/native-demo-screenshots-20261224]
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,7 +27,7 @@ jobs:
           }
 
           @MainActor
-          func render(_ view: NSView, name: String) throws -> NSBitmapImageRep {
+          func render(_ view: NSView, name: String, preferNativeWindow: Bool = false) throws -> NSBitmapImageRep {
               settle(view)
               guard view.bounds.width > 0, view.bounds.height > 0,
                     let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
@@ -43,10 +41,12 @@ jobs:
               print("\(name): \(rep.pixelsWide)x\(rep.pixelsHigh)")
               // Prefer WindowServer screenshots for the SwiftUI controls: AppKit's
               // bitmap caching can omit symbols and incorrectly paint native sliders.
-              if let window = view.window, name == "macos-general" || name == "macos-watermark-recording" || name == "macos-menu" {
-                  window.makeKeyAndOrderFront(nil)
+              if let window = view.window, preferNativeWindow {
+                  window.orderFrontRegardless()
                   NSApp.activate(ignoringOtherApps: true)
                   settle(view)
+                  // Never fall back to an untargeted desktop screenshot.
+                  guard window.windowNumber > 0 else { return rep }
                   let capture = Process()
                   capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
                   capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), "demos/" + name + "-native.png"]
@@ -54,6 +54,9 @@ jobs:
                       try capture.run()
                       capture.waitUntilExit()
                       print("Native window capture \(name): \(capture.terminationStatus)")
+                      if capture.terminationStatus != 0 {
+                          try? FileManager.default.removeItem(atPath: "demos/" + name + "-native.png")
+                      }
                   } catch {
                       print("Window capture unavailable: \(error)")
                   }
@@ -79,6 +82,37 @@ jobs:
               return w
           }
 
+          final class DemoRecordingTarget: NSObject {
+              @objc func finish() {}
+              @objc func cancel() {}
+          }
+
+          /// Render the real HUD only, with a synthetic timer and no microphone, video
+          /// or screen-recording session. Look up the newly created HUD window by size.
+          @MainActor
+          func renderHUD(format: RecordingFormat, audio: RecordingAudioSelection,
+                         name: String, elapsed: TimeInterval) throws {
+              let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+              let selection = CGRect(x: screen.width * 0.25, y: screen.height * 0.3,
+                                     width: screen.width * 0.5, height: screen.height * 0.4)
+              let options = RecordingOptions(
+                  format: format, captureSystemAudio: audio.system, captureMicrophone: audio.microphone,
+                  maskRegions: [], watermarkConfig: .default, watermarkOverride: nil
+              )
+              let presenter = RecordingOverlayPresenter()
+              let target = DemoRecordingTarget()
+              presenter.show(screenFrame: screen, selectionRectLocal: selection, options: options,
+                             target: target, stopAction: #selector(DemoRecordingTarget.finish),
+                             cancelAction: #selector(DemoRecordingTarget.cancel))
+              defer { presenter.teardown() }
+              presenter.updateTimer(elapsedSeconds: elapsed, isGIF: format == .gif,
+                                    gifMaxSeconds: ScreenRecordingController.gifMaxDurationSeconds)
+              guard let view = presenter.hudContentViewForTesting else {
+                  throw CocoaError(.fileWriteUnknown)
+              }
+              _ = try render(view, name: name, preferNativeWindow: true)
+          }
+
           @MainActor
           func run() throws {
               _ = NSApplication.shared
@@ -86,17 +120,29 @@ jobs:
               if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns"), let icon = NSImage(contentsOfFile: path) {
                   NSApp.applicationIconImage = icon
               }
+              let sampleDefaultsName = "WeSnap.NativeDemo." + UUID().uuidString
+              guard let sampleDefaults = UserDefaults(suiteName: sampleDefaultsName) else {
+                  throw CocoaError(.fileWriteUnknown)
+              }
+              defer { sampleDefaults.removePersistentDomain(forName: sampleDefaultsName) }
+              AppSettings.shared.configureStorageForTesting(sampleDefaults)
               AppSettings.shared.watermarkConfig = WatermarkConfig(enabledForScreenshot: true, enabledForGIF: true,
                   enabledForVideo: true, text: "WeSnap", fontSize: 28)
+              // Demonstrate both options enabled; do not start any capture or
+              // request recording permissions merely to render a settings preview.
+              AppSettings.shared.recordSystemAudio = true
+              AppSettings.shared.recordMicrophone = true
+              AppSettings.shared.doubleClickCompletesCapture = true
+              AppSettings.shared.returnCompletesCapture = true
               let screen = NSRect(x: 0, y: 0, width: 1728, height: 1080)
               let prefs = PreferencesWindow(onStartCapture: {}, visibleFrame: screen)
               prefs.center()
               prefs.makeKeyAndOrderFront(nil)
               NSApp.activate(ignoringOtherApps: true)
               guard let root = prefs.contentView else { throw CocoaError(.fileWriteUnknown) }
-              _ = try render(root, name: "macos-general")
+              _ = try render(root, name: "macos-general", preferNativeWindow: true)
               prefs.settingsModel.selectTab(.media)
-              _ = try render(root, name: "macos-watermark-recording")
+              _ = try render(root, name: "macos-watermark-recording", preferNativeWindow: true)
               prefs.close()
 
               let model = MenuBarPanelModel()
@@ -104,7 +150,7 @@ jobs:
               let menu = NSHostingView(rootView: MenuBarPanelView(model: model))
               let size = menu.fittingSize
               let menuWindow = host(menu, size: size)
-              _ = try render(menu, name: "macos-menu")
+              _ = try render(menu, name: "macos-menu", preferNativeWindow: true)
               menuWindow.close()
 
               // Fictional content only, rendered inside the real overlay.
@@ -147,9 +193,77 @@ jobs:
                                                               brushWidth: 28, color: .black))
               overlay.commitAnnotationForTesting(.mosaic(points: [CGPoint(x: 275, y: 361), CGPoint(x: 410, y: 361)],
                                                          brushWidth: 24, blockSize: 12))
-              _ = try render(overlay, name: "macos-annotation-privacy")
+              _ = try render(overlay, name: "macos-annotation-privacy", preferNativeWindow: true)
               overlay.releaseHeavyResources()
               overlayWindow.close()
+
+              // Additional feature views use the exact same frozen fictional example
+              // background. Imported bitmap pixels are generated locally, not loaded
+              // from user files. The app renderer handles the image's transparent edges.
+              let iconCanvas = NSImage(size: CGSize(width: 160, height: 100), flipped: false) { rect in
+                  NSColor(srgbRed: 0.91, green: 0.97, blue: 0.93, alpha: 1).setFill()
+                  NSBezierPath(roundedRect: rect.insetBy(dx: 2, dy: 2), xRadius: 12, yRadius: 12).fill()
+                  WeSnapTheme.green.setFill()
+                  NSBezierPath(ovalIn: CGRect(x: 18, y: 28, width: 44, height: 44)).fill()
+                  NSColor.white.setStroke()
+                  let checkmark = NSBezierPath()
+                  checkmark.lineWidth = 4
+                  checkmark.move(to: CGPoint(x: 30, y: 50))
+                  checkmark.line(to: CGPoint(x: 38, y: 42))
+                  checkmark.line(to: CGPoint(x: 51, y: 58))
+                  checkmark.stroke()
+                  ("APPROVED" as NSString).draw(at: CGPoint(x: 69, y: 42), withAttributes: [
+                      .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                      .foregroundColor: WeSnapTheme.greenText
+                  ])
+                  return true
+              }
+              var iconRect = CGRect(origin: .zero, size: iconCanvas.size)
+              guard let iconCG = iconCanvas.cgImage(forProposedRect: &iconRect, context: nil, hints: nil) else {
+                  throw CocoaError(.fileWriteUnknown)
+              }
+              let imageAsset = ImageAnnotationAsset(cgImage: iconCG)
+              let toolsOverlay = CaptureOverlayView(captured: captured, initialMouseLocation: CGPoint(x: 747, y: 550))
+              let toolsWindow = host(toolsOverlay, size: canvas.size)
+              let toolsSelection = CGRect(x: 98, y: 130, width: 882, height: 480)
+              toolsOverlay.setSelectionRectForTesting(toolsSelection)
+              toolsOverlay.commitAnnotationForTesting(.ellipse(rect: CGRect(x: 134, y: 447, width: 342, height: 50),
+                                                                color: .systemOrange, lineWidth: 3))
+              toolsOverlay.commitAnnotationForTesting(.line(start: CGPoint(x: 145, y: 503), end: CGPoint(x: 485, y: 503),
+                                                             orientation: .horizontal, color: .systemBlue, lineWidth: 3))
+              toolsOverlay.commitAnnotationForTesting(.polyline(points: [
+                  CGPoint(x: 595, y: 242), CGPoint(x: 650, y: 290), CGPoint(x: 708, y: 270),
+                  CGPoint(x: 765, y: 350), CGPoint(x: 830, y: 402)
+              ], color: .systemBlue, lineWidth: 3))
+              toolsOverlay.commitAnnotationForTesting(.brush(points: [
+                  CGPoint(x: 160, y: 255), CGPoint(x: 192, y: 282), CGPoint(x: 228, y: 250), CGPoint(x: 250, y: 275)
+              ], color: .systemRed, lineWidth: 4))
+              toolsOverlay.commitAnnotationForTesting(.text(origin: CGPoint(x: 160, y: 290),
+                                                             text: "Review notes", color: .systemBlue, fontSize: 20))
+              toolsOverlay.commitAnnotationForTesting(.emoji(rect: CGRect(x: 530, y: 475, width: 54, height: 54), symbol: "👍"))
+              toolsOverlay.commitAnnotationForTesting(.image(rect: CGRect(x: 680, y: 470, width: 208, height: 130), asset: imageAsset))
+              toolsOverlay.hoveredAnnotationIndex = toolsOverlay.currentAnnotations.count - 1
+              toolsOverlay.hoveredAnnotationHandle = .rectTopRight
+              toolsOverlay.invalidateInteractiveOverlay()
+              _ = try render(toolsOverlay, name: "macos-annotation-image", preferNativeWindow: true)
+              toolsOverlay.toolbar.selectTool(.line)
+              toolsOverlay.toolbar.selectLineOrientation(.polyline)
+              _ = try render(toolsOverlay, name: "macos-annotation-line", preferNativeWindow: true)
+              toolsOverlay.toolbar.selectTool(.emoji)
+              _ = try render(toolsOverlay, name: "macos-annotation-emoji", preferNativeWindow: true)
+              guard let pinnedCG = toolsOverlay.renderedFinalImage() else { throw CocoaError(.fileWriteUnknown) }
+              toolsOverlay.releaseHeavyResources()
+              toolsWindow.close()
+
+              let pinScreenFrame = NSRect(x: 160, y: 160, width: 490, height: 267)
+              let pin = PinnedWindow(cgImage: pinnedCG, scaleFactor: 1, screenRect: pinScreenFrame)
+              pin.orderFrontRegardless()
+              if let pinView = pin.contentView {
+                  _ = try render(pinView, name: "macos-pinned", preferNativeWindow: true)
+              }
+              pin.close()
+
+
 
               let ocr = OCRSidePanelView(frame: NSRect(x: 0, y: 0, width: 340, height: 360))
               let ocrWindow = host(ocr, size: ocr.frame.size)
@@ -161,6 +275,12 @@ jobs:
               })
               _ = try render(ocr, name: "macos-ocr")
               ocrWindow.close()
+
+              try renderHUD(format: .gif, audio: .silent, name: "macos-hud-gif", elapsed: 26)
+              try renderHUD(format: .mp4, audio: .silent, name: "macos-hud-mp4-silent", elapsed: 83)
+              try renderHUD(format: .mp4, audio: .systemOnly, name: "macos-hud-mp4-system", elapsed: 83)
+              try renderHUD(format: .mp4, audio: .microphoneOnly, name: "macos-hud-mp4-microphone", elapsed: 83)
+              try renderHUD(format: .mp4, audio: .both, name: "macos-hud-mp4-mixed", elapsed: 83)
           }
 
           let status: Int32 = MainActor.assumeIsolated {
@@ -174,6 +294,7 @@ jobs:
           APP="$RUNNER_TEMP/wesnap-demo/WeSnap.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp Resources/Info.plist "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(tr -d '[:space:]' < VERSION)" "$APP/Contents/Info.plist"
           cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -target arm64-apple-macosx14.0 \
             -framework Cocoa -framework SwiftUI -framework Carbon -framework ScreenCaptureKit \
@@ -183,6 +304,7 @@ jobs:
           "$APP/Contents/MacOS/WeSnap"
           ls -lh demos/
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: wesnap-macos-demo-images
           path: demos/*.png
@@ -195,7 +317,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Capture actual WPF preferences
+      - name: Capture actual WPF preferences and recording HUD
         shell: pwsh
         run: |
           $harness = Join-Path $env:RUNNER_TEMP 'wesnap-demo'
@@ -257,6 +379,45 @@ jobs:
                       png.Save(file);
                   }
                   window.Close();
+
+                  // Display only the real WPF HUD on an isolated CI desktop. No
+                  // recording service/session or desktop screenshot is created.
+                  foreach (var format in new[] { RecordingFormat.Gif, RecordingFormat.Mp4 })
+                  {
+                      var hud = new RecordingHudWindow(format,
+                          new Rect(220, 220, 640, 360), new Rect(0, 0, 1280, 800), false);
+                      hud.Show();
+                      hud.Dispatcher.Invoke(() => {}, DispatcherPriority.ApplicationIdle);
+                      hud.UpdateLayout();
+                      hud.BeginTiming();
+                      var frame = new DispatcherFrame();
+                      var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1300) };
+                      timer.Tick += (_, _) => { timer.Stop(); frame.Continue = false; };
+                      timer.Start();
+                      Dispatcher.PushFrame(frame);
+                      hud.UpdateLayout();
+                      var content = (FrameworkElement)hud.Content;
+                      if (content.ActualWidth <= 1 || content.ActualHeight <= 1)
+                          throw new InvalidOperationException("Recording HUD has no laid-out content.");
+                      var width = (int)Math.Ceiling(content.ActualWidth + 32);
+                      var height = (int)Math.Ceiling(content.ActualHeight + 32);
+                      var visual = new DrawingVisual();
+                      using (var dc = visual.RenderOpen()) {
+                          dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(246, 247, 249)), null,
+                              new Rect(0, 0, width, height));
+                          dc.DrawRectangle(new VisualBrush(content), null,
+                              new Rect(16, 16, content.ActualWidth, content.ActualHeight));
+                      }
+                      var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+                      bitmap.Render(visual);
+                      var png = new PngBitmapEncoder();
+                      png.Frames.Add(BitmapFrame.Create(bitmap));
+                      using (var file = File.Create(Path.Combine(args[0],
+                          format == RecordingFormat.Gif ? "windows-hud-gif.png" : "windows-hud-mp4-silent.png"))) {
+                          png.Save(file);
+                      }
+                      hud.Close();
+                  }
               }
           }
           '@ | Set-Content (Join-Path $harness 'Program.cs')
@@ -265,6 +426,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem demos/
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: wesnap-windows-demo-images
           path: demos/*.png

@@ -4,7 +4,9 @@ import SwiftUI
 private final class SpyToolbarDelegate: ToolbarViewDelegate {
     var openedSettingsCount = 0
     var startedGIFCount = 0
+    var mp4AudioChoices: [RecordingAudioSelection] = []
     var tappedDoneCount = 0
+    var insertImageCount = 0
     var selectedTools: [AnnotationTool] = []
     var updatedStyles: [AnnotationStyle] = []
     var selectedEmojis: [String] = []
@@ -12,10 +14,12 @@ private final class SpyToolbarDelegate: ToolbarViewDelegate {
     func toolbarDidSelectTool(_ tool: AnnotationTool) { selectedTools.append(tool) }
     func toolbarDidUpdateStyle(_ style: AnnotationStyle) { updatedStyles.append(style) }
     func toolbarDidSelectEmoji(_ symbol: String) { selectedEmojis.append(symbol) }
+    func toolbarDidTapInsertImage() { insertImageCount += 1 }
     func toolbarDidToggleAnnotationDrag(_ enabled: Bool) {}
     func toolbarDidToggleWatermarkEdit(_ enabled: Bool) {}
-    func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
-        if format == .gif && !captureAudio { startedGIFCount += 1 }
+    func toolbarDidStartRecording(format: RecordingFormat, audioSelection: RecordingAudioSelection) {
+        if format == .gif && audioSelection == .silent { startedGIFCount += 1 }
+        if format == .mp4 { mp4AudioChoices.append(audioSelection) }
     }
     func toolbarDidTapUndo() {}
     func toolbarDidTapRedo() {}
@@ -36,6 +40,14 @@ enum ToolbarAndOCRUITests {
             let spy = SpyToolbarDelegate()
             let toolbar = ToolbarView(frame: .zero)
             toolbar.delegate = spy
+            let savedAudio = AppSettings.shared.recordingAudioSelection
+            for (index, _) in RecordingAudioSelection.all.enumerated() {
+                let item = NSMenuItem()
+                item.tag = index
+                toolbar.startMP4Recording(item)
+            }
+            expectEqual(spy.mp4AudioChoices, RecordingAudioSelection.all)
+            expectEqual(AppSettings.shared.recordingAudioSelection, savedAudio, "Single-session selection must not mutate defaults")
 
             let forbiddenHints = ["(1)", "(2)", "(3)", "(4)", "(5)", "(6)", "⌘Z", "⌘S", "(Enter)"]
             let allViews = findDescendants(in: toolbar, ofType: NSView.self)
@@ -102,6 +114,9 @@ enum ToolbarAndOCRUITests {
             expectEqual(toolbar.style.lineOrientation, .polyline)
             expectEqual(spy.updatedStyles.last?.lineOrientation, .polyline)
 
+            let imageBtn = try require(findView(in: mainBar, identifier: "toolbar.insertImage") as? NSButton)
+            imageBtn.performClick(nil)
+            expectEqual(spy.insertImageCount, 1, "Image button routes to native picker")
             doneBtn.performClick(nil)
             settingsBtn.performClick(nil)
             gifBtn.performClick(nil)
@@ -126,6 +141,13 @@ enum ToolbarAndOCRUITests {
 
             let menu = MenuBarPanelModel()
             menu.refresh()
+            menu.setRecordSystemAudio(true)
+            menu.setRecordMicrophone(true)
+            let media = MediaSettingsModel()
+            expect(media.recordSystemAudio && media.recordMicrophone)
+            media.setRecordMicrophone(false)
+            menu.refresh()
+            expect(menu.recordSystemAudio && !menu.recordMicrophone)
             expect(!menu.watermarkEnabled, "Menu watermark starts off")
             var stored = AppSettings.shared.watermarkConfig
             stored.enabledForGIF = true

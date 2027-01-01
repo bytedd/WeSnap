@@ -82,6 +82,7 @@ enum AnnotationItem: Equatable {
     case solidMask(points: [CGPoint], brushWidth: CGFloat, color: NSColor)
     case text(origin: CGPoint, text: String, color: NSColor, fontSize: CGFloat)
     case emoji(rect: CGRect, symbol: String)
+    case image(rect: CGRect, asset: ImageAnnotationAsset)
 
     var isPrivacyMask: Bool {
         switch self {
@@ -114,6 +115,9 @@ enum AnnotationItem: Equatable {
         case .emoji(let rect, let symbol):
             let r = rect.standardized
             return !symbol.isEmpty && r.width >= 2 && r.height >= 2
+        case .image(let rect, let asset):
+            let r = rect.standardized
+            return r.width > 0 && r.height > 0 && asset.cgImage.width > 0 && asset.cgImage.height > 0
         }
     }
 
@@ -165,6 +169,8 @@ enum AnnotationItem: Equatable {
             )
         case .emoji(let rect, let symbol):
             return .emoji(rect: rect.offsetBy(dx: dx, dy: dy), symbol: symbol)
+        case .image(let rect, let asset):
+            return .image(rect: rect.offsetBy(dx: dx, dy: dy), asset: asset)
         case .text(let origin, let text, let color, let fontSize):
             return .text(
                 origin: CGPoint(x: origin.x + dx, y: origin.y + dy),
@@ -191,6 +197,16 @@ enum AnnotationItem: Equatable {
             } else if b.minY + dy < rect.minY {
                 dy = min(rect.maxY - b.maxY, rect.minY - b.minY)
             }
+        }
+        return moved(by: dx, dy: dy, within: selectionRect)
+    }
+
+    /// Keep imported images entirely inside the selection during direct manipulation.
+    /// Other annotation tools retain their existing movement semantics.
+    func moved(by dx: CGFloat, dy: CGFloat, within selectionRect: CGRect?) -> AnnotationItem {
+        if case .image(let rect, let asset) = self {
+            return .image(rect: ImageAnnotationGeometry.clampedRect(rect.offsetBy(dx: dx, dy: dy),
+                                                                   within: selectionRect), asset: asset)
         }
         return translated(by: dx, dy: dy)
     }

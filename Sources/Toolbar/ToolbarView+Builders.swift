@@ -71,6 +71,15 @@ extension ToolbarView {
             stack.addArrangedSubview(btn)
         }
 
+        let insertImageButton = makeIconButton(
+            symbol: "photo.badge.plus",
+            title: "插入图片",
+            detail: "从本地选择图片，插入后可拖拽移动、拖动四角等比缩放",
+            action: #selector(insertImageClicked)
+        )
+        insertImageButton.setAccessibilityIdentifier("toolbar.insertImage")
+        stack.addArrangedSubview(insertImageButton)
+
         dragToggleButton = makeIconButton(
             symbol: "arrow.up.and.down.and.arrow.left.and.right",
             title: "拖动标注：已开启",
@@ -106,7 +115,7 @@ extension ToolbarView {
         recordVideoButton = makeIconButton(
             symbol: "video",
             title: "录制视频",
-            detail: "点击选择录制选区 MP4 视频（静音或含系统音频）",
+            detail: "点击选择录制选区 MP4 视频的系统声音与麦克风音源",
             action: #selector(recordVideoMenuClicked)
         )
         recordVideoButton.setAccessibilityIdentifier("toolbar.recordVideo")
@@ -410,7 +419,8 @@ extension ToolbarView {
         customSymbol: String? = nil,
         weight: NSFont.Weight = .light
     ) -> ToolbarIconButton {
-        let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 38, height: 38))
+        // The extra image tool should not undo the compact v1.3.3 toolbar layout.
+        let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: 36, height: 38))
         btn.isBordered = false
         btn.title = ""
         btn.hoverTitle = title
@@ -436,7 +446,7 @@ extension ToolbarView {
         btn.contentTintColor = iconNormalColor
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 38),
+            btn.widthAnchor.constraint(equalToConstant: 36),
             btn.heightAnchor.constraint(equalToConstant: 38)
         ])
         return btn

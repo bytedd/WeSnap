@@ -1,4 +1,5 @@
 import Cocoa
+import UniformTypeIdentifiers
 
 extension CaptureOverlayView {
     // MARK: - Handle & Toolbar Geometry
@@ -95,6 +96,74 @@ extension CaptureOverlayView {
         invalidateInteractiveOverlay()
     }
 
+    func toolbarDidTapInsertImage() {
+        guard !isDismissed, !isCompletingCopy, let rect = selectionRect?.standardized,
+              rect.width >= 1, rect.height >= 1 else { return }
+        cancelActiveDragIfNeeded()
+        // Like Save, hide the screen-saver-level capture window so the native file
+        // picker can receive input. The frozen capture and edit state remain intact.
+        window?.orderOut(nil)
+        defer {
+            if !isDismissed {
+                lastCursor = nil
+                window?.makeKeyAndOrderFront(nil)
+                if let textView = activeTextView {
+                    window?.makeFirstResponder(textView)
+                } else {
+                    window?.makeFirstResponder(self)
+                }
+                if let rect = selectionRect {
+                    updateCursorForSelection(at: currentMousePoint, in: rect)
+                }
+                invalidateInteractiveOverlay()
+            }
+        }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .webP, .gif, .bmp]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "插入图片"
+        panel.message = "选择一张本地图片作为截图标注"
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url, !isDismissed else { return }
+        guard let asset = ImageAnnotationAsset.load(from: url), insertImageAnnotation(asset) else {
+            let alert = NSAlert()
+            alert.messageText = "无法插入图片"
+            alert.informativeText = "图片无法读取或格式不受支持，请选择其他图片。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+    }
+
+    /// Shared insertion path, separate from the modal picker for deterministic tests.
+    @discardableResult
+    func insertImageAnnotation(_ asset: ImageAnnotationAsset) -> Bool {
+        guard !isDismissed, !isCompletingCopy, let selection = selectionRect,
+              let rect = ImageAnnotationGeometry.initialRect(imageSize: asset.size, selection: selection) else {
+            return false
+        }
+        cancelActiveDragIfNeeded()
+        commitActiveTextEditor()
+        commitActivePolyline()
+        clearLiveTextSelection()
+        dismissOCRSidePanel()
+        if isWatermarkEditMode { toolbarDidToggleWatermarkEdit(false) }
+        if activeTool != .none { toolbar.selectTool(.none) }
+        let item = AnnotationItem.image(rect: rect, asset: asset)
+        guard item.isMeaningful else { return false }
+        annotationStore.commitNew(item)
+        hoveredAnnotationIndex = isAnnotationDragEnabled ? annotationStore.count - 1 : nil
+        hoveredAnnotationHandle = nil
+        toolbar.setUndoRedoEnabled(canUndo: annotationStore.canUndo, canRedo: annotationStore.canRedo)
+        rebuildCommittedAnnotationsLayer()
+        invalidateInteractiveOverlay()
+        return true
+    }
+
     func toolbarDidSelectEmoji(_ symbol: String) {
         guard activeTool == .emoji else { return }
         setCursorIfNeeded(emojiStampCursor(for: symbol))
@@ -160,7 +229,42 @@ extension CaptureOverlayView {
         invalidateInteractiveOverlay()
     }
 
-    func toolbarDidStartRecording(format: RecordingFormat, captureAudio: Bool) {
+    func toolbarDidStartRecording(format: RecordingFormat, audioSelection: RecordingAudioSelection) {
+        guard !isDismissed, !isRequestingMicrophonePermission else { return }
+        if format == .mp4 && audioSelection.microphone {
+            // A screen-saver-level capture panel must not cover the system TCC
+            // permission dialog. Hide it only while requesting first-time access;
+            // preserve the selection and restore it if the user declines.
+            isRequestingMicrophonePermission = true
+            let hideForPrompt = MicrophoneCapture.needsPermissionPrompt
+            if hideForPrompt { window?.orderOut(nil) }
+            Task { @MainActor [weak self] in
+                let granted = await MicrophoneCapture.requestPermission()
+                guard let self, !self.isDismissed else { return }
+                self.isRequestingMicrophonePermission = false
+                guard let overlayWindow = self.window else { return }
+                if hideForPrompt {
+                    NSApp.activate(ignoringOtherApps: true)
+                    overlayWindow.makeKeyAndOrderFront(nil)
+                    if let editor = self.activeTextView {
+                        overlayWindow.makeFirstResponder(editor)
+                    } else {
+                        overlayWindow.makeFirstResponder(self)
+                    }
+                }
+                guard overlayWindow.isVisible else { return }
+                guard granted else {
+                    self.presentRecordingStartError(.microphonePermissionDenied)
+                    return
+                }
+                self.startRecording(format: format, audioSelection: audioSelection)
+            }
+        } else {
+            startRecording(format: format, audioSelection: audioSelection)
+        }
+    }
+
+    private func startRecording(format: RecordingFormat, audioSelection: RecordingAudioSelection) {
         cancelActiveDragIfNeeded()
         commitActiveTextEditor()
         commitActivePolyline()
@@ -193,7 +297,9 @@ extension CaptureOverlayView {
         refreshWatermarkAvailability(forceRevalidate: true)
         let options = RecordingOptions(
             format: format,
-            captureSystemAudio: captureAudio,
+            captureSystemAudio: audioSelection.system,
+            captureMicrophone: audioSelection.microphone,
+            microphoneDeviceID: AppSettings.shared.microphoneDeviceID,
             maskRegions: maskRegions,
             overlayAnnotations: overlayAnnotations,
             selectionSize: rect.size,
