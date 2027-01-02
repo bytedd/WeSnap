@@ -82,9 +82,9 @@ extension ToolbarView {
                     detail: "纯色涂抹遮挡敏感信息，支持在下方选色")
         addDivider()
 
-        undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注（⌘Z）", action: #selector(undoClicked), weight: .regular)
+        undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注（⌘Z）", action: #selector(undoClicked))
         undoButton.setAccessibilityIdentifier("toolbar.undo")
-        redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注（⇧⌘Z）", action: #selector(redoClicked), weight: .regular)
+        redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注（⇧⌘Z）", action: #selector(redoClicked))
         redoButton.setAccessibilityIdentifier("toolbar.redo")
         setUndoRedoEnabled(canUndo: false, canRedo: false)
         stack.addArrangedSubview(undoButton)
@@ -119,7 +119,7 @@ extension ToolbarView {
         stack.addArrangedSubview(save)
 
         let cancel = makeIconButton(symbol: "xmark", title: "取消截图",
-            detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked))
+            detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked), weight: .regular)
         cancel.isCancelAction = true
         cancel.setAccessibilityIdentifier("toolbar.cancel")
         stack.addArrangedSubview(cancel)
@@ -366,7 +366,7 @@ extension ToolbarView {
         button.contentTintColor = button.isToolActive ? WeSnapTheme.greenText : iconNormalColor
         button.showsStatusIndicator = !isAnnotationDragEnabled
         button.hoverTitle = isWatermarkEditEnabled ? "编辑选项 · 正在调整水印" : "编辑选项"
-        button.hoverDetail = isAnnotationDragEnabled ? "允许拖动标注；本次水印调整" : "已关闭标注拖动；点击可恢复"
+        button.hoverDetail = isAnnotationDragEnabled ? "标注拖动；本次水印调整；打开主界面" : "已关闭标注拖动；点击可恢复；打开主界面"
         if overflowCandidates.contains(where: \.isHidden) {
             button.hoverDetail += "；其他工具"
         }
@@ -566,7 +566,7 @@ extension ToolbarView {
         guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
                 .withSymbolConfiguration(.init(pointSize: Self.symbolPointSize, weight: Self.symbolWeight)),
               let chevron = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold)) else { return nil }
+                .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold)) else { return nil }
         let spacing: CGFloat = 4
         let maxSymbolWidth = Self.menuButtonWidth - 4 - spacing - chevron.size.width
         // Keep wide SF Symbols (especially the camera) within the button while
@@ -588,20 +588,7 @@ extension ToolbarView {
     }
 
     func makeTextAnnotationImage() -> NSImage {
-        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { _ in
-            NSColor.black.setStroke()
-            let path = NSBezierPath()
-            path.lineWidth = 1.8
-            path.lineCapStyle = .round
-            path.move(to: CGPoint(x: 3, y: 17))
-            path.line(to: CGPoint(x: 17, y: 17))
-            path.move(to: CGPoint(x: 10, y: 17))
-            path.line(to: CGPoint(x: 10, y: 3))
-            path.move(to: CGPoint(x: 7.5, y: 3))
-            path.line(to: CGPoint(x: 12.5, y: 3))
-            path.stroke()
-            return true
-        }
+        let image = makeLetterImage("T", fontSize: 19, color: .black)
         image.isTemplate = true
         image.accessibilityDescription = "添加文字"
         return image
@@ -639,8 +626,8 @@ extension ToolbarView {
 
     private func makeCopyCheckmarkImage() -> NSImage? {
         guard let symbol = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 18, weight: .semibold)) else { return nil }
-        let image = NSImage(size: NSSize(width: 26, height: 22), flipped: false) { rect in
+                .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold)) else { return nil }
+        let image = NSImage(size: NSSize(width: 26, height: 20), flipped: false) { rect in
             symbol.draw(in: CGRect(x: rect.midX - symbol.size.width * 0.5, y: rect.midY - symbol.size.height * 0.5,
                                    width: symbol.size.width, height: symbol.size.height))
             return true

@@ -482,4 +482,40 @@ extension CaptureOverlayView {
         }
     }
 
+    func toolbarDidTapOpenSettings() {
+        guard !isDismissed, !isCompletingCopy, !isRequestingMicrophonePermission,
+              let openPreferences = onOpenPreferences, onFinish != nil else { return }
+
+        let hasEdits = annotationStore.count > 0 || draftAnnotation != nil ||
+            activeTextView != nil || !polylineDraftPoints.isEmpty ||
+            watermarkOverride != WatermarkSessionOverride()
+        if hasEdits {
+            // Without a host window there is no safe place to request confirmation.
+            guard let hostWindow = window else { return }
+            let alert = NSAlert()
+            alert.messageText = "打开主界面？"
+            alert.informativeText = "本次截图尚未保存，结束截图后将丢失当前编辑内容。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "继续编辑").keyEquivalent = "\u{1b}"
+            alert.addButton(withTitle: "结束截图并打开")
+            alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+            NSApp.activate(ignoringOtherApps: true)
+            let result = alert.runModal()
+            guard !isDismissed else { return }
+            guard result == .alertSecondButtonReturn else {
+                hostWindow.makeKeyAndOrderFront(nil)
+                hostWindow.makeFirstResponder(activeTextView ?? self)
+                lastCursor = nil
+                return
+            }
+        }
+
+        toolbarDidTapCancel()
+        // Give the high-level capture panel and native menu time to close before
+        // bringing the main window forward.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            openPreferences()
+        }
+    }
+
 }

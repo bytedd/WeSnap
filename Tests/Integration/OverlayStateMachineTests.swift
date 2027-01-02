@@ -505,6 +505,34 @@ enum OverlayStateMachineTests {
                    "Single-click mosaic dot is a real privacy mark and must remain committable")
         }
 
+        r.register(.integration, "CaptureOverlayView: open main window from edit options keeps unsaved content until confirmed") {
+            let bounds = CGRect(x: 0, y: 0, width: 1000, height: 650)
+            let overlay = CaptureOverlayView(captured: CapturedScreen(
+                screenFrame: bounds, displayID: 0, cgImage: makeCanvas(width: 1000, height: 650),
+                scaleFactor: 1, windowRects: []
+            ), initialMouseLocation: .zero)
+            defer { overlay.releaseHeavyResources() }
+            overlay.setSelectionRectForTesting(CGRect(x: 100, y: 150, width: 750, height: 400))
+            var events: [String] = []
+            overlay.onFinish = { events.append("finish") }
+            overlay.onOpenPreferences = { events.append("open") }
+            let item = try require(overlay.toolbar.makeOptionsMenu().items.last)
+            let action = try require(item.action)
+
+            let annotation = AnnotationItem.rectangle(rect: CGRect(x: 160, y: 230, width: 100, height: 60),
+                                                       color: .red, lineWidth: 3)
+            overlay.commitAnnotationForTesting(annotation)
+            NSApp.sendAction(action, to: item.target, from: item)
+            expect(events.isEmpty, "An edited capture must stay open without confirmation")
+            expectEqual(overlay.currentAnnotations, [annotation])
+            overlay.toolbarDidTapUndo()
+            expect(overlay.currentAnnotations.isEmpty)
+
+            NSApp.sendAction(action, to: item.target, from: item)
+            expectEqual(events, ["finish"], "The capture must finish before the main window opens")
+            expectEventually("Opening the main window must run after capture dismissal") { events == ["finish", "open"] }
+        }
+
         r.register(.integration, "CaptureOverlayView: Undo/Redo invariants, annotation drag gating, tool/watermark mutual exclusion, Esc & teardown") {
             let img = makeCanvas(width: 800, height: 600, fill: .white)
             let captured = CapturedScreen(

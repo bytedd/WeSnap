@@ -5,6 +5,7 @@ private final class SpyToolbarDelegate: ToolbarViewDelegate {
     var startedGIFCount = 0
     var mp4AudioChoices: [RecordingAudioSelection] = []
     var tappedDoneCount = 0
+    var tappedOpenSettingsCount = 0
     var pinnedCount = 0
     var insertImageCount = 0
     var selectedTools: [AnnotationTool] = []
@@ -28,6 +29,7 @@ private final class SpyToolbarDelegate: ToolbarViewDelegate {
     func toolbarDidTapSave() {}
     func toolbarDidTapCancel() {}
     func toolbarDidTapDone() { tappedDoneCount += 1 }
+    func toolbarDidTapOpenSettings() { tappedOpenSettingsCount += 1 }
 }
 
 enum ToolbarAndOCRUITests {
@@ -151,6 +153,10 @@ enum ToolbarAndOCRUITests {
             toolbar.setDoneEnabled(false)
             expect(!doneBtn.isEnabled)
             expectEqual(doneBtn.attributedTitle.string, "复制中…")
+            let disabledPreferences = try require(toolbar.makeOptionsMenu().items.last)
+            expect(!disabledPreferences.isEnabled, "Opening settings must be unavailable while copying")
+            toolbar.openSettingsClicked()
+            expectEqual(spy.tappedOpenSettingsCount, 0)
             toolbar.setDoneEnabled(true)
 
             toolbar.fitMainBar(to: 600)
@@ -162,6 +168,13 @@ enum ToolbarAndOCRUITests {
             let pinItem = try require(optionsMenu.items.first { ($0.representedObject as? NSButton) === pinBtn })
             if let action = pinItem.action { NSApp.sendAction(action, to: pinItem.target, from: pinItem) }
             expectEqual(spy.pinnedCount, 1, "Overflow must invoke the original pin action")
+            let preferences = try require(optionsMenu.items.last)
+            expectEqual(preferences.title, "打开主界面…")
+            expect(preferences.image != nil && preferences.isEnabled)
+            expect(optionsMenu.items[optionsMenu.items.count - 2].isSeparatorItem,
+                   "Open main window must remain a separate bottom command after overflow")
+            if let action = preferences.action { NSApp.sendAction(action, to: preferences.target, from: preferences) }
+            expectEqual(spy.tappedOpenSettingsCount, 1)
             let dragItem = try require(optionsMenu.items.first)
             expectEqual(dragItem.state, .on)
             if let action = dragItem.action { NSApp.sendAction(action, to: dragItem.target, from: dragItem) }
@@ -170,6 +183,7 @@ enum ToolbarAndOCRUITests {
             expect(!cancelBtn.isHidden && !doneBtn.isHidden && !recordBtn.isHidden && !insertBtn.isHidden)
             toolbar.fitMainBar(to: 1100)
             expect(!pinBtn.isHidden, "Expanded display must restore hidden commands")
+            expectEqual(toolbar.makeOptionsMenu().items.last?.title, "打开主界面…")
 
             // At either display edge, secondary cards flip without relocating the main bar.
             let display = NSView(frame: CGRect(x: 0, y: 0, width: 1100, height: 600))

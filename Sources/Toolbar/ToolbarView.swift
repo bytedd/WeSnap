@@ -16,6 +16,7 @@ protocol ToolbarViewDelegate: AnyObject {
     func toolbarDidTapSave()
     func toolbarDidTapCancel()
     func toolbarDidTapDone()
+    func toolbarDidTapOpenSettings()
 }
 
 final class ToolbarView: NSView {
@@ -68,8 +69,8 @@ final class ToolbarView: NSView {
     let weChatGreen = WeSnapTheme.green
     let iconNormalColor = WeSnapTheme.textPrimary
 
-    static let symbolPointSize: CGFloat = 20
-    static let symbolWeight: NSFont.Weight = .medium
+    static let symbolPointSize: CGFloat = 18
+    static let symbolWeight: NSFont.Weight = .light
     static let menuButtonWidth: CGFloat = 44
 
     let mainHeight: CGFloat = 50
@@ -469,11 +470,25 @@ final class ToolbarView: NSView {
                 menu.addItem(item)
             }
         }
+        menu.addItem(.separator())
+        let preferences = NSMenuItem(title: "打开主界面…", action: #selector(openSettingsClicked), keyEquivalent: "")
+        preferences.target = self
+        preferences.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        preferences.toolTip = "结束本次截图并打开 WeSnap 主界面"
+        preferences.isEnabled = doneButton.isEnabled
+        menu.addItem(preferences)
         return menu
     }
 
     @objc func optionsMenuClicked() {
         showMenu(makeOptionsMenu(), from: optionsButton)
+    }
+
+    @objc func openSettingsClicked() {
+        guard doneButton.isEnabled else { return }
+        tooltipController.cancelAndHide()
+        delegate?.toolbarDidTapOpenSettings()
     }
 
     @objc private func overflowItemClicked(_ item: NSMenuItem) {

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.4] - 2027-01-02
+
+### Changed (UI / UX)
+- **macOS 工具栏图标细化**：恢复 v1.4.2 的细线图标尺寸与字重，延续 v1.4.3 的图标对比度。
+- **恢复打开主界面入口**：在截图工具栏的编辑选项菜单底部提供齿轮图标入口，存在未保存的截图编辑内容时先确认。
+
 ## [1.4.3] - 2027-01-02
 
 ### Changed (UI / UX)

@@ -44,6 +44,7 @@ struct WatermarkRasterKey: Equatable {
 final class CaptureOverlayView: NSView, ToolbarViewDelegate, NSTextViewDelegate {
     let captured: CapturedScreen
     var onFinish: (() -> Void)?
+    var onOpenPreferences: (() -> Void)?
 
     // 5-Layer GPU Compositing Stack
     let sceneHostView = CaptureLayerHostView()
