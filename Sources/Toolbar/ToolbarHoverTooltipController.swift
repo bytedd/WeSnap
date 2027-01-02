@@ -198,7 +198,7 @@ final class ToolbarIconButton: NSButton {
             layer?.backgroundColor = NSColor.clear.cgColor
         }
         if isCancelAction {
-            contentTintColor = isHovered && isEnabled ? WeSnapTheme.cancelRed : WeSnapTheme.iconNormal
+            contentTintColor = isHovered && isEnabled ? WeSnapTheme.cancelRed : WeSnapTheme.textPrimary
         }
         if showsStatusIndicator {
             if statusDot.superlayer == nil { layer?.addSublayer(statusDot) }

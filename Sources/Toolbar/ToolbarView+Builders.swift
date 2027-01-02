@@ -55,7 +55,7 @@ extension ToolbarView {
         func addTool(_ tool: AnnotationTool, symbol: String, title: String, detail: String,
                      menu: Bool = false) -> ToolbarIconButton {
             let button = makeIconButton(symbol: symbol, title: title, detail: detail,
-                                        action: #selector(toolButtonClicked(_:)), width: menu ? 44 : 36)
+                                        action: #selector(toolButtonClicked(_:)), width: menu ? Self.menuButtonWidth : 36)
             if menu { button.image = makeMenuSymbol(symbol, accessibilityDescription: title) }
             button.tag = tagForTool(tool)
             button.setAccessibilityIdentifier("toolbar.tool.\(tool)")
@@ -82,16 +82,17 @@ extension ToolbarView {
                     detail: "纯色涂抹遮挡敏感信息，支持在下方选色")
         addDivider()
 
-        undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注（⌘Z）", action: #selector(undoClicked))
+        undoButton = makeIconButton(symbol: "arrow.uturn.backward", title: "撤销", detail: "撤销上一步标注（⌘Z）", action: #selector(undoClicked), weight: .regular)
         undoButton.setAccessibilityIdentifier("toolbar.undo")
-        redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注（⇧⌘Z）", action: #selector(redoClicked))
+        redoButton = makeIconButton(symbol: "arrow.uturn.forward", title: "重做", detail: "恢复已撤销的标注（⇧⌘Z）", action: #selector(redoClicked), weight: .regular)
         redoButton.setAccessibilityIdentifier("toolbar.redo")
         setUndoRedoEnabled(canUndo: false, canRedo: false)
         stack.addArrangedSubview(undoButton)
         stack.addArrangedSubview(redoButton)
 
         optionsButton = makeIconButton(symbol: "slider.horizontal.3", title: "编辑选项",
-                                      detail: "标注拖动、水印调整及其他操作", action: #selector(optionsMenuClicked), width: 44)
+                                      detail: "标注拖动、水印调整及其他操作", action: #selector(optionsMenuClicked),
+                                      width: Self.menuButtonWidth)
         optionsButton.image = makeMenuSymbol("slider.horizontal.3", accessibilityDescription: "编辑选项")
         optionsButton.setAccessibilityIdentifier("toolbar.options")
         stack.addArrangedSubview(optionsButton)
@@ -102,7 +103,8 @@ extension ToolbarView {
         stack.addArrangedSubview(ocr)
 
         recordVideoButton = makeIconButton(symbol: "video", title: "录制选区",
-            detail: "选择 GIF 动图或 MP4 视频（可选择音源）", action: #selector(recordVideoMenuClicked), width: 44)
+            detail: "选择 GIF 动图或 MP4 视频（可选择音源）", action: #selector(recordVideoMenuClicked),
+            width: Self.menuButtonWidth)
         recordVideoButton.image = makeMenuSymbol("video", accessibilityDescription: "录制选区")
         recordVideoButton.setAccessibilityIdentifier("toolbar.recordVideo")
         stack.addArrangedSubview(recordVideoButton)
@@ -117,7 +119,7 @@ extension ToolbarView {
         stack.addArrangedSubview(save)
 
         let cancel = makeIconButton(symbol: "xmark", title: "取消截图",
-            detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked), weight: .regular)
+            detail: "放弃本次截图并退出（按 Esc 可退出）", action: #selector(cancelClicked))
         cancel.isCancelAction = true
         cancel.setAccessibilityIdentifier("toolbar.cancel")
         stack.addArrangedSubview(cancel)
@@ -454,13 +456,14 @@ extension ToolbarView {
         detail: String,
         action: Selector,
         customSymbol: String? = nil,
-        weight: NSFont.Weight = .light,
+        weight: NSFont.Weight = ToolbarView.symbolWeight,
         width: CGFloat = 36,
         height: CGFloat = 38
     ) -> ToolbarIconButton {
         let btn = ToolbarIconButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
         btn.isBordered = false
         btn.title = ""
+        btn.imageScaling = .scaleNone
         btn.hoverTitle = title
         btn.hoverDetail = detail
         btn.setAccessibilityLabel(title)
@@ -479,7 +482,7 @@ extension ToolbarView {
         let chosen = customSymbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: title) }
             ?? NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         if let img = chosen {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 18, weight: weight)
+            let cfg = NSImage.SymbolConfiguration(pointSize: Self.symbolPointSize, weight: weight)
             btn.image = img.withSymbolConfiguration(cfg)
         }
         btn.contentTintColor = iconNormalColor
@@ -512,11 +515,11 @@ extension ToolbarView {
     func makeDivider() -> NSView {
         let v = NSView()
         v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.10).cgColor
+        v.layer?.backgroundColor = WeSnapTheme.textPrimary.withAlphaComponent(0.20).cgColor
         v.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             v.widthAnchor.constraint(equalToConstant: 1),
-            v.heightAnchor.constraint(equalToConstant: 22)
+            v.heightAnchor.constraint(equalToConstant: 26)
         ])
         return v
     }
@@ -561,13 +564,20 @@ extension ToolbarView {
 
     func makeMenuSymbol(_ name: String, accessibilityDescription: String) -> NSImage? {
         guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
-                .withSymbolConfiguration(.init(pointSize: 18, weight: .light)),
+                .withSymbolConfiguration(.init(pointSize: Self.symbolPointSize, weight: Self.symbolWeight)),
               let chevron = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold)) else { return nil }
-        let width = symbol.size.width + 5 + chevron.size.width
-        let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { rect in
-            let iconY = rect.midY - symbol.size.height * 0.5
-            symbol.draw(in: CGRect(x: 0, y: iconY, width: symbol.size.width, height: symbol.size.height))
+                .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold)) else { return nil }
+        let spacing: CGFloat = 4
+        let maxSymbolWidth = Self.menuButtonWidth - 4 - spacing - chevron.size.width
+        // Keep wide SF Symbols (especially the camera) within the button while
+        // giving all menu controls the same chevron size and separation.
+        let scale = min(1, maxSymbolWidth / symbol.size.width)
+        let symbolSize = NSSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
+        let width = ceil(symbolSize.width + spacing + chevron.size.width)
+        let height = ceil(max(22, symbolSize.height))
+        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+            let iconY = rect.midY - symbolSize.height * 0.5
+            symbol.draw(in: CGRect(x: 0, y: iconY, width: symbolSize.width, height: symbolSize.height))
             chevron.draw(in: CGRect(x: rect.maxX - chevron.size.width, y: rect.midY - chevron.size.height * 0.5,
                                     width: chevron.size.width, height: chevron.size.height))
             return true
@@ -578,7 +588,20 @@ extension ToolbarView {
     }
 
     func makeTextAnnotationImage() -> NSImage {
-        let image = makeLetterImage("T", fontSize: 19, color: .black)
+        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { _ in
+            NSColor.black.setStroke()
+            let path = NSBezierPath()
+            path.lineWidth = 1.8
+            path.lineCapStyle = .round
+            path.move(to: CGPoint(x: 3, y: 17))
+            path.line(to: CGPoint(x: 17, y: 17))
+            path.move(to: CGPoint(x: 10, y: 17))
+            path.line(to: CGPoint(x: 10, y: 3))
+            path.move(to: CGPoint(x: 7.5, y: 3))
+            path.line(to: CGPoint(x: 12.5, y: 3))
+            path.stroke()
+            return true
+        }
         image.isTemplate = true
         image.accessibilityDescription = "添加文字"
         return image
@@ -616,8 +639,8 @@ extension ToolbarView {
 
     private func makeCopyCheckmarkImage() -> NSImage? {
         guard let symbol = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold)) else { return nil }
-        let image = NSImage(size: NSSize(width: 26, height: 20), flipped: false) { rect in
+                .withSymbolConfiguration(.init(pointSize: 18, weight: .semibold)) else { return nil }
+        let image = NSImage(size: NSSize(width: 26, height: 22), flipped: false) { rect in
             symbol.draw(in: CGRect(x: rect.midX - symbol.size.width * 0.5, y: rect.midY - symbol.size.height * 0.5,
                                    width: symbol.size.width, height: symbol.size.height))
             return true

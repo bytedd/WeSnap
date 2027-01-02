@@ -66,7 +66,11 @@ final class ToolbarView: NSView {
     var cachedMosaicSizeImages: [(normal: NSImage, selected: NSImage)] = []
 
     let weChatGreen = WeSnapTheme.green
-    let iconNormalColor = WeSnapTheme.iconNormal
+    let iconNormalColor = WeSnapTheme.textPrimary
+
+    static let symbolPointSize: CGFloat = 20
+    static let symbolWeight: NSFont.Weight = .medium
+    static let menuButtonWidth: CGFloat = 44
 
     let mainHeight: CGFloat = 50
     let styleHeight: CGFloat = 44
@@ -305,8 +309,8 @@ final class ToolbarView: NSView {
     func setUndoRedoEnabled(canUndo: Bool, canRedo: Bool) {
         undoButton.isEnabled = canUndo
         redoButton.isEnabled = canRedo
-        undoButton.alphaValue = canUndo ? 1.0 : 0.32
-        redoButton.alphaValue = canRedo ? 1.0 : 0.32
+        undoButton.alphaValue = canUndo ? 1.0 : 0.60
+        redoButton.alphaValue = canRedo ? 1.0 : 0.60
     }
 
     /// The async clipboard path disables Done until encoding settles so repeated

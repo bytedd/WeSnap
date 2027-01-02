@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.3] - 2027-01-02
+
+### Changed (UI / UX)
+- **macOS 工具栏图标精修**：提高图标线宽、视觉尺寸和对比度，统一文字、下拉箭头与分隔线的视觉表现。
+
 ## [1.4.2] - 2027-01-01
 
 ### Changed (UI / UX)

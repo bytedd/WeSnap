@@ -96,6 +96,12 @@ enum ToolbarAndOCRUITests {
             let maxMinX = mainButtons.map(\.frame.minX).max() ?? -1
             expectEqual(doneBtn.frame.minX, maxMinX, "Done checkmark must be strictly the rightmost button in mainBar")
             expectEqual(mainButtons.count, 18, "Main bar must have exactly 18 commands")
+            for button in mainButtons {
+                let identifier = button.accessibilityIdentifier()
+                let image = try require(button.image, "Missing symbol for \(identifier)")
+                expect(image.size.width <= button.bounds.width && image.size.height <= button.bounds.height,
+                       "Symbol for \(identifier) must fit: \(image.size) in \(button.bounds.size)")
+            }
             expect(optionsBtn.frame.maxX < ocrBtn.frame.minX && ocrBtn.frame.maxX < recordBtn.frame.minX)
             expect(recordBtn.frame.maxX < pinBtn.frame.minX && pinBtn.frame.maxX < saveBtn.frame.minX &&
                    saveBtn.frame.maxX < cancelBtn.frame.minX && cancelBtn.frame.maxX < doneBtn.frame.minX,
